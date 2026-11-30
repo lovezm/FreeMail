@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://mail.cqq.si/sitemap.xml

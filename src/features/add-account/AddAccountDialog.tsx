@@ -1,0 +1,103 @@
+import type { ComponentType } from "react";
+import { Files, KeyRound, Server, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useMsLogin } from "@/stores/msLogin";
+import { useTasks } from "@/stores/tasks";
+import { useUi, type AddAccountTab } from "@/stores/ui";
+import { ImapTab } from "./ImapTab";
+import { ImportTab } from "./ImportTab";
+import { MsLoginTab } from "./MsLoginTab";
+
+const TABS: { value: AddAccountTab; icon: ComponentType<{ className?: string }> }[] = [
+  { value: "microsoft", icon: KeyRound },
+  { value: "import", icon: Files },
+  { value: "imap", icon: Server },
+];
+
+/**
+ * “添加账号”对话框：微软登录 / 批量导入 / 自定义 IMAP 三个标签页。
+ * 关闭对话框不会中断后台任务（登录、通道探测都在后端进行），
+ * 结果会改用提示条和侧栏底部的任务条告知。
+ */
+export function AddAccountDialog() {
+  const { t } = useTranslation();
+  const open = useUi((state) => state.addDialog.open);
+  const tab = useUi((state) => state.addDialog.tab);
+  const setTab = useUi((state) => state.setAddDialogTab);
+  const closeAddDialog = useUi((state) => state.closeAddDialog);
+
+  const close = () => {
+    closeAddDialog();
+    // 已经看过的结果不留到下次打开：登录结果回到初始态，跑完的导入回到编辑态
+    useMsLogin.getState().reset();
+    const tasks = useTasks.getState();
+    const result = tasks.importResult;
+    if (result && (result.jobId === null || (tasks.jobs[result.jobId]?.finished ?? true))) {
+      tasks.setImportResult(null);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) close();
+      }}
+    >
+      <DialogContent
+        showCloseButton={false}
+        className="flex h-[min(600px,calc(100vh-3rem))] w-[calc(100vw-3rem)] max-w-[748px] flex-col gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[748px]"
+      >
+        <div className="airmail-stripe h-[3px] shrink-0" aria-hidden="true" />
+
+        <div className="flex shrink-0 items-start gap-3 px-5 pt-4">
+          <div className="min-w-0 flex-1">
+            <DialogTitle className="text-[15px] leading-tight font-semibold">{t("add.title")}</DialogTitle>
+            <DialogDescription className="mt-1.5 text-[12.5px]">{t("add.description")}</DialogDescription>
+          </div>
+          <DialogClose asChild>
+            <Button variant="ghost" size="icon-sm" className="-mt-1 -mr-2" aria-label={t("common.close")}>
+              <X />
+            </Button>
+          </DialogClose>
+        </div>
+
+        <Tabs
+          value={tab}
+          onValueChange={(value) => setTab(value as AddAccountTab)}
+          className="mt-2.5 min-h-0 flex-1 gap-0"
+        >
+          <TabsList
+            variant="line"
+            className="h-9! w-full shrink-0 justify-start gap-5 rounded-none border-b px-5 py-0"
+          >
+            {TABS.map(({ value, icon: Icon }) => (
+              <TabsTrigger
+                key={value}
+                value={value}
+                className="h-full flex-none gap-1.5 rounded-none border-0 px-0.5 text-[13px] after:bottom-[-1px]! data-active:after:bg-primary [&_svg]:size-3.5!"
+              >
+                <Icon />
+                {t(`add.tabs.${value}`)}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+
+          <TabsContent value="microsoft" className="flex min-h-0 flex-col">
+            <MsLoginTab onDone={close} />
+          </TabsContent>
+          {/* 这两页保持挂载，切换标签时不丢已经填写的内容 */}
+          <TabsContent value="import" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
+            <ImportTab onDone={close} />
+          </TabsContent>
+          <TabsContent value="imap" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
+            <ImapTab onDone={close} />
+          </TabsContent>
+        </Tabs>
+      </DialogContent>
+    </Dialog>
+  );
+}

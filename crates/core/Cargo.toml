@@ -1,0 +1,28 @@
+[package]
+name = "freemail-core"
+description = "FreeMail 的核心逻辑：数据存储、授权、邮件收取。不依赖界面框架。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
+futures = "0.3.34"
+getrandom = "0.4.3"
+keyring = "4.2.0"
+reqwest = { version = "0.13.5", features = ["json", "form", "query"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = "0.26.6"
+url = "2.5.9"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }

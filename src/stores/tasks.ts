@@ -1,0 +1,127 @@
+// 后台任务的前端镜像：通道探测任务的进度，以及“批量导入”这一次会话的状态。
+// 任务本身在后端运行，这里只是把 probe:// 事件累积起来，
+// 所以关闭对话框不会丢进度，主界面和对话框也能看到同一份数据。
+
+import { toast } from "sonner";
+import { create } from "zustand";
+import i18n from "@/i18n";
+import type { ImportRunResult, ProbeFinishedEvent, ProbeProgressEvent } from "@/ipc";
+import { useUi } from "./ui";
+
+export interface ProbeJob {
+  jobId: string;
+  total: number;
+  done: number;
+  ok: number;
+  failed: number;
+  /** 逐条结果，按到达顺序 */
+  results: ProbeProgressEvent[];
+  finished: boolean;
+}
+
+/** 已结束的任务最多保留几个，避免长时间运行后无限增长 */
+const MAX_FINISHED_JOBS = 6;
+
+interface TasksState {
+  jobs: Record<string, ProbeJob>;
+
+  /** 批量导入：文本框内容。放在这里是为了误关对话框后不丢失 */
+  importText: string;
+  /** 批量导入：最近一次导入的结果；null 表示还在编辑阶段 */
+  importResult: ImportRunResult | null;
+
+  /** 命令返回任务号后先登记，这样第一条进度到达前就能显示“0/N” */
+  registerJob(jobId: string, total: number): void;
+  handleProgress(event: ProbeProgressEvent): void;
+  handleFinished(event: ProbeFinishedEvent): void;
+
+  setImportText(text: string): void;
+  setImportResult(result: ImportRunResult | null): void;
+}
+
+function emptyJob(jobId: string, total: number): ProbeJob {
+  return { jobId, total, done: 0, ok: 0, failed: 0, results: [], finished: false };
+}
+
+function pruneFinished(jobs: Record<string, ProbeJob>, keepJobId: string | null): Record<string, ProbeJob> {
+  const finished = Object.values(jobs).filter((job) => job.finished && job.jobId !== keepJobId);
+  if (finished.length <= MAX_FINISHED_JOBS) return jobs;
+  const next = { ...jobs };
+  // 对象键按插入顺序排列，最前面的就是最早的任务
+  for (const job of finished.slice(0, finished.length - MAX_FINISHED_JOBS)) delete next[job.jobId];
+  return next;
+}
+
+export const useTasks = create<TasksState>()((set, get) => ({
+  jobs: {},
+  importText: "",
+  importResult: null,
+
+  registerJob: (jobId, total) => {
+    if (get().jobs[jobId]) return;
+    set((state) => ({ jobs: { ...state.jobs, [jobId]: emptyJob(jobId, total) } }));
+  },
+
+  handleProgress: (event) => {
+    set((state) => {
+      const job = state.jobs[event.jobId] ?? emptyJob(event.jobId, event.total);
+      const next: ProbeJob = {
+        ...job,
+        total: event.total,
+        done: Math.max(job.done, event.done),
+        ok: job.ok + (event.ok ? 1 : 0),
+        failed: job.failed + (event.ok ? 0 : 1),
+        results: [...job.results, event],
+      };
+      return { jobs: { ...state.jobs, [event.jobId]: next } };
+    });
+  },
+
+  handleFinished: (event) => {
+    const { importResult } = get();
+    set((state) => {
+      const job = state.jobs[event.jobId] ?? emptyJob(event.jobId, event.total);
+      const next: ProbeJob = {
+        ...job,
+        total: event.total,
+        done: event.total,
+        ok: event.ok,
+        failed: event.failed,
+        finished: true,
+      };
+      return { jobs: pruneFinished({ ...state.jobs, [event.jobId]: next }, importResult?.jobId ?? null) };
+    });
+
+    // 如果用户正盯着导入页里的这个任务，结果就地可见，不再重复弹提示
+    const { addDialog } = useUi.getState();
+    const watching = addDialog.open && addDialog.tab === "import" && importResult?.jobId === event.jobId;
+    if (watching) return;
+    const description = i18n.t("probe.toastSummary", { ok: event.ok, failed: event.failed });
+    if (event.failed > 0) toast.warning(i18n.t("probe.toastDone"), { description });
+    else toast.success(i18n.t("probe.toastDone"), { description });
+  },
+
+  setImportText: (text) => set({ importText: text }),
+  setImportResult: (result) => set({ importResult: result }),
+}));
+
+export interface ProbeActivity {
+  /** 进行中的任务数 */
+  running: number;
+  done: number;
+  total: number;
+}
+
+/** 把所有进行中的任务合并成一个“正在检测 N/M” */
+export function selectProbeActivity(jobs: Record<string, ProbeJob>): ProbeActivity {
+  let running = 0;
+  let done = 0;
+  let total = 0;
+  for (const job of Object.values(jobs)) {
+    if (job.finished) continue;
+    running += 1;
+    done += job.done;
+    total += job.total;
+  }
+  return { running, done, total };
+}

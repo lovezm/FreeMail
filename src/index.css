@@ -1,0 +1,290 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/ibm-plex-sans/wght.css";
+@import "@fontsource/ibm-plex-mono/latin-400.css";
+@import "@fontsource/ibm-plex-mono/latin-500.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+    /* 西文与数字用 IBM Plex，中文回落到各平台的系统黑体 */
+    --font-sans:
+        "IBM Plex Sans Variable", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+        "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif;
+    --font-mono:
+        "IBM Plex Mono", ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "PingFang SC",
+        "Microsoft YaHei", monospace;
+    --font-heading: var(--font-sans);
+
+    --color-sidebar-ring: var(--sidebar-ring);
+    --color-sidebar-border: var(--sidebar-border);
+    --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+    --color-sidebar-accent: var(--sidebar-accent);
+    --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+    --color-sidebar-primary: var(--sidebar-primary);
+    --color-sidebar-foreground: var(--sidebar-foreground);
+    --color-sidebar: var(--sidebar);
+    --color-chart-5: var(--chart-5);
+    --color-chart-4: var(--chart-4);
+    --color-chart-3: var(--chart-3);
+    --color-chart-2: var(--chart-2);
+    --color-chart-1: var(--chart-1);
+    --color-ring: var(--ring);
+    --color-input: var(--input);
+    --color-border: var(--border);
+    --color-destructive: var(--destructive);
+    --color-accent-foreground: var(--accent-foreground);
+    --color-accent: var(--accent);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-muted: var(--muted);
+    --color-secondary-foreground: var(--secondary-foreground);
+    --color-secondary: var(--secondary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-primary: var(--primary);
+    --color-popover-foreground: var(--popover-foreground);
+    --color-popover: var(--popover);
+    --color-card-foreground: var(--card-foreground);
+    --color-card: var(--card);
+    --color-foreground: var(--foreground);
+    --color-background: var(--background);
+
+    /* FreeMail 自己的语义色：中栏底色、次级文字、状态灯、航空信封条纹 */
+    --color-pane: var(--pane);
+    --color-faint: var(--faint);
+    --color-ok: var(--ok);
+    --color-warn: var(--warn);
+    --color-danger: var(--danger);
+    --color-idle: var(--idle);
+    --color-airmail-red: var(--airmail-red);
+    --color-airmail-blue: var(--airmail-blue);
+
+    --radius-sm: calc(var(--radius) * 0.6);
+    --radius-md: calc(var(--radius) * 0.8);
+    --radius-lg: var(--radius);
+    --radius-xl: calc(var(--radius) * 1.4);
+    --radius-2xl: calc(var(--radius) * 1.8);
+    --radius-3xl: calc(var(--radius) * 2.2);
+    --radius-4xl: calc(var(--radius) * 2.6);
+
+    --animate-rise: fm-rise 0.42s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+    --animate-indeterminate: fm-indeterminate 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+    --animate-beacon: fm-beacon 1.8s ease-out infinite;
+}
+
+/* 浅色：信笺。暖调纸白 + 钢笔墨水蓝 */
+:root {
+    color-scheme: light;
+    --background: oklch(0.994 0.002 90);
+    --foreground: oklch(0.25 0.014 262);
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.25 0.014 262);
+    --popover: oklch(0.998 0.001 90);
+    --popover-foreground: oklch(0.25 0.014 262);
+    --primary: oklch(0.47 0.125 256);
+    --primary-foreground: oklch(0.985 0.004 90);
+    --secondary: oklch(0.955 0.005 88);
+    --secondary-foreground: oklch(0.28 0.014 262);
+    --muted: oklch(0.962 0.005 88);
+    --muted-foreground: oklch(0.52 0.012 262);
+    --accent: oklch(0.945 0.006 88);
+    --accent-foreground: oklch(0.25 0.014 262);
+    --destructive: oklch(0.56 0.2 26);
+    --border: oklch(0.912 0.006 88);
+    --input: oklch(0.875 0.008 88);
+    --ring: oklch(0.62 0.1 256);
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --radius: 0.5rem;
+    --sidebar: oklch(0.966 0.005 88);
+    --sidebar-foreground: oklch(0.25 0.014 262);
+    --sidebar-primary: oklch(0.47 0.125 256);
+    --sidebar-primary-foreground: oklch(0.985 0.004 90);
+    --sidebar-accent: oklch(0.935 0.007 88);
+    --sidebar-accent-foreground: oklch(0.25 0.014 262);
+    --sidebar-border: oklch(0.905 0.007 88);
+    --sidebar-ring: oklch(0.62 0.1 256);
+
+    --pane: oklch(0.984 0.003 88);
+    --faint: oklch(0.66 0.01 262);
+    --ok: oklch(0.62 0.15 155);
+    --warn: oklch(0.72 0.15 68);
+    --danger: oklch(0.59 0.2 26);
+    --idle: oklch(0.72 0.008 262);
+    --airmail-red: oklch(0.62 0.19 27);
+    --airmail-blue: oklch(0.5 0.13 256);
+    --paper-rule: oklch(0.25 0.014 262 / 5%);
+}
+
+/* 深色：夜墨。蓝黑底 + 提亮的墨水蓝 */
+.dark {
+    color-scheme: dark;
+    --background: oklch(0.205 0.008 262);
+    --foreground: oklch(0.93 0.006 90);
+    --card: oklch(0.23 0.009 262);
+    --card-foreground: oklch(0.93 0.006 90);
+    --popover: oklch(0.24 0.01 262);
+    --popover-foreground: oklch(0.93 0.006 90);
+    --primary: oklch(0.74 0.11 252);
+    --primary-foreground: oklch(0.19 0.02 262);
+    --secondary: oklch(0.275 0.01 262);
+    --secondary-foreground: oklch(0.93 0.006 90);
+    --muted: oklch(0.26 0.009 262);
+    --muted-foreground: oklch(0.7 0.012 262);
+    --accent: oklch(0.285 0.011 262);
+    --accent-foreground: oklch(0.95 0.006 90);
+    --destructive: oklch(0.71 0.17 24);
+    --border: oklch(1 0 0 / 8%);
+    --input: oklch(1 0 0 / 14%);
+    --ring: oklch(0.6 0.1 252);
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --sidebar: oklch(0.168 0.008 262);
+    --sidebar-foreground: oklch(0.93 0.006 90);
+    --sidebar-primary: oklch(0.74 0.11 252);
+    --sidebar-primary-foreground: oklch(0.19 0.02 262);
+    --sidebar-accent: oklch(0.24 0.01 262);
+    --sidebar-accent-foreground: oklch(0.95 0.006 90);
+    --sidebar-border: oklch(1 0 0 / 7%);
+    --sidebar-ring: oklch(0.6 0.1 252);
+
+    --pane: oklch(0.187 0.008 262);
+    --faint: oklch(0.56 0.012 262);
+    --ok: oklch(0.75 0.16 155);
+    --warn: oklch(0.8 0.14 78);
+    --danger: oklch(0.7 0.18 24);
+    --idle: oklch(0.52 0.01 262);
+    --airmail-red: oklch(0.68 0.17 27);
+    --airmail-blue: oklch(0.66 0.12 252);
+    --paper-rule: oklch(1 0 0 / 4%);
+}
+
+@layer base {
+    * {
+        @apply border-border outline-ring/50;
+    }
+
+    html,
+    body,
+    #root {
+        height: 100%;
+    }
+
+    html {
+        @apply font-sans;
+        /* 样式表先于脚本生效：脚本加上 .dark 之前，深色系统下也不会闪白 */
+        background: oklch(0.994 0.002 90);
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        text-rendering: optimizeLegibility;
+    }
+
+    @media (prefers-color-scheme: dark) {
+        html {
+            background: oklch(0.205 0.008 262);
+        }
+    }
+
+    body {
+        @apply bg-background text-foreground;
+        overflow: hidden;
+        overscroll-behavior: none;
+        /* 桌面应用的界面文字默认不可选中，需要复制的内容单独加 select-text */
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: default;
+        font-size: 13px;
+        line-height: 1.5;
+    }
+
+    input,
+    textarea {
+        user-select: text;
+        -webkit-user-select: text;
+    }
+
+    ::selection {
+        background: color-mix(in oklch, var(--primary) 24%, transparent);
+    }
+}
+
+/* 细滚动条：平时几乎不可见，悬停所在区域时出现 */
+@utility scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    transition: scrollbar-color 0.2s;
+
+    &:hover,
+    &:focus-within {
+        scrollbar-color: color-mix(in oklch, var(--foreground) 22%, transparent) transparent;
+    }
+}
+
+/* 航空信封的红蓝斜纹，只用在品牌标记和少数点睛处 */
+@utility airmail-stripe {
+    background-image: repeating-linear-gradient(
+        -45deg,
+        var(--airmail-red) 0 7px,
+        transparent 7px 14px,
+        var(--airmail-blue) 14px 21px,
+        transparent 21px 28px
+    );
+}
+
+/* 信纸横线，配合遮罩用在阅读窗格的空状态背景 */
+@utility paper-rules {
+    background-image: linear-gradient(to bottom, transparent calc(100% - 1px), var(--paper-rule) calc(100% - 1px));
+    background-size: 100% 28px;
+    mask-image: radial-gradient(ellipse 62% 56% at 50% 46%, black 30%, transparent 78%);
+}
+
+@keyframes fm-rise {
+    from {
+        opacity: 0;
+        transform: translateY(6px);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+@keyframes fm-indeterminate {
+    0% {
+        transform: translateX(-100%) scaleX(0.4);
+    }
+    50% {
+        transform: translateX(60%) scaleX(0.7);
+    }
+    100% {
+        transform: translateX(260%) scaleX(0.4);
+    }
+}
+
+@keyframes fm-beacon {
+    0% {
+        transform: scale(0.6);
+        opacity: 0.7;
+    }
+    80%,
+    100% {
+        transform: scale(2.4);
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}

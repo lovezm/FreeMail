@@ -1,0 +1,278 @@
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { Inbox, Plus, RotateCw, Search, SearchX, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { PaneHeader } from "@/components/app/PaneHeader";
+import { LogoMark, Wordmark } from "@/components/brand/Logo";
+import { Button } from "@/components/ui/button";
+import { useAccounts } from "@/hooks/useAccounts";
+import type { AccountDto } from "@/ipc";
+import { formatUnread, groupOf, matchesQuery, type StatusGroup } from "@/lib/account";
+import { errorMessage } from "@/lib/errors";
+import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
+import { cn } from "@/lib/utils";
+import { useUi } from "@/stores/ui";
+import { AccountList } from "./AccountList";
+import { ACCOUNT_ROW_HEIGHT } from "./AccountRow";
+import { ProbeIndicator } from "./ProbeIndicator";
+import { SidebarEmpty } from "./SidebarEmpty";
+
+type Filter = "all" | StatusGroup;
+
+const NO_ACCOUNTS: AccountDto[] = [];
+
+/** 账号侧栏：顶部工具区（添加、搜索、全部收件箱、状态筛选）＋虚拟滚动的账号列表＋底部任务条。 */
+export function AccountSidebar() {
+  const { t } = useTranslation();
+  const { data, isPending, isError, error, refetch, isRefetching } = useAccounts();
+  const accounts = data ?? NO_ACCOUNTS;
+
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+  const deferredQuery = useDeferredValue(query);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const scope = useUi((state) => state.scope);
+  const selectedCount = useUi((state) => state.selectedIds.size);
+  const revealId = useUi((state) => state.revealId);
+  const openAddDialog = useUi((state) => state.openAddDialog);
+  const showAllInboxes = useUi((state) => state.showAllInboxes);
+
+  const counts = useMemo(() => {
+    const result = { all: accounts.length, ok: 0, problem: 0, pending: 0, unread: 0 };
+    for (const account of accounts) {
+      result[groupOf(account)] += 1;
+      result.unread += account.unread;
+    }
+    return result;
+  }, [accounts]);
+
+  const visible = useMemo(
+    () =>
+      accounts.filter(
+        (account) => (filter === "all" || groupOf(account) === filter) && matchesQuery(account, deferredQuery),
+      ),
+    [accounts, filter, deferredQuery],
+  );
+
+  // 账号被删除后，清掉指向它们的选择
+  useEffect(() => {
+    if (data) useUi.getState().pruneSelection(new Set(data.map((account) => account.id)));
+  }, [data]);
+
+  // 多选时，搜索或筛选把某些行藏起来后，它们也退出选择——
+  // 否则批量删除会波及看不见的账号
+  useEffect(() => {
+    const { selectedIds, selectMany } = useUi.getState();
+    if (selectedIds.size <= 1) return;
+    const visibleIds = new Set(visible.map((account) => account.id));
+    const kept = [...selectedIds].filter((id) => visibleIds.has(id));
+    if (kept.length !== selectedIds.size) selectMany(kept);
+  }, [visible]);
+
+  // 要定位的账号被当前的搜索或筛选挡住了：先把它们清掉
+  useEffect(() => {
+    if (revealId === null) return;
+    const exists = accounts.some((account) => account.id === revealId);
+    const shown = visible.some((account) => account.id === revealId);
+    if (exists && !shown) {
+      setQuery("");
+      setFilter("all");
+    }
+  }, [revealId, accounts, visible]);
+
+  // Cmd/Ctrl+F 聚焦搜索框
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && !event.shiftKey && !event.altKey) {
+        if (document.querySelector("[role=dialog],[role=alertdialog]")) return;
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const hasAccounts = accounts.length > 0;
+  const allActive = scope === "all" && selectedCount === 0;
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <PaneHeader className="pr-2.5" style={{ paddingLeft: isMac ? TRAFFIC_LIGHT_WIDTH : 12 }}>
+        {!isMac && (
+          <div data-tauri-drag-region className="flex items-center gap-1.5">
+            <LogoMark className="pointer-events-none" />
+            <Wordmark className="pointer-events-none" />
+          </div>
+        )}
+        <div data-tauri-drag-region className="h-full flex-1" />
+        <Button size="sm" onClick={() => openAddDialog()}>
+          <Plus data-icon="inline-start" />
+          {t("accounts.add")}
+        </Button>
+      </PaneHeader>
+
+      {isPending ? (
+        <SidebarSkeleton />
+      ) : isError ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+          <p className="text-[13px] font-medium">{t("accounts.loadFailed")}</p>
+          <p className="text-[12px] leading-relaxed text-muted-foreground select-text">{errorMessage(error)}</p>
+          <Button variant="outline" size="sm" disabled={isRefetching} onClick={() => void refetch()}>
+            <RotateCw className={cn(isRefetching && "animate-spin")} />
+            {t("common.retry")}
+          </Button>
+        </div>
+      ) : !hasAccounts ? (
+        <SidebarEmpty />
+      ) : (
+        <>
+          <div className="px-2.5 pb-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
+              <input
+                ref={searchRef}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && query !== "") {
+                    event.stopPropagation();
+                    setQuery("");
+                  }
+                }}
+                placeholder={t("accounts.searchPlaceholder")}
+                aria-label={t("accounts.searchPlaceholder")}
+                spellCheck={false}
+                autoComplete="off"
+                className="h-[30px] w-full rounded-md border border-sidebar-border bg-background/70 pr-7 pl-8 text-[12.5px] outline-none transition-[border-color,box-shadow,background-color] placeholder:text-faint focus-visible:border-ring focus-visible:bg-background focus-visible:ring-3 focus-visible:ring-ring/30"
+              />
+              {query !== "" && (
+                <button
+                  type="button"
+                  aria-label={t("accounts.clearSearch")}
+                  onClick={() => {
+                    setQuery("");
+                    searchRef.current?.focus();
+                  }}
+                  className="absolute top-1/2 right-1.5 grid size-5 -translate-y-1/2 place-items-center rounded text-faint outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="px-2">
+            <button
+              type="button"
+              data-selected={allActive}
+              onClick={showAllInboxes}
+              className="flex h-[30px] w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium transition-colors outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/50 data-[selected=true]:bg-primary/[0.11] dark:data-[selected=true]:bg-primary/[0.17]"
+            >
+              <Inbox className={cn("size-[15px] shrink-0", allActive ? "text-primary" : "text-muted-foreground")} />
+              <span className="flex-1 truncate">{t("accounts.allInboxes")}</span>
+              {counts.unread > 0 && (
+                <span className="font-mono text-[11px] font-medium text-primary tabular-nums">
+                  {formatUnread(counts.unread)}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <StatusFilter filter={filter} onChange={setFilter} counts={counts} />
+
+          {visible.length > 0 ? (
+            <AccountList accounts={visible} allAccounts={accounts} />
+          ) : (
+            <div className="flex flex-1 flex-col items-center gap-2 px-6 pt-10 text-center">
+              <SearchX className="size-5 text-faint" />
+              <p className="text-[12.5px] text-muted-foreground">{t("accounts.noMatch")}</p>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  setQuery("");
+                  setFilter("all");
+                }}
+              >
+                {t("accounts.clearFilters")}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+
+      <ProbeIndicator />
+    </div>
+  );
+}
+
+interface StatusFilterProps {
+  filter: Filter;
+  onChange(filter: Filter): void;
+  counts: { all: number; ok: number; problem: number; pending: number };
+}
+
+/** 汇总兼筛选：共多少账号、多少可用、多少异常、多少待检测；点一下只看那一类。 */
+function StatusFilter({ filter, onChange, counts }: StatusFilterProps) {
+  const { t } = useTranslation();
+  const items: { key: Filter; count: number; dot?: string }[] = [
+    { key: "all", count: counts.all },
+    { key: "ok", count: counts.ok, dot: "bg-ok" },
+    { key: "problem", count: counts.problem, dot: "bg-danger" },
+    { key: "pending", count: counts.pending, dot: "bg-idle" },
+  ];
+
+  return (
+    <div
+      role="tablist"
+      aria-label={t("accounts.filter.label")}
+      className="mx-2.5 mt-2.5 mb-1.5 flex items-center gap-0.5 border-b border-sidebar-border pb-1.5"
+    >
+      {items.map((item) => {
+        const active = filter === item.key;
+        return (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(active && item.key !== "all" ? "all" : item.key)}
+            className={cn(
+              "flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-[5px] px-1 text-[11.5px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+              active
+                ? "bg-foreground/[0.08] font-medium text-foreground"
+                : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",
+            )}
+          >
+            {item.dot && <span className={cn("size-[5px] shrink-0 rounded-full", item.dot)} />}
+            <span className="truncate">{t(`accounts.filter.${item.key}`)}</span>
+            <span className={cn("font-mono text-[11px] tabular-nums", active ? "text-foreground/70" : "text-faint")}>
+              {item.count}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 首次加载账号列表时的占位骨架，行高与真实行一致，加载完成后不会跳动。 */
+function SidebarSkeleton() {
+  const widths = [62, 78, 54, 70, 84, 58, 74, 66, 80, 52, 72, 60];
+  return (
+    <div className="flex-1 overflow-hidden px-2.5 pt-[104px]" aria-hidden="true">
+      {widths.map((width, index) => (
+        <div
+          key={index}
+          className="flex items-center gap-2 px-1.5"
+          style={{ height: ACCOUNT_ROW_HEIGHT, opacity: 1 - index * 0.07 }}
+        >
+          <span className="size-2 shrink-0 rounded-full bg-foreground/10" />
+          <span className="h-2.5 animate-pulse rounded-sm bg-foreground/[0.08]" style={{ width: `${width}%` }} />
+        </div>
+      ))}
+    </div>
+  );
+}

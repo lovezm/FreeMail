@@ -1,0 +1,146 @@
+// 界面状态：侧栏选择、中栏显示范围、对话框开关、栏宽。
+// 只有栏宽会写入 localStorage，其余都是会话内状态。
+
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
+
+export type AddAccountTab = "microsoft" | "import" | "imap";
+
+/** 中栏显示的范围：全部收件箱，或某一个账号 */
+export type Scope = "all" | number;
+
+export const SIDEBAR_WIDTH = { min: 240, max: 420, initial: 312 } as const;
+export const LIST_WIDTH = { min: 280, max: 560, initial: 352 } as const;
+
+const EMPTY_SELECTION: ReadonlySet<number> = new Set();
+
+interface UiState {
+  scope: Scope;
+  /** 侧栏里被选中的账号（可多选） */
+  selectedIds: ReadonlySet<number>;
+  /** Shift 连选的起点 */
+  anchorId: number | null;
+  /** 希望侧栏滚动到并显示出来的账号，侧栏处理后清空 */
+  revealId: number | null;
+
+  addDialog: { open: boolean; tab: AddAccountTab };
+  /** 等待二次确认的删除目标；null 表示没有待确认的删除 */
+  removeTarget: number[] | null;
+
+  sidebarWidth: number;
+  listWidth: number;
+
+  showAllInboxes(): void;
+  selectOnly(id: number): void;
+  toggleSelect(id: number): void;
+  /** 在当前可见顺序 orderedIds 里，从起点连选到 id */
+  selectRange(orderedIds: number[], id: number): void;
+  selectMany(ids: number[]): void;
+  /** 账号列表变化后，清掉已经不存在的选择 */
+  pruneSelection(existingIds: ReadonlySet<number>): void;
+  reveal(id: number): void;
+  clearReveal(): void;
+
+  openAddDialog(tab?: AddAccountTab): void;
+  setAddDialogTab(tab: AddAccountTab): void;
+  closeAddDialog(): void;
+  requestRemove(ids: number[]): void;
+  clearRemove(): void;
+
+  setSidebarWidth(width: number): void;
+  setListWidth(width: number): void;
+}
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+/** 选择集变化后，中栏应该跟到哪里：恰好选中一个就显示它，否则保持不变 */
+function scopeAfter(selection: ReadonlySet<number>, current: Scope): Scope {
+  if (selection.size === 1) return [...selection][0];
+  if (selection.size === 0) return "all";
+  return current;
+}
+
+export const useUi = create<UiState>()(
+  persist(
+    (set, get) => ({
+      scope: "all",
+      selectedIds: EMPTY_SELECTION,
+      anchorId: null,
+      revealId: null,
+      addDialog: { open: false, tab: "microsoft" },
+      removeTarget: null,
+      sidebarWidth: SIDEBAR_WIDTH.initial,
+      listWidth: LIST_WIDTH.initial,
+
+      showAllInboxes: () => set({ scope: "all", selectedIds: EMPTY_SELECTION, anchorId: null }),
+
+      selectOnly: (id) => set({ scope: id, selectedIds: new Set([id]), anchorId: id }),
+
+      toggleSelect: (id) => {
+        const next = new Set(get().selectedIds);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        set({ selectedIds: next, anchorId: id, scope: scopeAfter(next, get().scope) });
+      },
+
+      selectRange: (orderedIds, id) => {
+        const { anchorId } = get();
+        const from = anchorId === null ? -1 : orderedIds.indexOf(anchorId);
+        const to = orderedIds.indexOf(id);
+        if (to === -1) return;
+        if (from === -1) {
+          get().selectOnly(id);
+          return;
+        }
+        const [start, end] = from <= to ? [from, to] : [to, from];
+        const next = new Set(orderedIds.slice(start, end + 1));
+        // 连选不移动起点，这样可以反复调整范围
+        set({ selectedIds: next, scope: scopeAfter(next, get().scope) });
+      },
+
+      selectMany: (ids) => {
+        const next = new Set(ids);
+        set({
+          selectedIds: next,
+          anchorId: ids.length > 0 ? ids[0] : null,
+          scope: scopeAfter(next, get().scope),
+        });
+      },
+
+      pruneSelection: (existingIds) => {
+        const { selectedIds, scope, anchorId } = get();
+        let changed = false;
+        const next = new Set<number>();
+        for (const id of selectedIds) {
+          if (existingIds.has(id)) next.add(id);
+          else changed = true;
+        }
+        const scopeGone = scope !== "all" && !existingIds.has(scope);
+        if (!changed && !scopeGone) return;
+        set({
+          selectedIds: changed ? next : selectedIds,
+          anchorId: anchorId !== null && existingIds.has(anchorId) ? anchorId : null,
+          scope: scopeGone ? scopeAfter(next, "all") : scopeAfter(next, scope),
+        });
+      },
+
+      reveal: (id) => set({ scope: id, selectedIds: new Set([id]), anchorId: id, revealId: id }),
+      clearReveal: () => set({ revealId: null }),
+
+      openAddDialog: (tab) => set((state) => ({ addDialog: { open: true, tab: tab ?? state.addDialog.tab } })),
+      setAddDialogTab: (tab) => set((state) => ({ addDialog: { ...state.addDialog, tab } })),
+      closeAddDialog: () => set((state) => ({ addDialog: { ...state.addDialog, open: false } })),
+      requestRemove: (ids) => set({ removeTarget: ids.length > 0 ? ids : null }),
+      clearRemove: () => set({ removeTarget: null }),
+
+      setSidebarWidth: (width) =>
+        set({ sidebarWidth: clamp(Math.round(width), SIDEBAR_WIDTH.min, SIDEBAR_WIDTH.max) }),
+      setListWidth: (width) => set({ listWidth: clamp(Math.round(width), LIST_WIDTH.min, LIST_WIDTH.max) }),
+    }),
+    {
+      name: "freemail.layout",
+      version: 1,
+      partialize: (state) => ({ sidebarWidth: state.sidebarWidth, listWidth: state.listWidth }),
+    },
+  ),
+);

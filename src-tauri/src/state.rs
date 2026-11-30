@@ -1,0 +1,150 @@
+//! 应用运行期间的共享状态，以及在后台跑的通道探测任务。
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use freemail_core::Error;
+use freemail_core::secrets::{FileKeyStore, KeychainKeyStore};
+use freemail_core::service::Core;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::oneshot;
+
+use crate::dto::{ProbeFinishedEvent, ProbeProgressEvent};
+
+/// 同时探测的账号数。每次探测要换令牌并登录一次，太多会被服务器限流。
+const PROBE_CONCURRENCY: usize = 8;
+/// 批量探测期间通知界面刷新账号列表的最小间隔。
+const LIST_REFRESH_INTERVAL: Duration = Duration::from_millis(400);
+
+pub const EVENT_ACCOUNTS_CHANGED: &str = "accounts://changed";
+pub const EVENT_PROBE_PROGRESS: &str = "probe://progress";
+pub const EVENT_PROBE_FINISHED: &str = "probe://finished";
+pub const EVENT_MS_LOGIN_FINISHED: &str = "auth://ms-finished";
+
+pub struct AppState {
+    pub core: Core,
+    /// 正在探测中的账号
+    probing: Mutex<HashSet<i64>>,
+    /// 进行中的浏览器登录，值是用来取消它的开关
+    logins: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    sequence: AtomicU64,
+}
+
+impl AppState {
+    pub fn open(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            core: open_core(data_dir, keychain_service)?,
+            probing: Mutex::new(HashSet::new()),
+            logins: Mutex::new(HashMap::new()),
+            sequence: AtomicU64::new(1),
+        }))
+    }
+
+    /// 生成一个本次运行内不重复的编号。
+    pub fn next_id(&self, prefix: &str) -> String {
+        format!("{prefix}-{}", self.sequence.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn is_probing(&self, account_id: i64) -> bool {
+        self.probing.lock().unwrap().contains(&account_id)
+    }
+
+    pub fn register_login(&self, flow_id: &str, cancel: oneshot::Sender<()>) {
+        self.logins.lock().unwrap().insert(flow_id.to_string(), cancel);
+    }
+
+    /// 登录结束（无论成败）后注销。返回取消开关，调用方可以用它取消仍在进行的登录。
+    pub fn take_login(&self, flow_id: &str) -> Option<oneshot::Sender<()>> {
+        self.logins.lock().unwrap().remove(flow_id)
+    }
+}
+
+/// 决定主密钥放在哪里，然后打开核心库。
+///
+/// - 开发构建一律用本地密钥文件：未签名的程序每次重新编译后访问钥匙串都会弹授权框。
+/// - 正式构建用系统钥匙串。
+/// - 全新安装而系统又没有可用的密钥服务时（常见于精简的 Linux 环境），退回到本地密钥文件；
+///   之后只要这个文件存在就一直用它，不会在两种方式之间来回切换。
+fn open_core(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<Core> {
+    let key_file = data_dir.join("master.key");
+    let file_store = FileKeyStore::new(&key_file);
+    if cfg!(debug_assertions) || key_file.exists() {
+        return Core::open(data_dir, &file_store);
+    }
+
+    match Core::open(data_dir, &KeychainKeyStore::new(keychain_service)) {
+        Err(Error::Keyring(reason)) if !data_dir.join("freemail.db").exists() => {
+            eprintln!("系统密钥服务不可用（{reason}），主密钥将保存在本地文件 {}", key_file.display());
+            Core::open(data_dir, &file_store)
+        }
+        other => other,
+    }
+}
+
+/// 在后台探测一批账号的通道。立即返回任务号，进度通过事件推给界面。
+pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> String {
+    let job_id = state.next_id("probe");
+    state.probing.lock().unwrap().extend(ids.iter().copied());
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+
+    let job = job_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let total = ids.len();
+        let mut done = 0;
+        let mut ok = 0;
+        let mut last_refresh = Instant::now();
+
+        state
+            .core
+            .probe_many(ids.clone(), PROBE_CONCURRENCY, |report| {
+                done += 1;
+                if report.outcome.is_ok() {
+                    ok += 1;
+                }
+                state.probing.lock().unwrap().remove(&report.account_id);
+
+                let _ = app.emit(
+                    EVENT_PROBE_PROGRESS,
+                    ProbeProgressEvent {
+                        job_id: job.clone(),
+                        done,
+                        total,
+                        account_id: report.account_id,
+                        email: report.email,
+                        ok: report.outcome.is_ok(),
+                        channel: report.outcome.channel,
+                        error: report.outcome.error,
+                    },
+                );
+                // 账号很多时每完成一个就刷新整个列表太频繁，隔一小段时间刷一次
+                if last_refresh.elapsed() >= LIST_REFRESH_INTERVAL {
+                    last_refresh = Instant::now();
+                    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+                }
+            })
+            .await;
+
+        // 探测期间被删除的账号不会有汇报，这里统一清掉标记
+        {
+            let mut probing = state.probing.lock().unwrap();
+            for id in &ids {
+                probing.remove(id);
+            }
+        }
+        let _ = app.emit(
+            EVENT_PROBE_FINISHED,
+            ProbeFinishedEvent {
+                job_id: job,
+                total,
+                ok,
+                failed: done - ok,
+            },
+        );
+        let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    });
+
+    job_id
+}

@@ -1,0 +1,285 @@
+{
+  "common": {
+    "cancel": "取消",
+    "close": "关闭",
+    "retry": "重试",
+    "done": "完成",
+    "back": "返回",
+    "save": "保存",
+    "optional": "可选",
+    "comma": "，"
+  },
+  "error": {
+    "unknown": "发生了未知错误，请稍后重试"
+  },
+  "shell": {
+    "resizeSidebar": "调整账号栏宽度",
+    "resizeList": "调整邮件列表宽度",
+    "notifications": "通知",
+    "previewBanner": "预览模式：这里显示的是模拟数据，不连接任何服务器，所做的操作不会保存。真实数据请在桌面程序里查看。"
+  },
+  "status": {
+    "ok": "可用",
+    "auth": "需要重新授权",
+    "error": "出错",
+    "new": "未检测",
+    "probing": "正在检测通道"
+  },
+  "provider": {
+    "microsoft": "微软邮箱",
+    "imap": "自定义 IMAP"
+  },
+  "channel": {
+    "custom": "自定义",
+    "msImap": "IMAP 通道（实时）",
+    "msGraph": "Graph 通道（定时查询）",
+    "msUnknown": "通道尚未确定"
+  },
+  "security": {
+    "tls": "SSL/TLS",
+    "starttls": "STARTTLS",
+    "none": "不加密"
+  },
+  "accounts": {
+    "add": "添加账号",
+    "listLabel": "账号列表",
+    "loadFailed": "账号列表加载失败",
+    "searchPlaceholder": "搜索邮箱、备注或服务器",
+    "clearSearch": "清空搜索",
+    "allInboxes": "全部收件箱",
+    "noMatch": "没有符合条件的账号",
+    "clearFilters": "清除搜索和筛选",
+    "selectedCount": "已选择 {{count}} 个账号",
+    "reprobeFailed": "无法开始检测",
+    "removed": "已删除 {{count}} 个账号",
+    "removeFailed": "删除失败",
+    "copied": "已复制 {{count}} 个邮箱地址",
+    "copyFailed": "复制失败",
+    "filter": {
+      "label": "按状态筛选",
+      "all": "全部",
+      "ok": "可用",
+      "problem": "异常",
+      "pending": "待检测"
+    },
+    "menu": {
+      "reprobe": "重新检测通道",
+      "relogin": "重新登录",
+      "switchToGraph": "改用 Graph 授权",
+      "copy": "复制邮箱地址",
+      "remove": "删除账号…",
+      "removeMany": "删除 {{count}} 个账号…",
+      "add": "添加账号…",
+      "selectAll": "全选"
+    },
+    "empty": {
+      "title": "还没有账号",
+      "description": "添加第一个邮箱开始使用。FreeMail 没有账号体系，所有数据只保存在这台电脑上。",
+      "options": {
+        "microsoft": {
+          "title": "微软登录",
+          "description": "Outlook、Hotmail，在浏览器里完成"
+        },
+        "import": {
+          "title": "批量导入",
+          "description": "粘贴四段式文本，一次导入几百个"
+        },
+        "imap": {
+          "title": "自定义 IMAP",
+          "description": "QQ、163、Gmail 或自建服务器"
+        }
+      }
+    },
+    "remove": {
+      "titleOne": "删除这个账号？",
+      "titleMany": "删除 {{count}} 个账号？",
+      "descriptionOne": "这个账号将从 FreeMail 中移除。此操作无法撤销，之后需要重新添加才能继续使用。",
+      "descriptionMany": "所选的 {{count}} 个账号将从 FreeMail 中移除。此操作无法撤销，之后需要重新添加才能继续使用。",
+      "more": "……以及另外 {{count}} 个",
+      "confirmOne": "删除",
+      "confirmMany": "删除 {{count}} 个账号"
+    }
+  },
+  "probe": {
+    "running": "正在检测通道",
+    "toastDone": "通道检测完成",
+    "toastSummary": "{{ok}} 个成功，{{failed}} 个失败"
+  },
+  "msLogin": {
+    "idleTitle": "使用微软账号登录",
+    "idleDescription": "适用于 Outlook、Hotmail、Live 等个人微软邮箱。登录后 FreeMail 会自动判断这个账号走 IMAP 还是 Graph 通道。",
+    "start": "打开浏览器登录",
+    "starting": "正在打开浏览器…",
+    "waitingTitle": "已在浏览器中打开登录页，等待完成…",
+    "waitingDescription": "在微软的页面上登录并同意授权后，这里会自动更新。可以先关闭这个窗口，登录不会中断。",
+    "successAdded": "账号已添加",
+    "successReauthorized": "已重新授权",
+    "addAnother": "继续添加",
+    "errorTitle": "登录没有完成",
+    "privacyNote": "登录在系统浏览器里完成，FreeMail 不经手你的密码。",
+    "toastWaiting": "已在浏览器中打开登录页，等待完成…",
+    "toastFailed": "微软登录没有完成",
+    "toastAdded": "微软账号已添加",
+    "toastReauthorized": "已重新授权",
+    "steps": {
+      "open": "打开浏览器",
+      "signIn": "在微软页面登录并授权",
+      "back": "自动回到 FreeMail"
+    }
+  },
+  "list": {
+    "multiTitle": "已选择 {{count}} 个账号",
+    "accountCount": "{{count}} 个账号",
+    "noAccounts": {
+      "title": "先添加一个账号",
+      "description": "添加邮箱之后，所有账号的邮件会汇总显示在这里。"
+    },
+    "comingSoon": {
+      "title": "这里将显示邮件",
+      "all": "收信功能会在下一个版本接入。届时所有账号的新邮件会汇总在这里。",
+      "account": "收信功能会在下一个版本接入。届时这个账号的邮件会显示在这里。"
+    },
+    "ready": {
+      "title": "账号已就绪"
+    },
+    "auth": {
+      "title": "需要重新授权",
+      "description": "这个账号的授权已经失效。",
+      "customHint": "如果密码或授权码已经更换，请删除这个账号后重新添加。"
+    },
+    "error": {
+      "title": "这个账号出错了",
+      "description": "最近一次检测没有成功。"
+    },
+    "new": {
+      "title": "还没有检测通道",
+      "description": "检测之后才知道这个账号通过哪条通道收信。",
+      "action": "检测通道"
+    },
+    "probing": {
+      "title": "正在检测通道…",
+      "description": "正在确认这个账号可以通过哪条通道收信，通常只需要几秒钟。"
+    },
+    "facts": {
+      "type": "类型",
+      "channel": "收信通道",
+      "server": "服务器",
+      "security": "加密方式",
+      "name": "备注",
+      "added": "添加时间"
+    },
+    "multi": {
+      "ok": "{{count}} 个可用",
+      "problem": "{{count}} 个异常",
+      "pending": "{{count}} 个待检测",
+      "hint": "按住 Shift 连选，按住 Cmd 或 Ctrl 逐个点选，Esc 取消多选。"
+    }
+  },
+  "reading": {
+    "postmarkCaption": "本地存储 · 开源免费",
+    "emptyTitle": "未选择邮件",
+    "emptyDescription": "在中间的列表里选中一封邮件，正文会显示在这里。",
+    "localOnly": "数据只保存在这台电脑上，无需注册"
+  },
+  "add": {
+    "title": "添加账号",
+    "description": "三种方式任选。账号信息只保存在这台电脑上。",
+    "tabs": {
+      "microsoft": "微软登录",
+      "import": "批量导入",
+      "imap": "自定义 IMAP"
+    }
+  },
+  "import": {
+    "formatIntro": "每行一个账号，四段内容之间用四个连字符隔开：",
+    "parts": {
+      "email": "邮箱",
+      "password": "密码"
+    },
+    "placeholder": "把账号粘贴到这里，或把文本文件拖进来\n\nalice@outlook.com----密码----xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx----M.C5xx_BAY.0.U.-Cg…\nbob@hotmail.com----密码----xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx----M.C5xx_SN1.0.U.-Ck…",
+    "textLabel": "要导入的账号文本",
+    "chooseFile": "选择文件",
+    "dropHere": "松开鼠标，读入这个文件",
+    "fileTooLarge": "文件超过 20 MB，请拆分后再导入",
+    "readFailed": "读取文件失败",
+    "stats": {
+      "total": "总行数",
+      "valid": "可导入",
+      "invalid": "格式错误",
+      "duplicates": "重复",
+      "existing": "已存在"
+    },
+    "invalidTitle": "{{count}} 行格式有误，导入时会被跳过",
+    "lineNo": "第 {{line}} 行",
+    "sample": "将导入：",
+    "sampleMore": " 等 {{count}} 个",
+    "footerNote": "导入后会自动检测每个账号的收信通道。",
+    "clear": "清空",
+    "run": "导入",
+    "runCount": "导入 {{count}} 个账号",
+    "running": "正在导入…",
+    "progress": {
+      "running": "正在检测收信通道…",
+      "finished": "检测完成",
+      "nothingAdded": "没有新增账号",
+      "added": "已导入 {{count}} 个账号",
+      "skippedExisting": "跳过已存在的 {{count}} 个",
+      "skippedInvalid": "忽略格式错误的 {{count}} 行",
+      "barLabel": "通道检测进度",
+      "ok": "成功",
+      "failed": "失败",
+      "filter": {
+        "all": "全部",
+        "failed": "只看失败"
+      },
+      "noFailures": "目前没有失败的账号",
+      "waitingFirst": "正在等待第一个结果…",
+      "backgroundNote": "关闭窗口不会中断检测，进度会显示在账号栏底部。",
+      "again": "继续导入",
+      "runInBackground": "在后台继续"
+    }
+  },
+  "imap": {
+    "email": "邮箱地址",
+    "password": "密码或授权码",
+    "showPassword": "显示密码",
+    "hidePassword": "隐藏密码",
+    "loginName": "登录名",
+    "loginNamePlaceholder": "留空则使用邮箱地址",
+    "serverSection": "收信服务器",
+    "presetApplied": "已按邮箱域名自动填写",
+    "presetNone": "没有找到这个域名的预设，请手动填写下面的服务器信息。",
+    "presetFailed": "查询服务器预设失败",
+    "host": "IMAP 服务器",
+    "port": "端口",
+    "portInvalid": "端口必须是 1 到 65535 之间的整数。",
+    "security": "加密方式",
+    "plainWarning": "不加密时，密码和邮件内容会以明文在网络上传输。只建议在可信的内网环境中使用。",
+    "acceptInvalidCerts": "接受自签名证书",
+    "acceptInvalidCertsHint": "仅在连接自建服务器、且确认对方可信时开启",
+    "test": "测试连接",
+    "testing": "正在测试…",
+    "saving": "正在保存…",
+    "saveFailed": "保存失败：",
+    "added": "账号已添加",
+    "footerNote": "保存时会自动再测试一次连接。",
+    "diag": {
+      "title": "连接诊断",
+      "passed": "通过",
+      "failed": "未通过",
+      "idleHint": "填好左边的信息后点“测试连接”，会依次检查这五步，并列出每一步的耗时。",
+      "ms": "{{ms}} ms",
+      "notRun": "未执行",
+      "off": "未启用",
+      "folders": "连接正常，服务器上有 {{count}} 个文件夹：",
+      "moreFolders": "等 {{count}} 个",
+      "steps": {
+        "connect": "连接服务器",
+        "tls": "建立加密",
+        "greeting": "服务器问候",
+        "login": "登录",
+        "list": "列出文件夹"
+      }
+    }
+  }
+}

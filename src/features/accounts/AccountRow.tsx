@@ -1,0 +1,104 @@
+import { memo, type MouseEvent } from "react";
+import { Tooltip as TooltipPrimitive } from "radix-ui";
+import { useTranslation } from "react-i18next";
+import type { AccountDto } from "@/ipc";
+import { formatUnread, splitEmail, statusOf, type StatusKind } from "@/lib/account";
+import { cn } from "@/lib/utils";
+import { ChannelTag } from "./ChannelTag";
+import { describeRoute } from "./describe";
+import { StatusDot } from "./StatusDot";
+
+/** 每一行占用的高度（像素），虚拟滚动按这个值排布 */
+export const ACCOUNT_ROW_HEIGHT = 30;
+
+interface AccountRowProps {
+  account: AccountDto;
+  selected: boolean;
+  /** 这一行在列表里的纵向偏移（像素），由虚拟滚动给出 */
+  start: number;
+  onClick(event: MouseEvent, account: AccountDto): void;
+  onContextMenu(account: AccountDto): void;
+}
+
+export const AccountRow = memo(function AccountRow({
+  account,
+  selected,
+  start,
+  onClick,
+  onContextMenu,
+}: AccountRowProps) {
+  const kind = statusOf(account);
+  const [local, domain] = splitEmail(account.email);
+  const dimmed = kind === "new" || kind === "probing";
+
+  return (
+    <div
+      className="absolute inset-x-0 top-0 py-px"
+      style={{ height: ACCOUNT_ROW_HEIGHT, transform: `translateY(${start}px)` }}
+    >
+      <TooltipPrimitive.Root>
+        <TooltipPrimitive.Trigger asChild>
+          <div
+            role="option"
+            aria-selected={selected}
+            data-selected={selected}
+            data-account-id={account.id}
+            onClick={(event) => onClick(event, account)}
+            onContextMenu={() => onContextMenu(account)}
+            className={cn(
+              "flex h-7 items-center gap-2 rounded-md px-2 transition-colors duration-100",
+              "hover:bg-sidebar-accent",
+              "data-[selected=true]:bg-primary/[0.11] dark:data-[selected=true]:bg-primary/[0.17]",
+            )}
+          >
+            <StatusDot kind={kind} />
+            <span className="min-w-0 flex-1 truncate font-mono text-[12px] tracking-[-0.01em]">
+              <span className={dimmed ? "text-foreground/65" : "text-foreground"}>{local}</span>
+              {domain && <span className="text-faint">@{domain}</span>}
+            </span>
+            {account.unread > 0 && (
+              <span className="shrink-0 font-mono text-[11px] font-medium text-primary tabular-nums">
+                {formatUnread(account.unread)}
+              </span>
+            )}
+            <ChannelTag account={account} />
+          </div>
+        </TooltipPrimitive.Trigger>
+        <AccountTooltip account={account} kind={kind} />
+      </TooltipPrimitive.Root>
+    </div>
+  );
+});
+
+/** 悬停提示：完整地址、状态、通道或服务器，出错时附上 lastError。 */
+function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKind }) {
+  const { t } = useTranslation();
+  return (
+    <TooltipPrimitive.Portal>
+      <TooltipPrimitive.Content
+        side="right"
+        align="start"
+        sideOffset={12}
+        collisionPadding={8}
+        className={cn(
+          "z-50 w-max max-w-[320px] rounded-lg bg-popover px-3 py-2.5 text-popover-foreground shadow-lg ring-1 ring-foreground/10",
+          "data-[state=delayed-open]:animate-in data-[state=delayed-open]:fade-in-0 data-[state=delayed-open]:slide-in-from-left-1",
+          "data-[state=closed]:animate-out data-[state=closed]:fade-out-0",
+        )}
+      >
+        <div className="font-mono text-[12px] leading-snug break-all">{account.email}</div>
+        {account.displayName && (
+          <div className="mt-0.5 text-[12px] text-muted-foreground">{account.displayName}</div>
+        )}
+        <div className="mt-2 flex items-center gap-1.5 text-[12px]">
+          <StatusDot kind={kind} />
+          <span className="font-medium">{t(`status.${kind}`)}</span>
+        </div>
+        <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
+        {account.lastError && kind !== "ok" && (
+          <p className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">{account.lastError}</p>
+        )}
+      </TooltipPrimitive.Content>
+    </TooltipPrimitive.Portal>
+  );
+}

@@ -131,7 +131,3 @@ pnpm tauri dev
 界面在 [src/](src/)，桌面接口在 [src-tauri/](src-tauri/)，邮件协议、授权和存储在 [crates/core/](crates/core/)。哪些功能还只有后端、下一步做什么，见[项目进度](docs/progress.md)。
 
 本项目**源码公开，限非商业用途**，按 [PolyForm Noncommercial 1.0.0](LICENSE) 许可。FreeMail 是独立项目，与所列邮箱服务商没有隶属关系。
-
-## 友情链接
-
-- [LINUX DO 社区](https://linux.do/)

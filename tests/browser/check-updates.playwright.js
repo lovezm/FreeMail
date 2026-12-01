@@ -12,6 +12,9 @@ async p => {
   const preview = footer(p);
   const previewVersion = await p.evaluate(async () => (await import("/src/ipc/index.ts")).api.appVersion());
   await preview.getByText("v" + previewVersion, { exact: true }).waitFor();
+  const homeUrl = "https://github.com/lovezm/FreeMail";
+  const home = page => footer(page).getByRole("link", { name: "打开 GitHub 项目主页" });
+  assert(await home(p).getAttribute("href") === homeUrl && await home(p).getAttribute("target") === "_blank", "浏览器主页链接应指向仓库并另开标签页");
   await preview.getByRole("button", { name: "检测更新" }).click();
   await preview.getByText("模拟结果：尚未找到公开的正式版本。", { exact: true }).waitFor();
 
@@ -23,7 +26,7 @@ async p => {
       external.push(r.request().url()); return r.abort();
     });
     await w.addInitScript(() => {
-      const s = window.updateQA = { checks: 0, opens: 0, hold: null, next: "pending", openFails: false };
+      const s = window.updateQA = { checks: 0, opens: 0, homes: [], hold: null, next: "pending", openFails: false };
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
       window.__TAURI_INTERNALS__ = {
         transformCallback() { return 1; },
@@ -36,6 +39,7 @@ async p => {
             if (s.next === "error") throw { code: "update_network", message: "网络不可用（测试）。" };
             return { status: s.next === "ahead" ? "upToDate" : s.next, latestVersion: s.next === "available" ? "3.10.0" : s.next === "upToDate" ? "3.9.7" : s.next === "ahead" ? "3.8.0" : null };
           }
+          if (command === "mail_open_link") { s.homes.push(args.url); return; }
           if (command === "open_app_releases") {
             if (Object.keys(args).length) throw Error("打开发布页不应接收外部地址");
             s.opens++; if (s.openFails) throw Error("测试打开浏览器失败"); return;
@@ -52,6 +56,11 @@ async p => {
     const f = footer(w);
     await f.getByText("v3.9.7", { exact: true }).waitFor();
     assert(await w.evaluate(() => window.updateQA.checks === 0), "启动只能读取本机版本");
+    await home(w).focus();
+    await home(w).press("Enter");
+    await w.waitForFunction(() => window.updateQA.homes.length === 1);
+    assert(await w.evaluate(u => window.updateQA.homes[0] === u && !window.updateQA.checks && !window.updateQA.opens, homeUrl), "主页图标只打开项目仓库，不检测更新或打开发行页");
+    assert(w.url() === url.href, "邮箱窗口不应被主页替换");
     const check = f.getByRole("button", { name: "检测更新", exact: true });
     const open = f.getByRole("button", { name: "打开官方发布页" });
     await check.evaluate(el => { el.click(); el.click(); });

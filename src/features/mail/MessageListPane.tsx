@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Download, Forward, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
-import { emptyMailSelection, mailMenuSnapshot, pickMail, pruneMailSelection } from "./mailSelection";
+import { emptyMailSelection, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { StatusDot } from "@/features/accounts/StatusDot";
 import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
@@ -151,6 +152,18 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
   function go(next: number) {
     select(key, null); setTarget(null); setMarked(emptyMailSelection()); setPage(next);
   }
+  const menuOwners = useMemo(() => !target ? null : {
+    row: ownersOfSelectedMail([target.row], members),
+    checked: ownersOfSelectedMail(target.checked, members),
+  }, [target, members]);
+  function openOwnerAction(kind: "refresh" | "export", owners: readonly AccountDto[] | null, fromMenu = false) {
+    if (!owners?.length) {
+      toast.error("选中邮件的所属邮箱已变化，请刷新列表后重试");
+      return;
+    }
+    movingFocusToDialog.current = fromMenu;
+    useUi.getState().openAccountAction(kind, owners);
+  }
   function markPage() { setMarked({ ids: new Set(pageIds), anchor: pageIds[0] ?? null }); }
   function onRemoved(removed: number[]) {
     const completed = new Set(removed);
@@ -215,6 +228,15 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
       <ContextMenuLabel className="max-w-64 truncate">{target?.row.subject || t("mail.noSubject")}</ContextMenuLabel>
       <ContextMenuSeparator />
       <ContextMenuItem disabled={!target} onSelect={() => { if (target) openAction({ kind: "forward", row: target.row }); }}><Forward />转发这封邮件</ContextMenuItem>
+      <ContextMenuItem disabled={!menuOwners?.row?.some(a => a.provider === "microsoft")} onSelect={() => {
+        openOwnerAction("refresh", menuOwners?.row ?? null, true);
+      }}><KeyRound />刷新这封邮件所属邮箱的令牌</ContextMenuItem>
+      <ContextMenuItem disabled={!menuOwners?.checked?.some(a => a.provider === "microsoft")} onSelect={() => {
+        openOwnerAction("refresh", menuOwners?.checked ?? null, true);
+      }}><KeyRound />刷新选中邮件所属邮箱的令牌</ContextMenuItem>
+      <ContextMenuItem disabled={!target?.checked.length} onSelect={() => {
+        openOwnerAction("export", menuOwners?.checked ?? null, true);
+      }}><FileOutput />导出选中邮件所属邮箱凭据</ContextMenuItem>
       {(["local", "purge"] as const).map(kind => {
         const permanent = kind === "purge";
         const Icon = permanent ? ShieldAlert : Trash2;
@@ -232,13 +254,15 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
     </ContextMenuContent>
   </ContextMenu>;
   return <>
-    {items.length > 0 && <div className="flex shrink-0 items-center gap-2 border-b px-2.5 py-1.5 text-[11px] text-muted-foreground">
+    {items.length > 0 && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-2.5 py-1.5 text-[11px] text-muted-foreground">
       <label className="flex cursor-pointer items-center gap-1.5" title="仅作用于当前页：Ctrl / ⌘ + A 全选，Shift 连选，Ctrl / ⌘ 点选不连续邮件。">
         <input type="checkbox" checked={allMarked} ref={el => { if (el) el.indeterminate = markedCount > 0 && !allMarked; }}
           onChange={() => { if (allMarked) setMarked(emptyMailSelection()); else markPage(); }}
           className="size-3.5 cursor-pointer accent-primary" />全选本页
       </label>
       <span className="ml-auto tabular-nums" role="status" aria-live="polite">已选 {markedCount} 封</span>
+      {markedCount > 0 && <button type="button" aria-haspopup="dialog" className="rounded text-primary underline-offset-2 hover:underline"
+        onClick={() => openOwnerAction("export", ownersOfSelectedMail(items.filter(row => marked.ids.has(row.id)), members))}>导出所属邮箱凭据</button>}
       {markedCount > 0 && <button className="text-primary underline-offset-2 hover:underline" onClick={() => setMarked(emptyMailSelection())}>清除选择</button>}
     </div>}
     <div ref={list} tabIndex={-1} key={page} onKeyDown={(e) => {

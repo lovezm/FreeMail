@@ -37,6 +37,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
   const { t } = useTranslation();
   const selectedIds = useUi((state) => state.selectedIds);
   const revealId = useUi((state) => state.revealId);
+  const openAccountEditor = useUi((state) => state.openAccountEditor);
   const savedCollapsed = useUi((state) => state.collapsedGroups);
   // 查询结果默认展开；只在当前筛选视图里折叠，不覆盖普通视图的折叠偏好。
   const [filteredCollapsed, setFilteredCollapsed] = useState<string[]>([]);
@@ -177,6 +178,15 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
     if ((event.target as HTMLElement).closest("[data-group-header]") && event.key !== "Escape") return;
     const ui = useUi.getState();
 
+    if ((event.key === "Enter" || event.key === "F2") && !mod && !event.shiftKey && !event.altKey && !event.repeat && ui.selectedIds.size === 1) {
+      const [id] = ui.selectedIds;
+      if (rowIndexById.has(id)) {
+        event.preventDefault();
+        openAccountEditor(id);
+      }
+      return;
+    }
+
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (orderedIds.length === 0) return;
@@ -225,6 +235,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
           role="listbox"
           aria-multiselectable="true"
           aria-label={t("accounts.listLabel")}
+          aria-keyshortcuts="Enter F2"
           tabIndex={0}
           onKeyDown={handleKeyDown}
           onContextMenu={(event) => {
@@ -258,6 +269,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
                   account={row.account}
                   selected={selectedIds.has(row.account.id)}
                   onClick={handleClick}
+                  onEdit={openAccountEditor}
                   onContextMenu={handleRowContextMenu}
                   start={item.start}
                 />

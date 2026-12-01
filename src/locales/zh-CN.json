@@ -230,6 +230,7 @@
   "accounts": {
     "add": "添加账号",
     "listLabel": "账号列表",
+    "editHint": "双击编辑账号并查看本机凭据",
     "loadFailed": "账号列表加载失败",
     "searchPlaceholder": "搜索邮箱、备注或服务器",
     "clearSearch": "清空搜索",
@@ -250,6 +251,7 @@
       "pending": "待检测"
     },
     "menu": {
+      "edit": "编辑账号与凭据",
       "reprobe": "重新检测通道",
       "relogin": "重新登录",
       "switchToGraph": "改用 Graph 授权",

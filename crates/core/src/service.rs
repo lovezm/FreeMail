@@ -2,6 +2,10 @@
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
 mod receiving;
+mod token_status;
+#[cfg(test)]
+mod token_receive_tests;
+pub use token_status::TokenStatus;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -210,13 +214,16 @@ impl Core {
         let (update, mut needs_probe) = match account.provider {
             Provider::Microsoft => {
                 let client_id = normalize_client_id(edit.client_id.as_deref())?;
-                let changed = client_id != account.oauth_client_id;
+                // 四段式可能显式保存了内置标识。实际应用相同时不要仅因存储表示不同
+                // 重置端点、触发联网验证或改写导入来源。
+                let changed = !client_id.as_deref().unwrap_or(BUILTIN_CLIENT_ID)
+                    .eq_ignore_ascii_case(account.oauth_client_id.as_deref().unwrap_or(BUILTIN_CLIENT_ID));
                 let update = AccountUpdate {
                     login_name: None,
                     server_id: None,
                     group_id: edit.group_id,
                     note,
-                    oauth_client_id: client_id,
+                    oauth_client_id: if changed { client_id } else { account.oauth_client_id.clone() },
                 };
                 (update, changed)
             }
@@ -224,6 +231,8 @@ impl Core {
                 let server_id = edit
                     .server_id
                     .ok_or_else(|| Error::Invalid("请为这个账号选择一个邮局".into()))?;
+                let server = self.store.get_server(server_id)?;
+                check_password_imap_host(&server.host)?;
                 let login_name = non_empty(edit.login_name.as_deref())
                     .filter(|name| !name.eq_ignore_ascii_case(&account.email));
                 let changed =
@@ -263,20 +272,9 @@ impl Core {
             }
         };
 
-        self.store.update_account(id, &update)?;
-        if let Some(password) = new_password {
-            if password.is_empty() {
-                self.store.delete_secret(id, SecretKind::Password)?;
-            } else {
-                self.store.put_secret(id, SecretKind::Password, password)?;
-            }
-            // 微软账号的密码不参与登录，改它不需要重新验证
-            needs_probe |= account.provider == Provider::Imap;
-        }
-        if let Some(token) = new_token {
-            self.store.put_secret(id, SecretKind::RefreshToken, token)?;
-            needs_probe = true;
-        }
+        self.store.update_account_with_secrets(id, &update, new_password, new_token)?;
+        // 微软账号的密码只是本地存档；仅真正参与认证的变更需要重新验证。
+        needs_probe |= new_token.is_some() || (account.provider == Provider::Imap && new_password.is_some());
         if needs_probe {
             // 旧凭据换出来的访问令牌不能再用
             self.tokens.forget(id);
@@ -284,12 +282,12 @@ impl Core {
         Ok((self.store.get_account(id)?, needs_probe))
     }
 
-    /// 取出账号的凭据明文。只在用户点击查看时调用。
+    /// 仅在用户打开本地编辑窗口时读取，不刷新令牌，不连接邮箱。
     pub fn account_secrets(&self, id: i64) -> Result<AccountSecrets> {
-        let account = self.store.get_account(id)?;
+        let (account, password, refresh_token) = self.store.account_credentials(id)?;
         Ok(AccountSecrets {
-            password: self.store.get_secret(id, SecretKind::Password)?,
-            refresh_token: self.store.get_secret(id, SecretKind::RefreshToken)?,
+            password,
+            refresh_token,
             client_id: (account.provider == Provider::Microsoft).then(|| {
                 account
                     .oauth_client_id
@@ -849,9 +847,7 @@ impl Core {
                         "{email} 已经作为自定义 IMAP 账号添加过，请先删除再用微软登录"
                     )));
                 }
-                self.store.set_oauth_client(existing.id, None)?;
-                self.store
-                    .put_secret(existing.id, SecretKind::RefreshToken, refresh_token)?;
+                self.store.replace_oauth_credentials(existing.id, None, Some(refresh_token))?;
                 self.tokens.forget(existing.id);
                 existing.id
             }
@@ -1233,6 +1229,106 @@ mod tests {
     }
 
     // ---------- 编辑、查看凭据、导出 ----------
+
+    #[test]
+    fn 编辑器离线查看和仅改备注不会提交打开时的旧令牌() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-editor-{:016x}", getrandom::u64().unwrap()));
+        let keys = crate::secrets::MemoryKeyStore::default();
+        let open = || -> Result<_> {
+            let store = Arc::new(Store::open(&dir.join("fixture.db"), Cipher::load_or_create(&keys)?)?);
+            let no_http = Arc::new(FakeHttp::new(|_| panic!("本地操作不应发送 HTTP 请求")));
+            let tester = Arc::new(FakeTester::default());
+            Ok((Core::with_parts(store.clone(), no_http.clone(), tester.clone()), store, tester))
+        };
+        let (ms, imap) = {
+            let (core, store, tester) = open()?;
+            let ms = store.insert_account(
+                &NewAccount::microsoft("one@example.invalid", None),
+                &[(SecretKind::RefreshToken, "fixture-opened")],
+            )?;
+            let office = store.save_server(&server_input("本地示例", "imap.example.invalid", &[]))?;
+            let imap = store.insert_account(
+                &NewAccount::password("two@example.invalid", office.id, AccountState::Ok),
+                &[(SecretKind::Password, "fixture-imap-password")],
+            )?;
+            let shown = core.account_secrets(ms)?;
+            assert!(shown.password.is_none());
+            assert_eq!(shown.client_id.as_deref(), Some(BUILTIN_CLIENT_ID));
+            assert_eq!(shown.refresh_token.as_deref(), Some("fixture-opened"));
+            let local = core.account_secrets(imap)?;
+            assert_eq!(local.password.as_deref(), Some("fixture-imap-password"));
+            assert!(local.client_id.is_none() && local.refresh_token.is_none());
+
+            // 四段导入也可能直接存下内置 ID，只改备注不会触发探测或清掉早已验证的端点。
+            let explicit = store.insert_account(
+                &NewAccount::microsoft("imported@example.invalid", Some(BUILTIN_CLIENT_ID.to_owned())),
+                &[(SecretKind::RefreshToken, "fixture-explicit")],
+            )?;
+            store.set_token_endpoint(explicit, microsoft::TOKEN_URL_LIVE)?;
+            let (a, needs_probe) = core.edit_account(explicit, &AccountEdit {
+                client_id: Some(BUILTIN_CLIENT_ID.to_owned()), note: Some("备注".into()), ..Default::default()
+            })?;
+            assert!(!needs_probe);
+            assert_eq!(a.oauth_token_endpoint.as_deref(), Some(microsoft::TOKEN_URL_LIVE));
+
+            // 用户阅读期间后台已经轮换。仅改备注，不得把打开时展示的值写回。
+            store.commit_refresh(&core.get_account(ms)?, "fixture-opened", Some("fixture-rotated"), microsoft::TOKEN_URL_CONSUMERS)?;
+            let (a, needs_probe) = core.edit_account(ms, &AccountEdit {
+                note: Some("仅整理本地备注".into()),
+                client_id: shown.client_id,
+                ..Default::default()
+            })?;
+            assert!(a.oauth_client_id.is_none() && !needs_probe);
+            assert_eq!(core.account_secrets(ms)?.refresh_token.as_deref(), Some("fixture-rotated"));
+            let (_, needs_probe) = core.edit_account(ms, &AccountEdit {
+                client_id: Some(CID.into()),
+                password: Some("fixture-saved-password".into()),
+                ..Default::default()
+            })?;
+            assert!(needs_probe);
+            assert!(tester.imap_calls.lock().unwrap().is_empty());
+            assert!(tester.graph_calls.lock().unwrap().is_empty());
+            (ms, imap)
+        };
+        {
+            let (core, _, _) = open()?;
+            let reopened = core.account_secrets(ms)?;
+            assert_eq!(reopened.password.as_deref(), Some("fixture-saved-password"));
+            assert_eq!(reopened.refresh_token.as_deref(), Some("fixture-rotated"));
+            assert_eq!(reopened.client_id.as_deref(), Some(CID));
+            let (_, needs_probe) = core.edit_account(ms, &AccountEdit {
+                client_id: Some(CID.into()),
+                password: Some(String::new()),
+                ..Default::default()
+            })?;
+            assert!(!needs_probe);
+            assert!(core.account_secrets(ms)?.password.is_none());
+            assert_eq!(core.account_secrets(imap)?.password.as_deref(), Some("fixture-imap-password"));
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn 编辑器禁止把普通密码账号改到微软授权端点() -> Result<()> {
+        let (core, store, http) = core_with(FakeTester::default());
+        let server = store.save_server(&server_input("测试", "imap.example.invalid", &[]))?;
+        let id = store.insert_account(
+            &NewAccount::password("two@example.invalid", server.id, AccountState::Ok),
+            &[(SecretKind::Password, "fixture-imap-password")],
+        )?;
+        let microsoft = store.find_server_by_domain("hotmail.com")?.unwrap();
+        let error = core.edit_account(id, &AccountEdit {
+            server_id: Some(microsoft.id),
+            password: Some("not-applied".into()),
+            ..Default::default()
+        }).unwrap_err();
+        assert!(matches!(error, Error::Invalid(ref hint) if hint.contains("微软授权")));
+        assert_eq!(core.get_account(id)?.server_id, Some(server.id));
+        assert_eq!(core.account_secrets(id)?.password.as_deref(), Some("fixture-imap-password"));
+        assert!(http.calls().is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn 编辑微软账号的凭据后需要重新验证() {

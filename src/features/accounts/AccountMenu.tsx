@@ -2,7 +2,7 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { useQuery } from "@tanstack/react-query";
 import { useReader, useStartReceive } from "@/features/mail/useMailbox";
 import { api, type MailScope } from "@/ipc";
-import { Download, MailOpen, Check, Copy, FolderInput, FolderMinus, FolderPlus, ListChecks, LogIn, PencilLine, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
+import { Download, MailOpen, Check, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, PencilLine, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
@@ -17,6 +17,7 @@ import { canRelogin, canSwitchToGraph } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
 import { copyEmails, moveToGroup, reloginAccount, reprobeAccounts, switchAccountToGraph } from "./actions";
+import { copyFourPart } from "./accountExport";
 
 interface AccountMenuItemsProps {
   /** 这次操作针对的账号（单个或多个） */
@@ -31,7 +32,7 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
   const single = targets.length === 1 ? targets[0] : null;
   const allProbing = targets.every((account) => account.probing);
   /** 所有目标账号都在同一个分组时，这就是那个分组（null 表示都未分组）；否则为 undefined */
-  const commonGroupId = targets.every((account) => account.groupId === targets[0].groupId)
+  const commonGroupId = targets.length && targets.every((account) => account.groupId === targets[0].groupId)
     ? targets[0].groupId
     : undefined;
 
@@ -47,10 +48,18 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
       </ContextMenuLabel>
       <ContextMenuSeparator />
 
+      {single && <ContextMenuItem onSelect={() => useUi.getState().openAccountEditor(single.id)}>
+        <PencilLine />{t("accounts.menu.edit")}
+      </ContextMenuItem>}
       <MailMenu scope={{ kind: "accounts", ids }} />
       <ContextMenuItem disabled={allProbing} onSelect={() => void reprobeAccounts(ids)}>
         <RefreshCw />
         {t("accounts.menu.reprobe")}
+      </ContextMenuItem>
+      <ContextMenuItem disabled={!targets.some(a => a.provider === "microsoft")}
+        title="验证所选微软邮箱的刷新令牌；使用密码或授权码的邮箱无需刷新"
+        onSelect={() => useUi.getState().openAccountAction("refresh", targets)}>
+        <KeyRound />{single ? "刷新令牌" : "刷新所选账号令牌"}
       </ContextMenuItem>
       {single && canRelogin(single) && (
         <ContextMenuItem onSelect={() => reloginAccount(single)}>
@@ -100,6 +109,13 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
       <ContextMenuItem onSelect={() => void copyEmails(targets)}>
         <Copy />
         {t("accounts.menu.copy")}
+      </ContextMenuItem>
+      {single?.provider === "microsoft" && <ContextMenuItem onSelect={() => void copyFourPart(single)}
+        title="将本机最新保存的四段式明文凭据复制到系统剪贴板">
+        <KeyRound />复制四段式
+      </ContextMenuItem>}
+      <ContextMenuItem disabled={!targets.length} onSelect={() => useUi.getState().openAccountAction("export", targets)}>
+        <FileOutput />导出所选账号凭据
       </ContextMenuItem>
 
       <ContextMenuSeparator />

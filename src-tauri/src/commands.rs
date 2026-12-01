@@ -118,10 +118,22 @@ pub async fn account_update(
     })
 }
 
-/// 取出账号的凭据明文。只在用户点击"查看"或"复制"时调用。
+/// 账号编辑窗口按单个编号读取本地凭据；此命令不验证或刷新令牌。
 #[tauri::command]
 pub async fn account_secrets(state: Shared<'_>, id: i64) -> CommandResult<AccountSecretsDto> {
     Ok(state.core.account_secrets(id)?.into())
+}
+
+/// 只查本机已观测到的时间；状态面板不访问微软、不回传凭据。
+#[tauri::command]
+pub async fn account_token_status(state: Shared<'_>, id: i64) -> CommandResult<freemail_core::service::TokenStatus> {
+    Ok(state.core.account_token_status(id)?)
+}
+
+/// 用户在单账号编辑窗显式触发。与收信共用凭据、轮换保护及网络设置。
+#[tauri::command]
+pub async fn account_token_refresh(state: Shared<'_>, id: i64) -> CommandResult<freemail_core::service::TokenStatus> {
+    Ok(state.core.account_token_refresh(id).await?)
 }
 
 #[tauri::command]
@@ -164,11 +176,6 @@ pub async fn account_export_save(
     state: Shared<'_>,
     ids: Option<Vec<i64>>,
 ) -> CommandResult<ExportSaveDto> {
-    let exported = state.core.export(ids.as_deref())?;
-    if exported.exported == 0 {
-        return Err(AppError::new("invalid", "没有可以导出的账号"));
-    }
-
     // 命令运行在后台线程上，可以阻塞等待用户选择
     let chosen = app
         .dialog()
@@ -177,20 +184,27 @@ pub async fn account_export_save(
         .set_file_name("FreeMail-账号导出.txt")
         .add_filter("文本文件", &["txt"])
         .blocking_save_file();
-    let Some(chosen) = chosen else {
-        return Ok(ExportSaveDto {
-            saved: false,
-            path: None,
-            exported: 0,
-            skipped: Vec::new(),
-        });
-    };
-    let path = chosen
-        .into_path()
-        .map_err(|e| AppError::new("io", format!("无法使用所选的位置：{e}")))?;
-    write_private(&path, &exported.text)
-        .map_err(|e| AppError::new("io", format!("写入文件失败：{e}")))?;
+    let path = chosen.map(|choice| choice.into_path())
+        .transpose().map_err(|e| AppError::new("io", format!("无法使用所选的位置：{e}")))?;
+    save_chosen_export(path.as_deref(), || state.core.export(ids.as_deref()))
+}
 
+/// 先选文件，再读取每个账号当下的凭据；取消或全部被跳过时不碰目标文件。
+fn save_chosen_export(
+    path: Option<&Path>,
+    read: impl FnOnce() -> freemail_core::Result<freemail_core::export::Exported>,
+) -> CommandResult<ExportSaveDto> {
+    let Some(path) = path else {
+        return Ok(ExportSaveDto { saved: false, path: None, exported: 0, skipped: vec![] });
+    };
+    let exported = read()?;
+    if exported.exported == 0 {
+        return Ok(ExportSaveDto {
+            saved: false, path: None, exported: 0, skipped: skipped(exported.skipped),
+        });
+    }
+    write_private(path, &exported.text)
+        .map_err(|e| AppError::new("io", format!("写入文件失败：{e}")))?;
     Ok(ExportSaveDto {
         saved: true,
         path: Some(path.display().to_string()),
@@ -199,17 +213,57 @@ pub async fn account_export_save(
     })
 }
 
-/// 写出只有当前用户可读写的文件。导出的内容是明文密码和令牌。
+/// 同目录写齐再替换，不截断旧文件、不跟随目标符号链接。临时文件在 Unix 创建时即为 0600。
 fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod export_save_tests {
+    use super::*;
+    use freemail_core::export::{Exported, Skipped};
+
+    #[test]
+    fn 取消不读取凭据而全跳过不会覆盖原文件() {
+        let cancelled = save_chosen_export(None, || panic!("取消不应读取凭据")).unwrap();
+        assert!(!cancelled.saved && cancelled.skipped.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("选定文件.txt");
+        std::fs::write(&target, "原有内容").unwrap();
+        let saved = save_chosen_export(Some(&target), || Ok(Exported {
+            skipped: vec![Skipped { email: "账号 #1".into(), reason: "账号已不存在".into() }],
+            ..Default::default()
+        })).unwrap();
+        assert!(!saved.saved && saved.path.is_none());
+        assert_eq!(saved.skipped.len(), 1);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "原有内容");
     }
-    options.open(path)?.write_all(content.as_bytes())
+
+    #[cfg(unix)]
+    #[test]
+    fn 替换公开旧文件后权限为私有且不会写穿目标符号链接() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("导出.txt");
+        std::fs::write(&path, "旧内容").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, "新内容").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "新内容");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let link = dir.path().join("链接");
+        symlink(&path, &link).unwrap();
+        write_private(&link, "另一份内容").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "新内容");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "另一份内容");
+        assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
 }
 
 // ---------- 分组 ----------

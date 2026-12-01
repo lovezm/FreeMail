@@ -9,7 +9,9 @@
 
 FreeMail brings your mailboxes into one view: choose accounts or groups on the left, filter messages in the middle, and read the original HTML layout on the right. The app connects to your mail providers directly. There is no FreeMail account to create, and your messages do not pass through a FreeMail server.
 
-**FreeMail is currently available as source code. There are no published installers yet.** You can run the desktop app from source or try the browser preview with sample data and no mailbox password. [Run from source](#run-from-source) · [Project status](docs/progress.en.md) · [Noncommercial license](LICENSE)
+[Downloads](https://github.com/lovezm/FreeMail/releases) · [Install and check for updates](#install-and-check-for-updates) · [Run from source](#run-from-source) · [Project status](docs/progress.en.md) · [Noncommercial license](LICENSE)
+
+Download installers only from this repository’s Releases. If no stable release is listed yet, run from source or try the preview with sample accounts.
 
 ![FreeMail’s three-pane layout with grouped accounts on the left, a message list in the middle, and an HTML email on the right. All data shown is fictional.](docs/images/mailbox-preview.png)
 
@@ -45,6 +47,9 @@ Either action can target **the message you right-clicked** or **the N selected m
 | --- | --- |
 | Manage mail servers | The server button next to Add Account lets you add or edit IMAP/SMTP profiles and test the incoming and outgoing connections separately. Presets include Hotmail/Outlook, QQ, NetEase 163/126/Yeah, Gmail, iCloud, and Yahoo. A successful handshake does not prove an account is authorized to send or receive mail. |
 | Use iCloud or Hide My Email | Use an app-specific password for your primary iCloud mailbox. A Hide My Email address is a forwarding alias: link it locally to the account that receives its mail. FreeMail neither sets a separate password for the alias nor changes forwarding settings at Apple. |
+| View or edit an account | Double-click an account in the sidebar, or choose its edit action in the context menu. The editor shows the locally saved password and, for Microsoft accounts, the effective client ID and saved refresh token. You can copy or edit individual values. Opening the editor does not sign in; canceling discards changes. The email address identifies the account and is read-only. |
+| Export credentials | Right-click a Microsoft account or open its editor to copy its four-field record. For a batch, select sidebar accounts and use their export action, or check messages and export their owning accounts. Copy the results or save a text file. Each local account appears once; a Microsoft account without a saved password has an empty second field. |
+| Refresh Microsoft tokens | Right-click one sidebar account, or select several and right-click within the selection. Choose the token refresh action, review the accounts, then start. The message context menu can also refresh the owner of the clicked message or the owners of all checked messages. Each local account is verified once; password-based mailboxes are skipped. |
 | Organize accounts | Search or filter the sidebar, create groups, and move accounts between them. Right-click one or more accounts to set or clear their notes. Deleting a group keeps its accounts. |
 | Adjust concurrency or use a proxy | The setting controls **how many accounts are fetched at once**: 40 by default, adjustable from 1 to 128. Manual send and receive use a direct connection by default. You can configure an HTTP or SOCKS5 proxy; if it fails, the app does not fall back to a direct connection. |
 | View images and links | Embedded bitmap images can display offline. Remote images are blocked until you choose to show images for that message. If a mail proxy is enabled, FreeMail does not connect directly to image hosts. Both the message body and the link list below it let you open or copy links. |
@@ -60,9 +65,29 @@ other_email----password_or_app_password
 
 Paste the text or choose a file. The current import screen shows only the four-field example, but both formats work. For non-Microsoft accounts, import matches the address against registered domains. The bulk mail-server and group selectors are not yet in the UI. For personal Microsoft accounts, FreeMail probes IMAP first, then tries Graph if IMAP permissions or sign-in do not work. A read-only grant does not authorize sending or server-side deletion.
 
+## Install and check for updates
+
+Visit [official releases](https://github.com/lovezm/FreeMail/releases). Linux x64 users can choose a Debian/Ubuntu `.deb` or a portable `.AppImage` (enable execution in the file properties). On Windows x64, use `_setup.exe`. On macOS, check **About This Mac**: choose `_macos_arm64.dmg` for Apple silicon or `_macos_x64.dmg` for Intel.
+
+**First launch on macOS:** Download the DMG and `SHA256SUMS` from the same release into one directory. In that directory, run:
+
+```bash
+shasum -a 256 --check --ignore-missing SHA256SUMS
+```
+
+Check that **your DMG’s filename** is reported as `OK`. Open the DMG and drag FreeMail into Applications. Double-click the installed app, or run:
+
+```bash
+open "/Applications/FreeMail.app"
+```
+
+The build is ad-hoc signed, not Developer ID signed or notarized. If macOS says it cannot verify the developer, attempt to open the app once, then choose **System Settings → Privacy & Security → Open Anyway** and confirm. The command launches the app; it does not bypass that approval. Leave system-wide security enabled. Stop if the checksum differs or macOS reports malware. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
+
+**Check for updates:** The lower-left corner shows the running version. Choose the update check to contact GitHub; if a stable update is available, open its official releases page to download it. FreeMail does not silently download or install updates, or include mailbox data in the request.
+
 ## Run from source
 
-Install **Rust 1.94+, Node.js 22.18+, and pnpm 10**, along with the [Tauri 2 prerequisites for your platform](https://tauri.app/start/prerequisites/). This round of desktop testing was on macOS. Windows and Linux installers have not been tested or released.
+Install **Rust 1.94+, Node.js 22.18+, and pnpm 10**, along with the [Tauri 2 prerequisites for your platform](https://tauri.app/start/prerequisites/). The browser preview also reads the current version via Cargo.
 
 ```bash
 git clone https://github.com/lovezm/FreeMail.git
@@ -76,12 +101,23 @@ pnpm tauri dev
 | `pnpm dev` | Preview the UI in a browser with sample accounts; no connection to a real mail server |
 | `pnpm build` | Type-check and build the frontend |
 | `pnpm test:mail-selection` | Test message selection, action targets, and batch operations |
+| `node --test scripts/package-release.test.mjs` | Test manual release rules, tags, installers, and checksums locally without publishing to GitHub |
 | `cargo test --workspace --locked` | Test the desktop shell and Rust core; cases requiring external accounts or services are skipped by default |
 | `pnpm tauri build` | Build a bundle for the current platform; a local build is not an officially signed release |
+
+### Maintainers: build installers
+
+**Pushing code or tags never triggers packaging.** Open **Actions**, select [Package FreeMail](.github/workflows/package.yml), choose **Run workflow**, and select the branch to release. One manual run builds all platforms at that commit. Only after every installer is ready and `SHA256SUMS` is generated does it publish a GitHub Release. No pre-existing tag is needed: for example, version `0.1.0` publishes as `v0.1.0`. Existing public releases are not overwritten. The release starts with direct download links by operating system, chip, and installation method, followed by the changelog.
+
+To bump a version, edit `[workspace.package].version` in the root `Cargo.toml`, run `cargo check --workspace`, and commit the updated `Cargo.lock` alongside it. The workflow must exist on the default branch and Actions must be allowed to publish releases.
 
 ## Where is my data stored?
 
 Accounts and mail are cached in a local SQLite database. **Passwords, refresh tokens, message bodies, and proxy settings are encrypted; the database as a whole is not.** List fields such as subjects, senders, account addresses, and dates remain in plain text. Access tokens stay in memory.
+
+**How do I check my account?** Double-click a Microsoft mailbox in the sidebar to view its authorization status. It shows the last successful exchange, the last time a replacement refresh token was saved, and the expiry reported for the current in-memory mail access token. Older installations without recorded exchanges show unknown, not a deadline based on import time. Choose **Verify and refresh now** to contact Microsoft using the mail proxy settings without fetching or sending mail. Success confirms the grant at that moment; a network error does not mean the grant has expired.
+
+**When do Microsoft tokens refresh?** When fetching mail, FreeMail requests a token if it has no cached access token for that resource or the token has five minutes or less left. If Microsoft returns a new refresh token, FreeMail encrypts and saves it locally. Repeated fetches usually reuse the cached access token. Export reads the latest saved values without refreshing; the app does not renew tokens while closed. For most flows the default refresh-token lifetime is 90 days, but a token can be revoked earlier and require sign-in again. [Microsoft’s token lifetime documentation](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens)
 
 Release builds use the system keychain when available. They fall back to a local key file only on a fresh install with no working system credential store. Development builds use a separate data directory and a local key file. Do not share your database, `master.key`, account import/export files, or screenshots containing real messages. Loading a remote image can tell its sender that you opened the message.
 

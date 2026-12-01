@@ -113,6 +113,8 @@ pub struct TokenSet {
     /// 微软每次刷新通常都会给一个新的刷新令牌，调用方必须保存它
     pub refresh_token: Option<String>,
     pub expires_at: Instant,
+    /// 只记录服务端明确给出的访问令牌期限。缓存用的缺省值不用于展示。
+    pub reported_expiry_ms: Option<i64>,
     /// 实际授予的权限范围；旧端点可能不返回
     pub scope: Option<String>,
     pub id_token: Option<String>,
@@ -163,7 +165,7 @@ impl From<TokenFailure> for Error {
 struct TokenOk {
     access_token: String,
     refresh_token: Option<String>,
-    expires_in: Option<u64>,
+    expires_in: Option<serde_json::Value>,
     scope: Option<String>,
     id_token: Option<String>,
 }
@@ -227,10 +229,25 @@ async fn request(
         let ok: TokenOk = serde_json::from_str(&response.body).map_err(|_| {
             TokenFailure::new(TokenFailureKind::Other, "微软返回了无法识别的令牌应答")
         })?;
+        if ok.access_token.trim().is_empty() {
+            return Err(TokenFailure::new(TokenFailureKind::Other, "微软未返回有效的访问令牌"));
+        }
+        // 个人账号的旧端点也可能把秒数编码成字符串；异常/缺省值不冒充已知期限。
+        let seconds = ok.expires_in.as_ref().and_then(|v| {
+            v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        });
+        let instant = Instant::now();
+        let reported = seconds.and_then(|s| {
+            let expiry = instant.checked_add(Duration::from_secs(s))?;
+            let millis = i64::try_from(s).ok()?.checked_mul(1000)?;
+            Some((expiry, crate::model::now_ms().checked_add(millis)?))
+        });
         return Ok(TokenSet {
             access_token: ok.access_token,
             refresh_token: ok.refresh_token.filter(|t| !t.is_empty()),
-            expires_at: Instant::now() + Duration::from_secs(ok.expires_in.unwrap_or(3600)),
+            expires_at: reported.map(|(expiry, _)| expiry)
+                .unwrap_or_else(|| instant + Duration::from_secs(3600)),
+            reported_expiry_ms: reported.map(|(_, ms)| ms),
             scope: ok.scope,
             id_token: ok.id_token,
         });

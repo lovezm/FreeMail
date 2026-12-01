@@ -12,13 +12,14 @@ use crate::auth::microsoft::{
     TokenFailureKind, TokenSet,
 };
 use crate::http::HttpClient;
-use crate::model::{Account, SecretKind};
+use crate::model::Account;
 use crate::store::Store;
 
 /// 访问令牌剩余有效期少于这个值就提前刷新。
 const EXPIRY_MARGIN: Duration = Duration::from_secs(300);
 
 struct Cached {
+    reported_expiry_ms: Option<i64>,
     access_token: String,
     expires_at: Instant,
 }
@@ -47,26 +48,43 @@ impl TokenManager {
         account_id: i64,
         resource: Resource,
     ) -> Result<String, TokenFailure> {
-        if let Some(token) = self.cached(account_id, resource) {
+        self.get_or_refresh(account_id, resource, false).await
+    }
+
+    /// 用户明确验证时一定与微软兑换；不先删除缓存，临时网络失败不破坏尚可用的授权。
+    pub(crate) async fn verify_read_grant(
+        &self, account_id: i64, resource: Resource,
+    ) -> Result<(), TokenFailure> {
+        self.get_or_refresh(account_id, resource, true).await.map(drop)
+    }
+
+    /// 仅读取当前进程中该收信资源的缓存元数据，不解密凭据或发出网络请求。
+    pub(crate) fn reported_expiry_ms(&self, account_id: i64, resource: Resource) -> Option<i64> {
+        let cache = self.cache.lock().unwrap();
+        let cached = cache.get(&(account_id, resource))?;
+        if cached.expires_at <= Instant::now() { return None; }
+        cached.reported_expiry_ms
+    }
+
+    async fn get_or_refresh(
+        &self, account_id: i64, resource: Resource, verify: bool,
+    ) -> Result<String, TokenFailure> {
+        if !verify && let Some(token) = self.cached(account_id, resource) {
             return Ok(token);
         }
 
         let lock = self.account_lock(account_id);
         let _guard = lock.lock().await;
-        // 等锁期间可能已经有别的任务刷新好了
-        if let Some(token) = self.cached(account_id, resource) {
+        // 收信等待期间可能已刷新；只有主动验证绕过缓存并仍使用同一把锁。
+        if !verify && let Some(token) = self.cached(account_id, resource) {
             return Ok(token);
         }
-
-        let account = self.store.get_account(account_id).map_err(internal)?;
-        let refresh_token = self
-            .store
-            .get_secret(account_id, SecretKind::RefreshToken)
-            .map_err(internal)?
+        let (account, refresh_token) = self.store.refresh_input(account_id).map_err(internal)?;
+        let refresh_token = refresh_token
             .ok_or_else(|| {
                 TokenFailure::new(TokenFailureKind::Grant, "这个账号没有保存刷新令牌，需要重新授权")
             })?;
-        let tokens = self.refresh_any(&account, refresh_token, resource).await?;
+        let tokens = self.refresh_any(&account, refresh_token, resource, verify).await?;
         // forget 与发布缓存以相同顺序持锁；旧刷新不能重新填入刚失效的缓存。
         let locks = self.locks.lock().unwrap();
         if !locks.get(&account_id).is_some_and(|current|Arc::ptr_eq(current,&lock)) {
@@ -77,6 +95,7 @@ impl TokenManager {
             Cached {
                 access_token: tokens.access_token.clone(),
                 expires_at: tokens.expires_at,
+                reported_expiry_ms: tokens.reported_expiry_ms,
             },
         );
         Ok(tokens.access_token)
@@ -115,12 +134,25 @@ impl TokenManager {
         account: &Account,
         mut refresh_token: String,
         resource: Resource,
+        verify: bool,
     ) -> Result<TokenSet, TokenFailure> {
         let client_id=account.oauth_client_id.as_deref().unwrap_or(BUILTIN_CLIENT_ID);
         let mut worst: Option<TokenFailure> = None;
 
+        let scopes = if verify {
+            // 检查授权只请求读信所需的权限，不探测发信、删除或默认的整套权限。
+            let scope = match resource {
+                Resource::Outlook => microsoft::SCOPE_IMAP,
+                Resource::Graph => microsoft::SCOPE_GRAPH_MAIL_READ,
+                _ => return Err(TokenFailure::new(TokenFailureKind::Other, "请选择收信资源")),
+            };
+            vec![Some(format!("{scope} {}", microsoft::SCOPE_OFFLINE))]
+        } else {
+            resource.scope_candidates()
+        };
+        let mut scope_failure = None;
         for endpoint in endpoint_order(account.oauth_token_endpoint.as_deref()) {
-            for scope in resource.scope_candidates() {
+            for scope in &scopes {
                 let attempt = microsoft::refresh(
                     self.http.as_ref(),
                     endpoint,
@@ -144,6 +176,9 @@ impl TokenManager {
                     Err(failure) => failure,
                 };
                 let kind = failure.kind;
+                if verify && kind == TokenFailureKind::Scope {
+                    scope_failure = Some(failure.clone());
+                }
                 keep_more_informative(&mut worst, failure);
 
                 match kind {
@@ -156,7 +191,8 @@ impl TokenManager {
                 }
             }
         }
-        let mut failure = worst.expect("至少尝试过一次");
+        // 某端点明确报告缺权限，另一个端点不认此令牌，并不表示授权已过期。
+        let mut failure = scope_failure.or(worst).expect("至少尝试过一次");
         if resource == Resource::GraphWrite
             && matches!(failure.kind, TokenFailureKind::Grant | TokenFailureKind::Scope)
         {
@@ -217,7 +253,7 @@ mod tests {
     use super::*;
     use crate::http::fake::{Call, FakeHttp, json};
     use crate::http::HttpResponse;
-    use crate::model::NewAccount;
+    use crate::model::{NewAccount, SecretKind};
     use crate::store::tests::memory_store;
 
     const OK_IMAP: &str = r#"{"access_token":"AT","refresh_token":"RT2","expires_in":3600,

@@ -18,6 +18,7 @@ interface AccountRowProps {
   /** 这一行在列表里的纵向偏移（像素），由虚拟滚动给出 */
   start: number;
   onClick(event: MouseEvent, account: AccountDto): void;
+  onEdit(id: number): void;
   onContextMenu(account: AccountDto): void;
 }
 
@@ -26,6 +27,7 @@ export const AccountRow = memo(function AccountRow({
   selected,
   start,
   onClick,
+  onEdit,
   onContextMenu,
 }: AccountRowProps) {
   const kind = statusOf(account);
@@ -45,6 +47,11 @@ export const AccountRow = memo(function AccountRow({
             data-selected={selected}
             data-account-id={account.id}
             onClick={(event) => onClick(event, account)}
+            onDoubleClick={(event) => {
+              if (event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                onEdit(account.id);
+              }
+            }}
             onContextMenu={() => onContextMenu(account)}
             className={cn(
               "flex h-full items-center gap-2 rounded-md px-2 transition-colors duration-100",
@@ -100,6 +107,7 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
           <span className="font-medium">{t(`status.${kind}`)}</span>
         </div>
         <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
+        <div className="mt-2 border-t pt-1.5 text-[11px] text-muted-foreground">{t("accounts.editHint")}</div>
         {account.lastError && kind !== "ok" && (
           <p className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">{account.lastError}</p>
         )}

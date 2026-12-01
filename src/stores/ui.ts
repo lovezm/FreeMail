@@ -33,6 +33,10 @@ export type GroupDialogState =
 
 export type NoteTarget = Pick<AccountDto, "id" | "email" | "note">;
 
+/** 批量窗口只冻结目标身份，不保留账号的凭据或整条邮件。 */
+export type AccountActionTarget = Pick<AccountDto, "id" | "email" | "provider">;
+type AccountAction = "export" | "refresh";
+
 interface UiState {
   scope: Scope;
   groupMailbox: { id: number | null } | null;
@@ -47,6 +51,9 @@ interface UiState {
   /** 等待二次确认的删除目标；null 表示没有待确认的删除 */
   removeTarget: number[] | null;
   noteTargets: NoteTarget[] | null;
+  accountAction: { kind: AccountAction; targets: AccountActionTarget[] } | null;
+  /** 只保留当前编辑账号的编号，凭据留在弹窗自身。 */
+  editingAccountId: number | null;
   groupDialog: GroupDialogState | null;
   /** 等待二次确认的待删除分组 */
   removeGroupTarget: GroupDto | null;
@@ -71,6 +78,10 @@ interface UiState {
   openAddDialog(tab?: AddAccountTab): void;
   setAddDialogTab(tab: AddAccountTab): void;
   closeAddDialog(): void;
+  openAccountEditor(id: number): void;
+  closeAccountEditor(): void;
+  openAccountAction(kind: AccountAction, targets: readonly AccountActionTarget[]): void;
+  closeAccountAction(): void;
   openNoteDialog(accounts: NoteTarget[]): void;
   closeNoteDialog(): void;
   requestRemove(ids: number[]): void;
@@ -106,6 +117,8 @@ export const useUi = create<UiState>()(
       addDialog: { open: false, tab: "imap" },
       removeTarget: null,
       noteTargets: null,
+      accountAction: null,
+      editingAccountId: null,
       groupDialog: null,
       removeGroupTarget: null,
       collapsedGroups: [],
@@ -172,6 +185,17 @@ export const useUi = create<UiState>()(
       openAddDialog: (tab = "imap") => set({ addDialog: { open: true, tab } }),
       setAddDialogTab: (tab) => set((state) => ({ addDialog: { ...state.addDialog, tab } })),
       closeAddDialog: () => set((state) => ({ addDialog: { ...state.addDialog, open: false } })),
+      openAccountEditor: (id) => set({ editingAccountId: id }),
+      closeAccountEditor: () => set({ editingAccountId: null }),
+      openAccountAction: (kind, accounts) => {
+        const targets = new Map<number, AccountActionTarget>();
+        for (const { id, email, provider } of accounts) {
+          if (Number.isSafeInteger(id) && id > 0 && !targets.has(id)) targets.set(id, { id, email, provider });
+        }
+        if (!targets.size) return;
+        set({ accountAction: { kind, targets: [...targets.values()] } });
+      },
+      closeAccountAction: () => set({ accountAction: null }),
       openNoteDialog: (accounts) => set({
         noteTargets: accounts.length ? accounts.map(({ id, email, note }) => ({ id, email, note })) : null,
       }),

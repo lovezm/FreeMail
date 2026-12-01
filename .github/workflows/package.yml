@@ -1,0 +1,146 @@
+name: Package FreeMail
+
+on:
+  workflow_dispatch:
+
+# 只有通过所有产物检查后运行的 publish 作业获得发布权限。
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the version from the selected revision
+        id: meta
+        run: |
+          version=$(node scripts/package-release.mjs version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - run: node --test scripts/package-release.test.mjs
+
+  build:
+    needs: version
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, platform: linux_x64, target: x86_64-unknown-linux-gnu, bundles: 'deb,appimage' }
+          - { runner: macos-26, platform: macos_arm64, target: aarch64-apple-darwin, bundles: dmg }
+          - { runner: macos-15-intel, platform: macos_x64, target: x86_64-apple-darwin, bundles: dmg }
+          - { runner: windows-2022, platform: windows_x64, target: x86_64-pc-windows-msvc, bundles: nsis }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      BUNDLES: ${{ matrix.bundles }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install native build and packaging dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake clang libssl-dev libdbus-1-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf xdg-utils libfuse2 file
+      - name: Install assembler for native TLS dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+          }
+      - name: Install toolchain and locked frontend dependencies
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          npm install --global pnpm@10.7.1
+          pnpm install --frozen-lockfile
+      - name: Build installers
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: pnpm exec tauri build --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
+      - name: Stage only expected installer files
+        run: node scripts/package-release.mjs stage "$VERSION" "$PLATFORM" "target/$TARGET/release/bundle" packages
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: installer-${{ matrix.platform }}
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          pattern: installer-*
+          path: packages
+          merge-multiple: true
+      - name: Validate complete installer set and compute checksums
+        run: |
+          node scripts/package-release.mjs checksums "$VERSION" packages
+          (cd packages && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: FreeMail-${{ needs.version.outputs.version }}-installers
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: [version, assemble]
+    # 不同分支也可能声明同一版本；串行核对版本标签和发布状态。
+    concurrency:
+      group: freemail-release-${{ needs.version.outputs.version }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: FreeMail-${{ needs.version.outputs.version }}-installers
+          path: packages
+      - name: Publish the checked installers without overwriting an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.commit }}
+        run: bash scripts/publish-release.sh

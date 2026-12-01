@@ -6,6 +6,7 @@ mod translation;
 mod receive;
 mod dto;
 mod state;
+mod updates;
 
 use freemail_core::model::AccountState;
 use tauri::Manager;
@@ -40,6 +41,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_app_update,
+            updates::open_app_releases,
             receive::receive_start,
             receive::receive_status,
             receive::receive_settings,
@@ -51,6 +54,7 @@ pub fn run() {
             receive::mail_purge,
             receive::mail_open_link,
             mail_clipboard::mail_copy_link,
+            mail_clipboard::account_export_copy,
             translation::mail_translate,
             translation::mail_translation_settings,
             receive::mail_image,
@@ -64,6 +68,8 @@ pub fn run() {
             commands::account_reprobe,
             commands::account_update,
             commands::account_secrets,
+            commands::account_token_status,
+            commands::account_token_refresh,
             commands::account_set_group,
             commands::account_set_note,
             commands::account_export,

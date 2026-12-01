@@ -1,10 +1,16 @@
 // Api 的真实实现：通过 Tauri 调用 Rust 后端。
 
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { isMac } from "@/lib/platform";
+import type { ExportText } from "./types";
 import type { Api } from "./api";
 
 export const tauriApi: Api = {
+  appVersion: getVersion,
+  checkAppUpdate: () => invoke("check_app_update"),
+  openAppReleases: () => invoke("open_app_releases"),
   appleAliasList: () => invoke("apple_alias_list"),
   appleAliasSave: (address, accountId) => invoke("apple_alias_save", { address, accountId }),
   appleAliasRemove: (address) => invoke("apple_alias_remove", { address }),
@@ -31,9 +37,36 @@ export const tauriApi: Api = {
   accountReprobe: (ids) => invoke("account_reprobe", { ids }),
   accountUpdate: (id, edit) => invoke("account_update", { id, edit }),
   accountSecrets: (id) => invoke("account_secrets", { id }),
+  accountTokenStatus: (id) => invoke("account_token_status", { id }),
+  accountTokenRefresh: (id) => invoke("account_token_refresh", { id }),
   accountSetNote: (ids, note) => invoke("account_set_note", { ids, note }),
   accountSetGroup: (ids, groupId) => invoke("account_set_group", { ids, groupId }),
   accountExport: (ids) => invoke("account_export", { ids }),
+  async accountExportCopy(ids) {
+    if (!ids.length) return { exported: 0, skipped: [] };
+    if (isMac) return invoke("account_export_copy", { ids });
+
+    const clipboard = navigator.clipboard;
+    if (!clipboard) throw new Error("当前网页视图未开放系统剪贴板");
+    const result = invoke<ExportText>("account_export", { ids });
+    if (typeof ClipboardItem !== "undefined" && clipboard.write) {
+      // 某些 WebView 要求在点击处理期间调用 write；等本机数据库读取后再交付内容。
+      const content = result.then(({ exported, text }) => {
+        if (!exported) throw new Error("没有可复制的凭据");
+        return new Blob([text.replace(/\n$/, "")], { type: "text/plain" });
+      });
+      const [data, written] = await Promise.allSettled([
+        result, clipboard.write([new ClipboardItem({ "text/plain": content })]),
+      ] as const);
+      if (data.status === "rejected") throw data.reason;
+      const { exported, skipped } = data.value;
+      if (exported && written.status === "rejected") throw written.reason;
+      return { exported, skipped };
+    }
+    const { text, exported, skipped } = await result;
+    if (exported) await clipboard.writeText(text.replace(/\n$/, ""));
+    return { exported, skipped };
+  },
   accountExportSave: (ids) => invoke("account_export_save", { ids }),
 
   groupList: () => invoke("group_list"),

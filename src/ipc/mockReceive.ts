@@ -5,7 +5,7 @@ import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, Receive
 
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread">;
 
-export function createMockReceive(getAccounts: () => Owner[]): Pick<Api,
+export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void): Pick<Api,
   "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null };
   let job: ReceiveJob | null = null;
@@ -44,6 +44,7 @@ export function createMockReceive(getAccounts: () => Owner[]): Pick<Api,
             current.failed++;
             current.errors.push({ accountId: a.id, email: a.email, message: "示例账号连接失败，请检查登录状态" });
           } else {
+            onReceiveAuthorized(a.id);
             if (folders === "sent") for (const m of sent.filter((m) => m.accountId === a.id)) {
               if (serverPurged.has(m.id) || locallyHidden.has(m.id)) continue;
               current.messages++;

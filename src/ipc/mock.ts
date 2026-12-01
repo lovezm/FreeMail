@@ -23,6 +23,7 @@ import type {
   ConnTestStep,
   ConnTestStepName,
   ExportSkipped,
+  TokenStatus,
   GroupDto,
   ImapConfigInput,
   ImapPreset,
@@ -360,6 +361,22 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
 let servers = seedServers();
 let groups: GroupDto[] = SEED_COUNT > 0 ? seedGroups() : [];
 let accounts: MockAccount[] = buildSeedAccounts(SEED_COUNT, servers, groups);
+// 预览只记录本次会话的模拟兑换，不把导入或打开窗口当作成功。
+const tokenStatuses = new WeakMap<MockAccount, TokenStatus>();
+const emptyTokenStatus = (): TokenStatus => ({ lastRefreshedAt: null, lastRotatedAt: null, accessExpiresAt: null });
+function microsoftAccount(id: number): MockAccount {
+  const account = accounts.find(a => a.id === id);
+  if (!account) throw appError("not_found", "账号已移除");
+  if (account.provider !== "microsoft") throw appError("invalid", "请选择微软账号");
+  return account;
+}
+function simulateExchange(account: MockAccount, rotate: boolean): TokenStatus {
+  const now = Date.now();
+  if (rotate) account.refreshToken = fakeRefreshToken(Math.random);
+  const status = { lastRefreshedAt: now, lastRotatedAt: rotate ? now : tokenStatuses.get(account)?.lastRotatedAt ?? null, accessExpiresAt: now + 3600_000 };
+  tokenStatuses.set(account, status);
+  return { ...status };
+}
 let nextAccountId = accounts.length + 1;
 let nextServerId = servers.length + 1;
 let nextGroupId = groups.length + 1;
@@ -884,26 +901,24 @@ function summarizeTargets(entries: ImportEntry[]): { microsoft: number; servers:
 // ---------- 导出 ----------
 
 function buildExport(ids: number[] | null): { lines: string[]; skipped: ExportSkipped[] } {
-  const wanted = ids === null ? null : new Set(ids);
+  const byId = new Map(accounts.map(account => [account.id, account]));
   const lines: string[] = [];
   const skipped: ExportSkipped[] = [];
-  for (const account of accounts) {
-    if (wanted && !wanted.has(account.id)) continue;
-    if (account.provider === "microsoft") {
-      if (!account.refreshToken) {
-        skipped.push({ email: account.email, reason: "钥匙串里没有找到这个账号的刷新令牌" });
-        continue;
-      }
-      lines.push(
-        [account.email, account.password ?? "", account.clientId ?? BUILTIN_CLIENT_ID, account.refreshToken].join(SEPARATOR),
-      );
-    } else {
-      if (!account.password) {
-        skipped.push({ email: account.email, reason: "钥匙串里没有找到这个账号的密码" });
-        continue;
-      }
-      lines.push([account.email, account.password].join(SEPARATOR));
+  for (const id of new Set(ids ?? byId.keys())) {
+    const account = byId.get(id);
+    if (!account) { skipped.push({ email: `账号 #${id}`, reason: "账号已不存在" }); continue; }
+    const ms = account.provider === "microsoft";
+    if (ms ? !account.refreshToken : !account.password) {
+      skipped.push({ email: account.email, reason: ms ? "没有保存刷新令牌" : "没有保存密码" });
+      continue;
     }
+    const fields = [account.email, account.password ?? ""];
+    if (ms) fields.push(account.clientId ?? BUILTIN_CLIENT_ID, account.refreshToken!);
+    if (fields.some(s => s.trim() !== s || s.includes(SEPARATOR) || /[\r\n]/.test(s))) {
+      skipped.push({ email: account.email, reason: "字段不符合可还原的导入格式" });
+      continue;
+    }
+    lines.push(fields.join(SEPARATOR));
   }
   return { lines, skipped };
 }
@@ -947,6 +962,8 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
   const channel: Channel = mode === "graph" ? "graph" : chance(0.85) ? "imap" : "graph";
   let account = loginHint ? findByEmail(loginHint) : undefined;
   if (account) {
+    tokenStatuses.delete(account);
+    account.refreshToken = fakeRefreshToken(Math.random);
     account.state = "ok";
     account.channel = channel;
     account.lastError = null;
@@ -974,7 +991,15 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
 // ---------- Api ----------
 
 export const mockApi: Api = {
-  ...createMockReceive(() => accounts),
+  appVersion: async () => __APP_VERSION__,
+  // 浏览器不请求 GitHub，预览中的状态明确标为模拟结果。
+  checkAppUpdate: async () => ({ status: "noRelease", latestVersion: null }),
+  openAppReleases: async () => { window.open("https://github.com/lovezm/FreeMail/releases", "_blank", "noopener,noreferrer"); },
+  ...createMockReceive(() => accounts, id => {
+    const account = accounts.find(a => a.id === id);
+    if (account?.provider !== "microsoft" || !account.refreshToken) return;
+    if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
+  }),
   async appleAliasList() {
     return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
   },
@@ -1028,24 +1053,29 @@ export const mockApi: Api = {
     }
 
     const note = cleanAccountNote(edit.note);
-    let needsProbe = edit.password !== undefined || edit.refreshToken !== undefined;
+    let needsProbe = false;
     let serverChanged = false;
     if (account.provider === "microsoft") {
-      const clientId = edit.clientId?.trim() || null;
+      const supplied = edit.clientId?.trim().toLowerCase() || null;
+      const clientId = supplied === BUILTIN_CLIENT_ID ? null : supplied;
       if (clientId !== null && !GUID_RE.test(clientId)) throw appError("invalid", "client_id 不是有效的 GUID");
-      if (edit.refreshToken !== undefined && edit.refreshToken.trim().length < 16) {
-        throw appError("invalid", "刷新令牌为空或过短");
+      if (edit.refreshToken !== undefined && (!edit.refreshToken.trim() || /\s/.test(edit.refreshToken.trim()))) {
+        throw appError("invalid", "刷新令牌为空或含有空白字符");
       }
-      if (clientId !== account.clientId) needsProbe = true;
-      account.clientId = clientId;
+      const appChanged = (clientId ?? BUILTIN_CLIENT_ID) !== (account.clientId ?? BUILTIN_CLIENT_ID).toLowerCase();
+      needsProbe = appChanged || edit.refreshToken !== undefined;
+      if (appChanged || (edit.refreshToken !== undefined && edit.refreshToken.trim() !== account.refreshToken)) tokenStatuses.delete(account);
+      if (appChanged) account.clientId = clientId;
       if (edit.password !== undefined) account.password = edit.password === "" ? null : edit.password;
       if (edit.refreshToken !== undefined) account.refreshToken = edit.refreshToken.trim();
     } else {
       const server = findServer(edit.serverId);
       if (!server) throw appError("invalid", "自定义账号必须选择一个邮局");
+      if (usesMicrosoftMail("", server.host)) throw appError("invalid", "微软收信服务器需要微软授权，请使用微软登录或四段式导入");
       if (edit.password !== undefined && edit.password === "") throw appError("invalid", "密码不能为空");
-      const loginName = edit.loginName?.trim() || null;
-      if (loginName !== account.loginName) needsProbe = true;
+      const name = edit.loginName?.trim() || null;
+      const loginName = name?.toLowerCase() === account.email.toLowerCase() ? null : name;
+      needsProbe = loginName !== account.loginName || edit.password !== undefined;
       if (server.id !== account.serverId) {
         needsProbe = true;
         serverChanged = true;
@@ -1073,6 +1103,21 @@ export const mockApi: Api = {
       refreshToken: account.refreshToken,
       clientId: account.provider === "microsoft" ? (account.clientId ?? BUILTIN_CLIENT_ID) : null,
     };
+  },
+
+  async accountTokenStatus(id) {
+    return { ...(tokenStatuses.get(microsoftAccount(id)) ?? emptyTokenStatus()) };
+  },
+
+  async accountTokenRefresh(id) {
+    const account = microsoftAccount(id);
+    const previous = account.refreshToken, client = account.clientId;
+    await sleep(between(220, 350));
+    if (microsoftAccount(id) !== account || account.refreshToken !== previous || account.clientId !== client)
+      throw appError("invalid", "账号授权资料已变化，请重新操作");
+    if (!previous || account.state === "auth_required") throw appError("auth", "示例授权需要重新登录");
+    if (chance(FAIL_RATE)) throw appError("network", "模拟网络连接失败");
+    return simulateExchange(account, true);
   },
 
   async accountSetNote(ids, rawNote) {
@@ -1105,11 +1150,18 @@ export const mockApi: Api = {
     return { text: lines.join("\n"), exported: lines.length, skipped };
   },
 
+  async accountExportCopy(ids) {
+    const { lines, skipped } = buildExport(ids);
+    if (lines.length) await navigator.clipboard.writeText(lines.join("\n"));
+    return { exported: lines.length, skipped };
+  },
+
   async accountExportSave(ids) {
     // 真实后端在这里弹出系统的保存对话框；这里用一段延时代替，并偶尔模拟用户点了取消
     await sleep(between(500, 900));
     if (chance(FAIL_RATE)) return { saved: false, path: null, exported: 0, skipped: [] };
     const { lines, skipped } = buildExport(ids);
+    if (!lines.length) return { saved: false, path: null, exported: 0, skipped };
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
     return {
       saved: true,

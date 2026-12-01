@@ -53,6 +53,11 @@ export interface AccountDto {
   createdAt: number;
 }
 
+/** 只返回公开版本元数据；发布页固定在原生端，网页不传下载地址。 */
+export type UpdateCheckResult =
+  | { status: "available" | "upToDate"; latestVersion: string }
+  | { status: "noRelease"; latestVersion: null };
+
 /** 命令失败时抛出的错误。 */
 export interface AppError {
   /** 机器可读的错误类别，如 auth、network、invalid、keyring、db */
@@ -88,12 +93,20 @@ export interface AccountUpdateResult {
   jobId: string | null;
 }
 
-/** 账号凭据的明文。只在用户点击"查看"或"复制"时才去取，用完不要长期留在界面状态里。 */
+/** 账号凭据的明文。仅在用户打开编辑器时读取，用完随弹窗卸载，不进入账号列表或持久缓存。 */
 export interface AccountSecrets {
   password: string | null;
   refreshToken: string | null;
   /** 微软账号实际使用的应用标识（用内置应用时给出内置应用的标识）；自定义账号为 null */
   clientId: string | null;
+}
+
+/** 单账号授权元数据（Unix 毫秒），不含令牌文本。null 表示没有可证实的记录。 */
+export interface TokenStatus {
+  lastRefreshedAt: number | null;
+  lastRotatedAt: number | null;
+  /** 当前收信资源在本次进程中的访问令牌期限，并非刷新令牌期限。 */
+  accessExpiresAt: number | null;
 }
 
 export interface ExportSkipped {
@@ -109,8 +122,10 @@ export interface ExportText {
   skipped: ExportSkipped[];
 }
 
+export type ExportCopyResult = Pick<ExportText, "exported" | "skipped">;
+
 export interface ExportSaveResult {
-  /** 用户在系统的保存对话框里点了取消时为 false，此时其余字段无意义 */
+  /** 取消或没有可导出的凭据时为 false，取消时 skipped 为空。 */
   saved: boolean;
   path: string | null;
   exported: number;

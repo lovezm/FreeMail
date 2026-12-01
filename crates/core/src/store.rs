@@ -26,6 +26,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0006_apple_aliases.sql")),
     Migration::Schema(include_str!("../migrations/0007_mail_content.sql")),
     Migration::Schema(include_str!("../migrations/0008_local_mail_deletions.sql")),
+    Migration::Schema(include_str!("../migrations/0009_refresh_history.sql")),
 ];
 
 enum Migration {
@@ -205,14 +206,7 @@ impl Store {
     }
 
     pub fn get_account(&self, id: i64) -> Result<Account> {
-        self.conn()
-            .query_row(
-                &format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = ?1"),
-                [id],
-                account_from_row,
-            )
-            .optional()?
-            .ok_or(Error::NotFound)
+        read_account(&self.conn(), id)
     }
 
     pub fn find_account_by_email(&self, email: &str) -> Result<Option<Account>> {
@@ -249,8 +243,23 @@ impl Store {
     /// 编辑账号：整体替换登录名、邮局、分组、备注和应用标识。
     /// 应用标识变了的话，原先记住的令牌端点不再可信，一并清掉。
     pub fn update_account(&self, id: i64, update: &AccountUpdate) -> Result<()> {
+        self.update_account_with_secrets(id, update, None, None)
+    }
+
+    /// 一个账号编辑在同一事务中生效，避免后台刷新或网络探测看到只保存了一半的凭据。
+    /// None 不更改该项；空密码清除本机存档，由服务层限制适用的账号类型。
+    pub(crate) fn update_account_with_secrets(
+        &self,
+        id: i64,
+        update: &AccountUpdate,
+        password: Option<&str>,
+        refresh_token: Option<&str>,
+    ) -> Result<()> {
         let note = clean_account_note(update.note.as_deref())?;
-        let updated = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let updated = tx.execute(
             "UPDATE accounts SET login_name = ?2, server_id = ?3, group_id = ?4, note = ?5, \
              oauth_token_endpoint = CASE WHEN oauth_client_id IS ?6 THEN oauth_token_endpoint ELSE NULL END, \
              oauth_client_id = ?6, updated_at = ?7 WHERE id = ?1",
@@ -261,17 +270,34 @@ impl Store {
                 update.group_id,
                 note,
                 update.oauth_client_id,
-                now_ms(),
+                now,
             ],
         );
         match updated {
-            Ok(0) => Err(Error::NotFound),
-            Ok(_) => Ok(()),
+            Ok(0) => return Err(Error::NotFound),
+            Ok(_) => {}
             Err(e) if is_foreign_key_violation(&e) => {
-                Err(Error::Invalid("所选的邮局或分组不存在，可能已被删除".into()))
+                return Err(Error::Invalid("所选的邮局或分组不存在，可能已被删除".into()));
             }
-            Err(e) => Err(e.into()),
+            Err(e) => return Err(e.into()),
         }
+        for (kind, value) in [
+            (SecretKind::Password, password),
+            (SecretKind::RefreshToken, refresh_token),
+        ] {
+            let Some(value) = value else { continue };
+            if kind == SecretKind::Password && value.is_empty() {
+                tx.execute(
+                    "DELETE FROM secrets WHERE account_id=?1 AND kind=?2",
+                    params![id, kind.as_str()],
+                )?;
+            } else {
+                let sealed = self.cipher.seal(&secret_context(id, kind), value.as_bytes())?;
+                write_secret(&tx, id, kind, &sealed, now)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 只改备注。返回去重后成功处理的账号数；选择中有已删除账号时整批回滚。
@@ -352,11 +378,31 @@ impl Store {
 
     /// 更换账号使用的微软应用（重新登录时用），并清掉旧端点记录。
     pub fn set_oauth_client(&self, id: i64, client_id: Option<&str>) -> Result<()> {
-        self.conn().execute(
+        self.replace_oauth_credentials(id, client_id, None)
+    }
+
+    pub(crate) fn replace_oauth_credentials(
+        &self,
+        id: i64,
+        client_id: Option<&str>,
+        refresh_token: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        if tx.execute(
             "UPDATE accounts SET oauth_client_id = ?2, oauth_token_endpoint = NULL, \
-             updated_at = ?3 WHERE id = ?1",
-            params![id, client_id, now_ms()],
-        )?;
+             updated_at = ?3 WHERE id = ?1 AND provider='microsoft'",
+            params![id, client_id, now],
+        )? == 0 {
+            return Err(Error::NotFound);
+        }
+        if let Some(token) = refresh_token {
+            let kind = SecretKind::RefreshToken;
+            let sealed = self.cipher.seal(&secret_context(id, kind), token.as_bytes())?;
+            write_secret(&tx, id, kind, &sealed, now)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -629,8 +675,47 @@ impl Store {
     }
 
     pub fn get_secret(&self, account_id: i64, kind: SecretKind) -> Result<Option<String>> {
-        let sealed = self
-            .conn()
+        self.read_secret(&self.conn(), account_id, kind)
+    }
+
+    /// 兑换时从同一事务读出账号的客户端标识和刷新令牌，不读取邮箱密码。
+    pub(crate) fn refresh_input(&self, id: i64) -> Result<(Account, Option<String>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let account = read_account(&tx, id)?;
+        if account.provider != Provider::Microsoft {
+            return Err(Error::Invalid("此账号不使用微软授权".into()));
+        }
+        let token = self.read_secret(&tx, id, SecretKind::RefreshToken)?;
+        tx.commit()?;
+        Ok((account, token))
+    }
+
+    /// 编辑窗一次读取同一快照里的账号、密码及刷新令牌，不把并发授权前后的值拼在一起。
+    pub(crate) fn account_credentials(
+        &self,
+        id: i64,
+    ) -> Result<(Account, Option<String>, Option<String>)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let account = read_account(&tx, id)?;
+        let password = self.read_secret(&tx, id, SecretKind::Password)?;
+        let refresh_token = if account.provider == Provider::Microsoft {
+            self.read_secret(&tx, id, SecretKind::RefreshToken)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((account, password, refresh_token))
+    }
+
+    fn read_secret(
+        &self,
+        conn: &Connection,
+        account_id: i64,
+        kind: SecretKind,
+    ) -> Result<Option<String>> {
+        let sealed = conn
             .query_row(
                 "SELECT nonce, ciphertext FROM secrets WHERE account_id = ?1 AND kind = ?2",
                 params![account_id, kind.as_str()],
@@ -649,26 +734,55 @@ impl Store {
         String::from_utf8(plaintext).map(Some).map_err(|_| Error::Crypto)
     }
 
-    /// 网络往返期间账号可能被删除或重新授权。只对启动刷新时的同一份凭据提交轮换。
-    pub(crate) fn commit_refresh(&self, account: &Account, expected: &str, rotated: Option<&str>, endpoint: &str) -> Result<()> {
+    /// 当前授权在本机实际成功兑换、保存轮换令牌的时间（Unix 毫秒）。不解密凭据。
+    pub fn refresh_history(&self, id: i64) -> Result<(Option<i64>, Option<i64>)> {
+        self.conn()
+            .query_row(
+                "SELECT s.last_refreshed_at, s.last_rotated_at FROM accounts a
+                 LEFT JOIN secrets s ON s.account_id = a.id AND s.kind = 'refresh_token'
+                 WHERE a.id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)
+    }
+
+    /// 只记录真正成功的刷新应答。网络往返期间账号可能被删除或重新授权；
+    /// 确认还是同一份凭据后，在同一事务中保存轮换、新端点与时间。
+    pub(crate) fn commit_refresh(
+        &self, account: &Account, expected: &str, rotated: Option<&str>, endpoint: &str,
+    ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let kind = SecretKind::RefreshToken;
         let sealed = tx.query_row(
-            "SELECT s.nonce,s.ciphertext FROM secrets s JOIN accounts a ON a.id=s.account_id
-             WHERE a.id=?1 AND a.email=?2 AND a.oauth_client_id IS ?3 AND s.kind=?4",
-            params![account.id,account.email,account.oauth_client_id,kind.as_str()],
-            |r| Ok(Sealed {nonce:r.get(0)?,ciphertext:r.get(1)?})
+            "SELECT s.nonce, s.ciphertext FROM secrets s JOIN accounts a ON a.id = s.account_id
+             WHERE a.id = ?1 AND a.email = ?2 AND a.oauth_client_id IS ?3 AND s.kind = ?4",
+            params![account.id, account.email, account.oauth_client_id, kind.as_str()],
+            |r| Ok(Sealed { nonce: r.get(0)?, ciphertext: r.get(1)? }),
         ).optional()?.ok_or(Error::NotFound)?;
-        let context = secret_context(account.id,kind);
-        if self.cipher.open(&context,&sealed)? != expected.as_bytes() {
+        let context = secret_context(account.id, kind);
+        if self.cipher.open(&context, &sealed)? != expected.as_bytes() {
             return Err(Error::Auth("账号凭据已变更，请重新操作".into()));
         }
-        if let Some(token)=rotated.filter(|s|*s!=expected) {
-            write_secret(&tx,account.id,kind,&self.cipher.seal(&context,token.as_bytes())?,now_ms())?;
+
+        let now = now_ms();
+        let new_token = rotated.filter(|s| *s != expected);
+        if let Some(token) = new_token {
+            write_secret(&tx, account.id, kind, &self.cipher.seal(&context, token.as_bytes())?, now)?;
         }
-        tx.execute("UPDATE accounts SET oauth_token_endpoint=?2,updated_at=?3 WHERE id=?1 AND oauth_token_endpoint IS NOT ?2",
-                   params![account.id,endpoint,now_ms()])?;
+        tx.execute(
+            "UPDATE secrets SET last_refreshed_at = ?2,
+             last_rotated_at = CASE WHEN ?3 THEN ?2 ELSE last_rotated_at END
+             WHERE account_id = ?1 AND kind = 'refresh_token'",
+            params![account.id, now, new_token.is_some()],
+        )?;
+        tx.execute(
+            "UPDATE accounts SET oauth_token_endpoint = ?2, updated_at = ?3
+             WHERE id = ?1 AND oauth_token_endpoint IS NOT ?2",
+            params![account.id, endpoint, now],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -775,6 +889,16 @@ fn insert_default_providers(tx: &rusqlite::Transaction<'_>, version: usize) -> R
         }
     }
     Ok(())
+}
+
+fn read_account(conn: &Connection, id: i64) -> Result<Account> {
+    conn.query_row(
+        &format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE id = ?1"),
+        [id],
+        account_from_row,
+    )
+    .optional()?
+    .ok_or(Error::NotFound)
 }
 
 /// 密文绑定的上下文：账号编号加凭据种类。
@@ -992,6 +1116,35 @@ pub(crate) mod tests {
     }
 
     // ---------- 账号 ----------
+
+    #[test]
+    fn 编辑器写凭据中途失败会回滚备注客户端标识及密码() -> Result<()> {
+        let db = memory_store();
+        let id = db.insert_account(
+            &NewAccount::microsoft("one@example.invalid", None),
+            &[(SecretKind::Password, "fixture-before"), (SecretKind::RefreshToken, "fixture-rt")],
+        )?;
+        db.conn().execute_batch(
+            "CREATE TEMP TRIGGER fail_fixture BEFORE UPDATE ON secrets
+             WHEN NEW.kind='refresh_token' BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END",
+        )?;
+        let edited = AccountUpdate {
+            note: Some("不应保存".into()),
+            oauth_client_id: Some("新的客户端".into()),
+            ..Default::default()
+        };
+        assert!(db.update_account_with_secrets(id, &edited, Some("new-password"), Some("new-token")).is_err());
+        let (a, password, token) = db.account_credentials(id)?;
+        assert!(a.note.is_none() && a.oauth_client_id.is_none());
+        assert_eq!(password.as_deref(), Some("fixture-before"));
+        assert_eq!(token.as_deref(), Some("fixture-rt"));
+        // 同时走浏览器重新授权时，客户端和令牌也只允许成对切换。
+        assert!(db.replace_oauth_credentials(id, Some("new-client"), Some("new-token")).is_err());
+        let (a, _, token) = db.account_credentials(id)?;
+        assert!(a.oauth_client_id.is_none());
+        assert_eq!(token.as_deref(), Some("fixture-rt"));
+        Ok(())
+    }
 
     #[test]
     fn 新建后能原样读出() {
@@ -1397,6 +1550,101 @@ pub(crate) mod tests {
         assert!(matches!(store.delete_server(server_id), Err(Error::NotFound)));
     }
 
+    #[test]
+    fn 刷新记录只来自已提交的兑换且区分相同令牌与实际轮换() -> Result<()> {
+        let db = memory_store();
+        let id = db.insert_account(
+            &NewAccount::microsoft("refresh@example.invalid", None),
+            &[(SecretKind::RefreshToken, "test-initial")],
+        )?;
+        let a = db.get_account(id)?;
+        let endpoint = "https://fixture.invalid/oauth";
+        assert_eq!(db.refresh_history(id)?, (None, None));
+
+        db.commit_refresh(&a, "test-initial", None, endpoint)?;
+        let (first, rotated) = db.refresh_history(id)?;
+        assert!(first.is_some_and(|t| t > 0));
+        assert!(rotated.is_none());
+        db.commit_refresh(&a, "test-initial", Some("test-initial"), endpoint)?;
+        assert!(db.refresh_history(id)?.1.is_none());
+
+        db.commit_refresh(&a, "test-initial", Some("test-rotated"), endpoint)?;
+        let (refreshed, rotated) = db.refresh_history(id)?;
+        assert!(rotated.is_some() && refreshed == rotated);
+        // 设置确定性的旧观测时间，避免靠 sleep 跨毫秒判断是否有覆盖。
+        db.conn().execute("UPDATE secrets SET last_refreshed_at = 20, last_rotated_at = 10
+                           WHERE account_id = ?1 AND kind = 'refresh_token'", [id])?;
+        assert!(db.commit_refresh(&a, "test-initial", Some("stale"), endpoint).is_err());
+        assert_eq!(db.refresh_history(id)?, (Some(20), Some(10)));
+        db.commit_refresh(&a, "test-rotated", None, endpoint)?;
+        let (refreshed, rotated) = db.refresh_history(id)?;
+        assert!(refreshed.is_some_and(|t| t > 20));
+        assert_eq!(rotated, Some(10));
+        Ok(())
+    }
+
+    #[test]
+    fn 刷新记录在编辑非授权字段后保留而更换授权后重置() -> Result<()> {
+        let db = memory_store();
+        let id = db.insert_account(
+            &NewAccount::microsoft("refresh@example.invalid", None),
+            &[(SecretKind::RefreshToken, "test-initial")],
+        )?;
+        let confirm = |token, rotated| db.commit_refresh(&db.get_account(id)?, token, rotated, "https://fixture.invalid/oauth");
+        confirm("test-initial", Some("test-rotated"))?;
+        let history = db.refresh_history(id)?;
+        let edit = AccountUpdate { note: Some("只改备注".into()), ..Default::default() };
+        db.update_account_with_secrets(id, &edit, Some("fixture-archive-password"), None)?;
+        assert_eq!(db.refresh_history(id)?, history);
+
+        db.update_account_with_secrets(id, &edit, None, Some("new-test-grant"))?;
+        assert_eq!(db.refresh_history(id)?, (None, None));
+        confirm("new-test-grant", None)?;
+        let changed_client = AccountUpdate { oauth_client_id: Some("other-client".into()), ..edit };
+        db.update_account(id, &changed_client)?;
+        assert_eq!(db.refresh_history(id)?, (None, None));
+        confirm("new-test-grant", None)?;
+        db.replace_oauth_credentials(id, Some("other-client"), Some("relogin-grant"))?;
+        assert_eq!(db.refresh_history(id)?, (None, None));
+        confirm("relogin-grant", None)?;
+        db.delete_secret(id, SecretKind::RefreshToken)?;
+        assert_eq!(db.refresh_history(id)?, (None, None));
+        db.delete_accounts(&[id])?;
+        assert!(matches!(db.refresh_history(id), Err(Error::NotFound)));
+        Ok(())
+    }
+
+    #[test]
+    fn 刷新及轮换记录随新令牌落盘并在重启后可读() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("freemail-refresh-history-{}-{}.db", std::process::id(), now_ms()));
+        let key_store = MemoryKeyStore::default();
+        let open = || Store::open(&path, Cipher::load_or_create(&key_store)?);
+        let (id, history) = {
+            let db = open()?;
+            let id = db.insert_account(
+                &NewAccount::microsoft("refresh@example.invalid", None),
+                &[(SecretKind::RefreshToken, "test-initial")],
+            )?;
+            let a = db.get_account(id)?;
+            db.commit_refresh(&a, "test-initial", Some("rotated"), "https://fixture.invalid/oauth")?;
+            let history = db.refresh_history(id)?;
+            // 模拟最终更新时间失败：即使此前已更新密文，也必须回滚。
+            db.conn().execute_batch("CREATE TEMP TRIGGER fail_evidence BEFORE UPDATE OF last_refreshed_at ON secrets
+                 WHEN NEW.last_refreshed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture'); END")?;
+            assert!(db.commit_refresh(&a, "rotated", Some("not-committed"), "https://fixture.invalid/other").is_err());
+            (id, history)
+        };
+        {
+            let db = open()?;
+            assert!(history.0.is_some() && history.0 == history.1);
+            assert_eq!(db.refresh_history(id)?, history);
+            assert!(db.get_secret(id, SecretKind::RefreshToken)?.as_deref() == Some("rotated"));
+            assert_eq!(db.get_account(id)?.oauth_token_endpoint.as_deref(), Some("https://fixture.invalid/oauth"));
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
     // ---------- 设置与结构升级 ----------
 
     #[test]
@@ -1489,6 +1737,9 @@ pub(crate) mod tests {
         assert_eq!(accounts[1].login_name.as_deref(), Some("alice"));
         assert_eq!(accounts[2].state, AccountState::Error);
         assert_eq!(accounts[2].last_error.as_deref(), Some("连接超时"));
+
+        // 旧库的创建、探测和凭据写入时间都不能当作刷新成功的证据。
+        assert_eq!(store.refresh_history(1).unwrap(), (None, None));
 
         // 凭据没有因为改表而丢失，仍然能解开
         assert_eq!(store.get_secret(1, SecretKind::RefreshToken).unwrap().as_deref(), Some("RT"));

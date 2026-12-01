@@ -6,9 +6,12 @@ import type {
   AccountDto,
   AccountEdit,
   AccountSecrets,
+  TokenStatus,
+  UpdateCheckResult,
   AccountUpdateResult,
   ConnTestReport,
   ExportSaveResult,
+  ExportCopyResult,
   ExportText,
   GroupDto,
   ImapConfigInput,
@@ -41,6 +44,11 @@ export interface ApiEvents {
 }
 
 export interface Api {
+  /** 只读取当前安装的版本，不联网。 */
+  appVersion(): Promise<string>;
+  checkAppUpdate(): Promise<UpdateCheckResult>;
+  openAppReleases(): Promise<void>;
+
   appleAliasList(): Promise<AppleMailAlias[]>;
   appleAliasSave(address: string, accountId: number): Promise<void>;
   appleAliasRemove(address: string): Promise<void>;
@@ -69,14 +77,20 @@ export interface Api {
   accountReprobe(ids: number[]): Promise<{ jobId: string }>;
   /** 编辑账号。改动需要重新验证登录时，结果里带着随即启动的探测任务号 */
   accountUpdate(id: number, edit: AccountEdit): Promise<AccountUpdateResult>;
-  /** 取账号凭据的明文。只在用户点击查看或复制时调用 */
+  /** 取账号凭据的明文。只在用户主动打开账号编辑器等明确的凭据查看操作中调用 */
   accountSecrets(id: number): Promise<AccountSecrets>;
+  /** 读取本地时间记录，不联网。 */
+  accountTokenStatus(id: number): Promise<TokenStatus>;
+  /** 用户主动为单个微软账号向令牌端点验证，绕过访问令牌缓存。 */
+  accountTokenRefresh(id: number): Promise<TokenStatus>;
   /** 把一批账号移到某个分组；groupId 为 null 表示移出分组 */
   accountSetGroup(ids: number[], groupId: number | null): Promise<void>;
   /** 仅修改备注，null 表示清空；任一账号不存在时整批不变。 */
   accountSetNote(ids: number[], note: string | null): Promise<number>;
   /** 导出账号文本，用于复制到剪贴板。ids 为 null 表示全部账号 */
   accountExport(ids: number[] | null): Promise<ExportText>;
+  /** 仅复制显式选中的账号；结果不含明文。 */
+  accountExportCopy(ids: number[]): Promise<ExportCopyResult>;
   /** 导出到文件：后端弹出系统的保存对话框并写入。ids 为 null 表示全部账号 */
   accountExportSave(ids: number[] | null): Promise<ExportSaveResult>;
 

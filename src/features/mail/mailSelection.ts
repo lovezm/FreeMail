@@ -31,3 +31,17 @@ export function pruneMailSelection(prev: MailSelection, visible: ReadonlySet<num
 export function mailMenuSnapshot<T extends { id: number }>(row: T, page: readonly T[], selected: ReadonlySet<number>) {
   return { row, checked: page.filter(r => selected.has(r.id)) };
 }
+
+/** 只根据本地账号主键确定归属，不使用发件人、收件人或邮件编号猜测账号。 */
+export function ownersOfSelectedMail<T extends { id: number }>(
+  rows: readonly { accountId: number }[], accounts: readonly T[],
+): T[] | null {
+  const accountsById = new Map(accounts.map(account => [account.id, account]));
+  const owners: T[] = [];
+  for (const id of new Set(rows.map(row => row.accountId))) {
+    const owner = accountsById.get(id);
+    if (!owner) return null;
+    owners.push(owner);
+  }
+  return owners;
+}

@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
 import { AccountList } from "./AccountList";
 import { ACCOUNT_ROW_HEIGHT } from "./AccountRow";
+import { ReleaseFooter } from "@/components/app/ReleaseFooter";
 import { ProbeIndicator } from "./ProbeIndicator";
 import { SidebarEmpty } from "./SidebarEmpty";
 
@@ -244,6 +245,7 @@ export function AccountSidebar() {
       )}
 
       <ProbeIndicator />
+      <ReleaseFooter />
       {serverManagerOpen && <Suspense fallback={null}>
         <ServerManager onClose={() => setServerManagerOpen(false)} onReturnFocus={() => serverButtonRef.current?.focus()} />
       </Suspense>}

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 import { defineConfig } from "vite";
@@ -6,8 +7,13 @@ import tailwindcss from "@tailwindcss/vite";
 
 const host = process.env.TAURI_DEV_HOST;
 
+// 桌面外壳、安装包、浏览器预览均取 Cargo 工作区的版本，不依赖 Git 标签或手写的前端常量。
+const versionScript = path.resolve(import.meta.dirname, "scripts/package-release.mjs");
+const appVersion = execFileSync(process.execPath, [versionScript, "version"], { encoding: "utf8" }).trim();
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
+  define: { __APP_VERSION__: JSON.stringify(appVersion) },
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { "@": path.resolve(import.meta.dirname, "./src") },

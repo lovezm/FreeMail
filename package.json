@@ -1,7 +1,6 @@
 {
   "name": "freemail",
   "private": true,
-  "version": "0.1.0",
   "description": "免费的多邮箱批量管理桌面客户端",
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",

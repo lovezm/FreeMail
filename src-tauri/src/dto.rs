@@ -176,8 +176,15 @@ impl From<Exported> for ExportTextDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportCopyDto {
+    pub exported: usize,
+    pub skipped: Vec<ExportSkippedDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportSaveDto {
-    /// 用户在保存对话框里点了取消时为 false
+    /// 取消或全跳过时为 false；取消时 skipped 为空
     pub saved: bool,
     pub path: Option<String>,
     pub exported: usize,

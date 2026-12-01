@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FreeMail - Multi-Mailbox Desktop Client for Email Management</title>
+    <meta name="description" content="FreeMail is a free multi-mailbox desktop client that combines all your mailboxes into one inbox. Supports manual fetching, reading, sending and email management. All data stored locally, no account required." />
+    <meta name="keywords" content="email client,mail management,multi-mailbox,Outlook,IMAP,SMTP,desktop app,free email software,batch email" />
+    <meta name="author" content="FreeMail" />
+    
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="FreeMail - Multi-Mailbox Desktop Client" />
+    <meta property="og:description" content="Combine all your mailboxes into one inbox. Supports fetching, reading, sending and email management. All data stored locally." />
+    <meta property="og:image" content="https://mail.cqq.si/brand/FreeMail-preview.png" />
+    <meta property="og:url" content="https://mail.cqq.si/en/" />
+    <meta property="og:site_name" content="FreeMail" />
+    <meta property="og:locale" content="en" />
+    
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="FreeMail - Multi-Mailbox Desktop Client" />
+    <meta name="twitter:description" content="Combine all your mailboxes into one inbox. All data stored locally." />
+    <meta name="twitter:image" content="https://mail.cqq.si/brand/FreeMail-preview.png" />
+    
+    <!-- Favicon -->
+    <link rel="icon" type="image/svg+xml" href="/brand/freemail-icon.svg" />
+    <link rel="apple-touch-icon" href="/brand/FreeMail-icon-1024.png" />
+    
+    <!-- Canonical & Alternate Languages -->
+    <link rel="canonical" href="https://mail.cqq.si/en/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://mail.cqq.si/" />
+    <link rel="alternate" hreflang="en" href="https://mail.cqq.si/en/" />
+    <link rel="alternate" hreflang="x-default" href="https://mail.cqq.si/" />
+    
+    <!-- Preload fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Header -->
+      <header class="header">
+        <nav class="nav container">
+          <a href="/en/" class="logo-link">
+            <picture class="logo">
+              <source media="(prefers-color-scheme: dark)" srcset="/brand/freemail-logo-dark.svg" />
+              <img src="/brand/freemail-logo.svg" alt="FreeMail" />
+            </picture>
+          </a>
+          <div class="nav-links">
+            <a href="#features">Features</a>
+            <a href="#security">Security</a>
+            <a href="#faq">FAQ</a>
+            <a href="https://github.com/lovezm/FreeMail" target="_blank" rel="noopener" class="nav-github">
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
+              GitHub<span class="github-stars" style="display:none"></span>
+            </a>
+            <span class="lang-switcher">
+              <a href="/" class="lang-link">中文</a>
+              <span class="lang-sep">/</span>
+              <span class="lang-current">English</span>
+            </span>
+          </div>
+          <button class="mobile-menu-btn" aria-label="Menu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
+          </button>
+        </nav>
+      </header>
+
+      <!-- Mobile Menu -->
+      <div class="mobile-menu" id="mobileMenu">
+        <a href="#features">Features</a>
+        <a href="#security">Security</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/lovezm/FreeMail" target="_blank" rel="noopener">GitHub</a>
+        <span class="lang-switcher-mobile">
+          <a href="/" class="lang-link">中文</a>
+          <span class="lang-sep">/</span>
+          <span class="lang-current">English</span>
+        </span>
+      </div>
+
+      <!-- Hero Section -->
+      <section class="hero">
+        <div class="container">
+          <div class="hero-content">
+            <div class="hero-badge">
+              <span class="airmail-stripe"></span>
+              <span>Free · Open Source · Local Storage</span>
+            </div>
+            <h1>All Your Mailboxes in One Inbox</h1>
+            <p class="hero-desc">
+              FreeMail is a free multi-mailbox desktop client that supports manual fetching, reading, sending and email management.<br />
+              Connects directly to your mail servers. No FreeMail account needed. Your emails are never routed through us.
+            </p>
+            <div class="hero-actions">
+              <a href="https://github.com/lovezm/FreeMail/releases" class="btn btn-primary" target="_blank" rel="noopener">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+                Download
+              </a>
+              <a href="https://github.com/lovezm/FreeMail" class="btn btn-secondary" target="_blank" rel="noopener">
+                <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
+                View Source
+              </a>
+            </div>
+            <p class="hero-platforms">
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M0 3.449L9.75 2.1v9.451H0m10.949-9.602L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.9-1.801"/></svg>
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zm0 18c-4.418 0-8-3.582-8-8s3.582-8 8-8 8 3.582 8 8-3.582 8-8 8zm-1.414-8l-1.293-1.293a1 1 0 011.414-1.414L12 10.586l1.293-1.293a1 1 0 011.414 1.414L13.414 12l1.293 1.293a1 1 0 01-1.414 1.414L12 13.414l-1.293 1.293a1 1 0 01-1.414-1.414L10.586 12z"/></svg>
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12.504 0c-.155 0-.311.001-.455.012-.911.088-1.797.598-2.414 1.395L0 11.918l.062.062 5.168 5.168.062.062 11.918-9.635c.797-.617 1.307-1.503 1.395-2.414.011-.144.012-.3.012-.455 0-2.646-2.146-4.706-4.743-4.706-.155 0-.311.001-.455.012-.911.088-1.797.598-2.414 1.395L8.586 4.586 4.586 8.586l-.707-.707 2.828-2.828L9.636.123c-.617-.797-1.503-1.307-2.414-1.395-.144-.011-.3-.012-.455-.012C4.121-1.284 1.975.776 1.975 3.422c0 .155.001.311.012.455.088.911.598 1.797 1.395 2.414l1.929 1.564 4-4 .707.707-3.293 3.293 8.586 8.586.707-.707-3.293-3.293 4-4 1.564 1.929c.617.797 1.503 1.307 2.414 1.395.144.011.3.012.455.012 2.646 0 4.706-2.146 4.706-4.743 0-.155-.001-.311-.012-.455-.088-.911-.598-1.797-1.395-2.414L12.959.012c-.144-.011-.3-.012-.455-.012z"/></svg>
+              Available for Windows · macOS · Linux
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Preview Section -->
+      <section class="preview">
+        <div class="container">
+          <div class="preview-wrapper">
+            <img src="/brand/FreeMail-preview.png" alt="FreeMail three-panel interface: account groups on the left, email list in the middle, HTML email body on the right" class="preview-image" />
+            <p class="preview-caption">Three-panel interface: account groups on the left, email list in the middle, HTML email body on the right. Screenshot uses demo data.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features Section -->
+      <section class="features" id="features">
+        <div class="container">
+          <div class="section-header">
+            <h2>Core Features</h2>
+            <p>Fetch, read, send, and manage emails — all in one place</p>
+          </div>
+          <div class="features-grid">
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75"/></svg>
+              </div>
+              <h3>Fetch & Read</h3>
+              <p>Manually fetch historical emails via IMAP and Graph. Inbox, Junk, and Sent folders are handled separately. View emails in HTML, plain text, or HTML source.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 12L3.269 3.126A59.768 59.768 0 0121.485 12 59.77 59.77 0 013.27 20.876L5.999 12zm0 0h7.5"/></svg>
+              </div>
+              <h3>Compose & Forward</h3>
+              <p>Send emails via SMTP or Graph after review. Right-click to forward creates an editable draft. Currently supports single recipient and plain text.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 002.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 00-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 00.75-.75 2.25 2.25 0 00-.1-.664m-5.8 0A2.251 2.251 0 0113.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25zM6.75 12h.008v.008H6.75V12zm0 3h.008v.008H6.75V15zm0 3h.008v.008H6.75V18z"/></svg>
+              </div>
+              <h3>Batch Selection & Actions</h3>
+              <p>Select via checkboxes, ⌘/Ctrl-click, Shift-range, or select all. Context menu offers local delete or permanent server delete, with confirmation.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5.25 14.25h13.5m-13.5 0a3 3 0 01-3-3m3 3a3 3 0 100 6h13.5a3 3 0 100-6m-16.5-3a3 3 0 013-3h13.5a3 3 0 013 3m-19.5 0a4.5 4.5 0 01.9-2.7L5.737 5.1a3.375 3.375 0 012.7-1.35h7.126c1.062 0 2.062.5 2.7 1.35l2.587 3.45a4.5 4.5 0 01.9 2.7m0 0a3 3 0 01-3 3m0 3h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008zm-3 6h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008z"/></svg>
+              </div>
+              <h3>Server Management</h3>
+              <p>Add or edit IMAP/SMTP server configurations, test connections separately. Built-in presets for Hotmail, QQ, NetEase, Gmail, iCloud, Yahoo and more.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M18 18.72a9.094 9.094 0 003.741-.479 3 3 0 00-4.682-2.72m.94 3.198l.001.031c0 .225-.012.447-.037.666A11.944 11.944 0 0112 21c-2.17 0-4.207-.576-5.963-1.584A6.062 6.062 0 016 18.719m12 0a5.971 5.971 0 00-.941-3.197m0 0A5.995 5.995 0 0012 12.75a5.995 5.995 0 00-5.058 2.772m0 0a3 3 0 00-4.681 2.72 8.986 8.986 0 003.74.477m.94-3.197a5.971 5.971 0 00-.94 3.197M15 6.75a3 3 0 11-6 0 3 3 0 016 0zm6 3a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0zm-13.5 0a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0z"/></svg>
+              </div>
+              <h3>Groups & Organization</h3>
+              <p>Sidebar supports search, filter, create groups and move accounts between groups. Right-click to edit or clear notes for single or multiple accounts.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
+              </div>
+              <h3>Batch Import</h3>
+              <p>Paste or drag text files. Supports 4-part format (Microsoft accounts) and 2-part format (regular email) mixed together, importing hundreds at once.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"/></svg>
+              </div>
+              <h3>Isolated Reading & Images</h3>
+              <p>HTML content displayed in isolation. Inline images available offline; remote images blocked by default and only loaded on demand.</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 21a9.004 9.004 0 008.716-6.747M12 21a9.004 9.004 0 01-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 017.843 4.582M12 3a8.997 8.997 0 00-7.843 4.582m15.686 0A11.953 11.953 0 0112 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0121 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0112 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 013 12c0-1.605.42-3.113 1.157-4.418"/></svg>
+              </div>
+              <h3>Concurrency & Proxy</h3>
+              <p>Concurrent account count adjustable from 1–128, default 40. Supports HTTP and SOCKS5 proxy; connection failures won't bypass configured proxy.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Security Section -->
+      <section class="security" id="security">
+        <div class="container">
+          <div class="section-header">
+            <h2>Data & Security</h2>
+            <p>Your data stays on your computer</p>
+          </div>
+          <div class="security-grid">
+            <div class="security-card">
+              <div class="security-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125"/></svg>
+              </div>
+              <h3>Local SQLite Storage</h3>
+              <p>Accounts and email cache stored in local SQLite, never uploaded to any server. No account system, no registration required.</p>
+            </div>
+            <div class="security-card">
+              <div class="security-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z"/></svg>
+              </div>
+              <h3>Layered Encryption</h3>
+              <p>Passwords, refresh tokens, email bodies, and proxy config encrypted with XChaCha20-Poly1305. Subject, sender and other list fields remain plaintext for search.</p>
+            </div>
+            <div class="security-card">
+              <div class="security-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z"/></svg>
+              </div>
+              <h3>System Keychain</h3>
+              <p>Master key stored in system keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). Falls back to local key file on fresh install without keychain.</p>
+            </div>
+            <div class="security-card">
+              <div class="security-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88"/></svg>
+              </div>
+              <h3>Access Tokens Not Persisted</h3>
+              <p>Access tokens kept in memory only, not written to disk. Automatically expires when app closes; refreshed from refresh token when needed.</p>
+            </div>
+            <div class="security-card">
+              <div class="security-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
+              </div>
+              <h3>Direct Server Connection</h3>
+              <p>FreeMail connects directly to your mailbox servers and Microsoft login/Graph services. No relay through any third party.</p>
+            </div>
+            <div class="security-card">
+              <div class="security-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M17.25 6.75L22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3l-4.5 16.5"/></svg>
+              </div>
+              <h3>Source Available</h3>
+              <p>Code is fully public. You can audit every line to verify there are no backdoors or data uploads.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- FAQ Section -->
+      <section class="faq" id="faq">
+        <div class="container">
+          <div class="section-header">
+            <h2>FAQ</h2>
+          </div>
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>What features does FreeMail currently support?</summary>
+              <div class="faq-content">
+                <p>Manual fetching, reading, sending, and email management. You can fetch inbox, junk, and sent folder history, read HTML emails in a three-panel interface, forward or compose new emails (single recipient, plain text), and delete emails locally or permanently from the server. Account management supports Microsoft login, batch import, and email/password entry, plus groups, notes, and batch operations.</p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>What features are still in development?</summary>
+              <div class="faq-content">
+                <p>Incremental sync and read status sync, background push notifications, full-text search, attachment downloads, per-account proxy settings. Also, complete batch import options, account editing, and export windows are still being connected to the UI. See <code>docs/progress.md</code> in the GitHub repository for details.</p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>Which email providers are supported?</summary>
+              <div class="faq-content">
+                <p>Built-in presets support: Hotmail, Outlook, Live, MSN (Microsoft personal), QQ, 163, 126, yeah.net, Gmail, iCloud, Yahoo. For other providers, you can manually add IMAP/SMTP servers in Server Management. Different domains can share the same server.</p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>What import formats are supported?</summary>
+              <div class="faq-content">
+                <p>Two formats can be mixed. Microsoft accounts use 4-part: <code>email----password----client_id----refresh_token</code>. Regular email uses 2-part: <code>email----password_or_app_code</code>. Four hyphens are the delimiter; password is for backup only, Microsoft accounts use tokens for login.</p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>Where are emails and attachments stored?</summary>
+              <div class="faq-content">
+                <p>Email bodies are cached in local SQLite database with encryption. Attachment download is still in development. Please don't share your database, <code>master.key</code>, account import/export files, or screenshots containing real emails.</p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>Is this open source software?</summary>
+              <div class="faq-content">
+                <p>Source code is fully public under PolyForm Noncommercial License 1.0.0. Free to use, modify, and distribute for non-commercial purposes. Commercial use requires separate licensing.</p>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- CTA Section -->
+      <section class="cta">
+        <div class="container">
+          <div class="cta-content">
+            <h2>Get Started with FreeMail</h2>
+            <p>Free download — combine all your mailboxes in one inbox</p>
+            <div class="cta-actions">
+              <a href="https://github.com/lovezm/FreeMail/releases" class="btn btn-primary btn-lg" target="_blank" rel="noopener">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+                Download
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Footer -->
+      <footer class="footer">
+        <div class="container">
+          <div class="footer-content">
+            <div class="footer-brand">
+              <picture class="logo">
+                <source media="(prefers-color-scheme: dark)" srcset="/brand/freemail-logo-dark.svg" />
+                <img src="/brand/freemail-logo.svg" alt="FreeMail" />
+              </picture>
+              <p>Multi-mailbox desktop client for email management</p>
+            </div>
+            <div class="footer-links">
+              <div class="footer-col">
+                <h4>Product</h4>
+                <a href="https://github.com/lovezm/FreeMail/releases" target="_blank" rel="noopener">Download</a>
+                <a href="#features">Features</a>
+                <a href="#security">Security</a>
+              </div>
+              <div class="footer-col">
+                <h4>Development</h4>
+                <a href="https://github.com/lovezm/FreeMail" target="_blank" rel="noopener">GitHub</a>
+                <a href="https://github.com/lovezm/FreeMail/blob/main/docs/progress.md" target="_blank" rel="noopener">Progress</a>
+                <a href="https://github.com/lovezm/FreeMail/issues" target="_blank" rel="noopener">Issues</a>
+                <a href="https://github.com/lovezm/FreeMail/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+              </div>
+            </div>
+          </div>
+          <div class="footer-bottom">
+            <p>&copy; 2024 FreeMail. Source available under PolyForm Noncommercial License 1.0.0.</p>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

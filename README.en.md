@@ -1,4 +1,4 @@
-[简体中文](README.md) | **English**
+[简体中文](README.md) | **English** · [Official website](https://mail.cqq.si/)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="public/brand/freemail-logo-dark.svg">

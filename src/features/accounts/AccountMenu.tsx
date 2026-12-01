@@ -1,22 +1,39 @@
-import { Copy, ListChecks, LogIn, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
+import { useAccounts } from "@/hooks/useAccounts";
+import { useQuery } from "@tanstack/react-query";
+import { useReader, useStartReceive } from "@/features/mail/useMailbox";
+import { api, type MailScope } from "@/ipc";
+import { Download, MailOpen, Check, Copy, FolderInput, FolderMinus, FolderPlus, ListChecks, LogIn, PencilLine, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
   ContextMenuLabel,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
 } from "@/components/ui/context-menu";
-import type { AccountDto } from "@/ipc";
+import type { AccountDto, GroupDto } from "@/ipc";
 import { canRelogin, canSwitchToGraph } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
-import { copyEmails, reloginAccount, reprobeAccounts, switchAccountToGraph } from "./actions";
+import { copyEmails, moveToGroup, reloginAccount, reprobeAccounts, switchAccountToGraph } from "./actions";
 
-/** 在账号行上点右键时的菜单内容。targets 是这次操作针对的账号（单个或多个）。 */
-export function AccountMenuItems({ targets }: { targets: AccountDto[] }) {
+interface AccountMenuItemsProps {
+  /** 这次操作针对的账号（单个或多个） */
+  targets: AccountDto[];
+  groups: GroupDto[];
+}
+
+/** 在账号行上点右键时的菜单内容。 */
+export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
   const { t } = useTranslation();
   const ids = targets.map((account) => account.id);
   const single = targets.length === 1 ? targets[0] : null;
   const allProbing = targets.every((account) => account.probing);
+  /** 所有目标账号都在同一个分组时，这就是那个分组（null 表示都未分组）；否则为 undefined */
+  const commonGroupId = targets.every((account) => account.groupId === targets[0].groupId)
+    ? targets[0].groupId
+    : undefined;
 
   return (
     <>
@@ -30,6 +47,7 @@ export function AccountMenuItems({ targets }: { targets: AccountDto[] }) {
       </ContextMenuLabel>
       <ContextMenuSeparator />
 
+      <MailMenu scope={{ kind: "accounts", ids }} />
       <ContextMenuItem disabled={allProbing} onSelect={() => void reprobeAccounts(ids)}>
         <RefreshCw />
         {t("accounts.menu.reprobe")}
@@ -46,6 +64,39 @@ export function AccountMenuItems({ targets }: { targets: AccountDto[] }) {
           {t("accounts.menu.switchToGraph")}
         </ContextMenuItem>
       )}
+
+      <ContextMenuSeparator />
+      <ContextMenuSub>
+        <ContextMenuSubTrigger>
+          <FolderInput />
+          {t("accounts.menu.moveToGroup")}
+        </ContextMenuSubTrigger>
+        <ContextMenuSubContent className="max-h-72 min-w-44 overflow-y-auto">
+          {groups.map((group) => (
+            <ContextMenuItem
+              key={group.id}
+              disabled={commonGroupId === group.id}
+              onSelect={() => void moveToGroup(ids, group.id, group.name)}
+            >
+              <span className="min-w-0 flex-1 truncate">{group.name}</span>
+              {commonGroupId === group.id && <Check className="text-primary" />}
+            </ContextMenuItem>
+          ))}
+          {groups.length > 0 && <ContextMenuSeparator />}
+          <ContextMenuItem onSelect={() => useUi.getState().openGroupCreate(ids)}>
+            <FolderPlus />
+            {t("accounts.menu.moveToNewGroup")}
+          </ContextMenuItem>
+          <ContextMenuItem disabled={commonGroupId === null} onSelect={() => void moveToGroup(ids, null)}>
+            <FolderMinus />
+            {t("accounts.menu.moveOutOfGroup")}
+          </ContextMenuItem>
+        </ContextMenuSubContent>
+      </ContextMenuSub>
+      <ContextMenuItem onSelect={() => useUi.getState().openNoteDialog(targets)}>
+        <PencilLine />
+        {t(single ? "notes.edit" : "notes.editMany")}
+      </ContextMenuItem>
       <ContextMenuItem onSelect={() => void copyEmails(targets)}>
         <Copy />
         {t("accounts.menu.copy")}
@@ -60,14 +111,52 @@ export function AccountMenuItems({ targets }: { targets: AccountDto[] }) {
   );
 }
 
+/** 在分组的组头上点右键时的菜单内容。group 为 null 表示“未分组”。 */
+export function GroupMenuItems({ group }: { group: GroupDto | null }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <ContextMenuLabel className="max-w-64 truncate text-[11.5px] font-normal text-muted-foreground">
+        {group ? group.name : t("groups.ungrouped")}
+      </ContextMenuLabel>
+      <ContextMenuSeparator />
+      <MailMenu scope={{ kind: "group", groupId: group?.id ?? null }} />
+      {group && (
+        <ContextMenuItem onSelect={() => useUi.getState().openGroupRename(group)}>
+          <PencilLine />
+          {t("groups.menu.rename")}
+        </ContextMenuItem>
+      )}
+      <ContextMenuItem onSelect={() => useUi.getState().openGroupCreate()}>
+        <FolderPlus />
+        {t("groups.menu.create")}
+      </ContextMenuItem>
+      {group && (
+        <>
+          <ContextMenuSeparator />
+          <ContextMenuItem variant="destructive" onSelect={() => useUi.getState().requestRemoveGroup(group)}>
+            <Trash2 />
+            {t("groups.menu.remove")}
+          </ContextMenuItem>
+        </>
+      )}
+    </>
+  );
+}
+
 /** 在列表空白处点右键时的菜单内容。 */
 export function ListMenuItems({ onSelectAll, canSelectAll }: { onSelectAll(): void; canSelectAll: boolean }) {
   const { t } = useTranslation();
   return (
     <>
+      <MailMenu scope={{ kind: "all" }} />
       <ContextMenuItem onSelect={() => useUi.getState().openAddDialog()}>
         <Plus />
         {t("accounts.menu.add")}
+      </ContextMenuItem>
+      <ContextMenuItem onSelect={() => useUi.getState().openGroupCreate()}>
+        <FolderPlus />
+        {t("groups.menu.create")}
       </ContextMenuItem>
       <ContextMenuItem disabled={!canSelectAll} onSelect={onSelectAll}>
         <ListChecks />
@@ -75,4 +164,27 @@ export function ListMenuItems({ onSelectAll, canSelectAll }: { onSelectAll(): vo
       </ContextMenuItem>
     </>
   );
+}
+
+function MailMenu({ scope }: { scope: MailScope }) {
+  const { t } = useTranslation();
+  const { start, pending } = useStartReceive();
+  const accounts = useAccounts().data;
+  const hasAccounts = scope.kind === "accounts" ? scope.ids.length > 0
+    : scope.kind === "all" ? !!accounts?.length : accounts?.some((a) => a.groupId === scope.groupId);
+  const status = useQuery({ queryKey: ["receive-status"], queryFn: api.receiveStatus, enabled: false });
+  const select = () => {
+    const ui = useUi.getState();
+    useReader.getState().setFolder("all");
+    if (scope.kind === "group") ui.showGroupMailbox(scope.groupId);
+    else if (scope.kind === "accounts") ui.selectMany(scope.ids);
+    else ui.showAllInboxes();
+  };
+  return <>
+    <ContextMenuItem onSelect={select}><MailOpen />{t("mail.view." + scope.kind)}</ContextMenuItem>
+    <ContextMenuItem disabled={!hasAccounts || pending || status.data?.running} onSelect={() => { select(); start({ scope, folders: "incoming" }); }}>
+      <Download />{t("mail.fetch." + scope.kind)}
+    </ContextMenuItem>
+    <ContextMenuSeparator />
+  </>;
 }

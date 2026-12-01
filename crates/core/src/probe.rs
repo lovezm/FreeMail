@@ -14,7 +14,9 @@ use crate::error::{Error, Result};
 use crate::http::HttpClient;
 use crate::imap::check;
 use crate::imap::conn::{ConnFailure, ConnFailureKind, ImapAuth, ImapEndpoint, Stage};
-use crate::model::{Account, AccountState, Channel, ImapSecurity, Provider, SecretKind};
+use crate::model::{
+    Account, AccountState, Channel, ImapSecurity, MailServer, Provider, SecretKind,
+};
 use crate::store::Store;
 
 const GRAPH_INBOX_URL: &str =
@@ -139,6 +141,16 @@ pub fn microsoft_imap_endpoint() -> ImapEndpoint {
     }
 }
 
+/// 邮局对应的连接参数。
+pub fn server_endpoint(server: &MailServer) -> ImapEndpoint {
+    ImapEndpoint {
+        host: server.host.clone(),
+        port: server.port,
+        security: server.security,
+        accept_invalid_certs: server.accept_invalid_certs,
+    }
+}
+
 /// 探测一个账号，并把结论写回数据库。
 pub async fn probe_account(
     store: &Store,
@@ -246,14 +258,18 @@ async fn probe_password(
     tester: &dyn ChannelTester,
     account: &Account,
 ) -> Result<ProbeOutcome> {
-    let (Some(host), Some(port), Some(security)) =
-        (account.imap_host.clone(), account.imap_port, account.imap_security)
-    else {
-        return Ok(ProbeOutcome {
-            channel: None,
-            state: AccountState::Error,
-            error: Some("账号缺少服务器配置".into()),
-        });
+    let missing_server = || ProbeOutcome {
+        channel: None,
+        state: AccountState::Error,
+        error: Some("这个账号没有关联邮局，请在编辑账号里选择一个".into()),
+    };
+    let Some(server_id) = account.server_id else {
+        return Ok(missing_server());
+    };
+    let server = match store.get_server(server_id) {
+        Ok(server) => server,
+        Err(Error::NotFound) => return Ok(missing_server()),
+        Err(error) => return Err(error),
     };
     let Some(password) = store.get_secret(account.id, SecretKind::Password)? else {
         return Ok(ProbeOutcome {
@@ -263,12 +279,7 @@ async fn probe_password(
         });
     };
 
-    let endpoint = ImapEndpoint {
-        host,
-        port,
-        security,
-        accept_invalid_certs: account.tls_accept_invalid,
-    };
+    let endpoint = server_endpoint(&server);
     let auth = ImapAuth::Password {
         user: account.imap_user().to_string(),
         password,
@@ -295,7 +306,7 @@ pub(crate) mod tests {
     use crate::auth::microsoft::{TOKEN_URL_CONSUMERS, TOKEN_URL_LIVE};
     use crate::http::HttpResponse;
     use crate::http::fake::{Call, FakeHttp, json};
-    use crate::model::{AuthKind, NewAccount};
+    use crate::model::{MailServerInput, NewAccount};
     use crate::store::tests::memory_store;
 
     /// 按预设结果应答的假测试器，并记录收到的调用。
@@ -515,24 +526,21 @@ pub(crate) mod tests {
     }
 
     fn password_account(store: &Store) -> i64 {
-        store
-            .insert_account(
-                &NewAccount {
-                    email: "me@example.com".into(),
-                    provider: Provider::Imap,
-                    channel: Some(Channel::Imap),
-                    auth_kind: AuthKind::Password,
-                    login_name: Some("me".into()),
-                    imap_host: Some("imap.example.com".into()),
-                    imap_port: Some(143),
-                    imap_security: Some(ImapSecurity::StartTls),
-                    tls_accept_invalid: true,
-                    oauth_client_id: None,
-                    state: AccountState::New,
-                },
-                &[(SecretKind::Password, "pw")],
-            )
-            .unwrap()
+        let server = store
+            .save_server(&MailServerInput {
+                smtp: None,
+                id: None,
+                name: "示例邮局".into(),
+                host: "imap.example.com".into(),
+                port: 143,
+                security: ImapSecurity::StartTls,
+                accept_invalid_certs: true,
+                domains: vec![],
+            })
+            .unwrap();
+        let mut account = NewAccount::password("me@example.com", server.id, AccountState::New);
+        account.login_name = Some("me".into());
+        store.insert_account(&account, &[(SecretKind::Password, "pw")]).unwrap()
     }
 
     #[tokio::test]
@@ -572,6 +580,43 @@ pub(crate) mod tests {
         let outcome = probe_account(&f.store, &f.tokens, &offline, id).await.unwrap();
         assert_eq!(outcome.state, AccountState::Error);
         assert_eq!(outcome.channel, Some(Channel::Imap));
+    }
+
+    #[tokio::test]
+    async fn 修改邮局配置后账号跟着使用新配置() {
+        let f = microsoft_fixture(|_| json(500, ""));
+        let id = password_account(&f.store);
+        let server_id = f.store.get_account(id).unwrap().server_id.unwrap();
+        f.store
+            .save_server(&MailServerInput {
+                smtp: None,
+                id: Some(server_id),
+                name: "示例邮局".into(),
+                host: "new.example.com".into(),
+                port: 993,
+                security: ImapSecurity::Tls,
+                accept_invalid_certs: false,
+                domains: vec![],
+            })
+            .unwrap();
+
+        let tester = FakeTester::default();
+        probe_account(&f.store, &f.tokens, &tester, id).await.unwrap();
+        let calls = tester.imap_calls.lock().unwrap();
+        assert_eq!((calls[0].0.host.as_str(), calls[0].0.port), ("new.example.com", 993));
+        assert!(!calls[0].0.accept_invalid_certs);
+    }
+
+    #[tokio::test]
+    async fn 没有密码的自定义账号需要重新填写() {
+        let f = microsoft_fixture(|_| json(500, ""));
+        let id = password_account(&f.store);
+        f.store.delete_secret(id, SecretKind::Password).unwrap();
+
+        let tester = FakeTester::default();
+        let outcome = probe_account(&f.store, &f.tokens, &tester, id).await.unwrap();
+        assert_eq!(outcome.state, AccountState::AuthRequired);
+        assert!(tester.imap_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

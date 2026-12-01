@@ -37,7 +37,7 @@ export function EmptyState({ icon, tone = "neutral", title, description, actions
       </div>
       <h2 className="mt-4 animate-rise text-[14px] font-semibold [animation-delay:50ms]">{title}</h2>
       {description && (
-        <p className="mt-1.5 max-w-[272px] animate-rise text-[12.5px] leading-relaxed text-muted-foreground [animation-delay:90ms]">
+        <p className="mt-1.5 max-w-[272px] animate-rise text-[12.5px] leading-relaxed text-balance text-muted-foreground [animation-delay:90ms]">
           {description}
         </p>
       )}

@@ -1,8 +1,9 @@
-// 界面状态：侧栏选择、中栏显示范围、对话框开关、栏宽。
-// 只有栏宽会写入 localStorage，其余都是会话内状态。
+// 界面状态：侧栏选择、中栏显示范围、对话框开关、栏宽、分组折叠。
+// 只有栏宽和分组的折叠状态会写入 localStorage，其余都是会话内状态。
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { AccountDto, GroupDto } from "@/ipc";
 
 export type AddAccountTab = "microsoft" | "import" | "imap";
 
@@ -14,8 +15,27 @@ export const LIST_WIDTH = { min: 280, max: 560, initial: 352 } as const;
 
 const EMPTY_SELECTION: ReadonlySet<number> = new Set();
 
+/** 分组在界面状态里的键：真实分组用 g<id>，“未分组”用 none */
+export function groupKey(groupId: number | null): string {
+  return groupId === null ? "none" : `g${groupId}`;
+}
+
+/** “新建分组 / 重命名分组”对话框的状态 */
+export type GroupDialogState =
+  | {
+      mode: "create";
+      /** 建好之后顺便移进去的账号 */
+      moveIds: number[];
+      /** 建好之后通知发起方，例如让下拉框选中新分组 */
+      onCreated?: (group: GroupDto) => void;
+    }
+  | { mode: "rename"; group: GroupDto };
+
+export type NoteTarget = Pick<AccountDto, "id" | "email" | "note">;
+
 interface UiState {
   scope: Scope;
+  groupMailbox: { id: number | null } | null;
   /** 侧栏里被选中的账号（可多选） */
   selectedIds: ReadonlySet<number>;
   /** Shift 连选的起点 */
@@ -26,11 +46,18 @@ interface UiState {
   addDialog: { open: boolean; tab: AddAccountTab };
   /** 等待二次确认的删除目标；null 表示没有待确认的删除 */
   removeTarget: number[] | null;
+  noteTargets: NoteTarget[] | null;
+  groupDialog: GroupDialogState | null;
+  /** 等待二次确认的待删除分组 */
+  removeGroupTarget: GroupDto | null;
+  /** 折叠起来的分组（groupKey），记在本机 */
+  collapsedGroups: string[];
 
   sidebarWidth: number;
   listWidth: number;
 
   showAllInboxes(): void;
+  showGroupMailbox(id: number | null): void;
   selectOnly(id: number): void;
   toggleSelect(id: number): void;
   /** 在当前可见顺序 orderedIds 里，从起点连选到 id */
@@ -44,8 +71,16 @@ interface UiState {
   openAddDialog(tab?: AddAccountTab): void;
   setAddDialogTab(tab: AddAccountTab): void;
   closeAddDialog(): void;
+  openNoteDialog(accounts: NoteTarget[]): void;
+  closeNoteDialog(): void;
   requestRemove(ids: number[]): void;
   clearRemove(): void;
+  openGroupCreate(moveIds?: number[], onCreated?: (group: GroupDto) => void): void;
+  openGroupRename(group: GroupDto): void;
+  closeGroupDialog(): void;
+  requestRemoveGroup(group: GroupDto): void;
+  clearRemoveGroup(): void;
+  setGroupCollapsed(key: string, collapsed: boolean): void;
 
   setSidebarWidth(width: number): void;
   setListWidth(width: number): void;
@@ -64,23 +99,29 @@ export const useUi = create<UiState>()(
   persist(
     (set, get) => ({
       scope: "all",
+      groupMailbox: null,
       selectedIds: EMPTY_SELECTION,
       anchorId: null,
       revealId: null,
-      addDialog: { open: false, tab: "microsoft" },
+      addDialog: { open: false, tab: "imap" },
       removeTarget: null,
+      noteTargets: null,
+      groupDialog: null,
+      removeGroupTarget: null,
+      collapsedGroups: [],
       sidebarWidth: SIDEBAR_WIDTH.initial,
       listWidth: LIST_WIDTH.initial,
 
-      showAllInboxes: () => set({ scope: "all", selectedIds: EMPTY_SELECTION, anchorId: null }),
+      showGroupMailbox: (id) => set({ scope: "all", groupMailbox: { id }, selectedIds: EMPTY_SELECTION, anchorId: null }),
+      showAllInboxes: () => set({ scope: "all", groupMailbox: null, selectedIds: EMPTY_SELECTION, anchorId: null }),
 
-      selectOnly: (id) => set({ scope: id, selectedIds: new Set([id]), anchorId: id }),
+      selectOnly: (id) => set({ scope: id, groupMailbox: null, selectedIds: new Set([id]), anchorId: id }),
 
       toggleSelect: (id) => {
         const next = new Set(get().selectedIds);
         if (next.has(id)) next.delete(id);
         else next.add(id);
-        set({ selectedIds: next, anchorId: id, scope: scopeAfter(next, get().scope) });
+        set({ groupMailbox: null, selectedIds: next, anchorId: id, scope: scopeAfter(next, get().scope) });
       },
 
       selectRange: (orderedIds, id) => {
@@ -95,13 +136,14 @@ export const useUi = create<UiState>()(
         const [start, end] = from <= to ? [from, to] : [to, from];
         const next = new Set(orderedIds.slice(start, end + 1));
         // 连选不移动起点，这样可以反复调整范围
-        set({ selectedIds: next, scope: scopeAfter(next, get().scope) });
+        set({ groupMailbox: null, selectedIds: next, scope: scopeAfter(next, get().scope) });
       },
 
       selectMany: (ids) => {
         const next = new Set(ids);
         set({
           selectedIds: next,
+          groupMailbox: null,
           anchorId: ids.length > 0 ? ids[0] : null,
           scope: scopeAfter(next, get().scope),
         });
@@ -124,14 +166,33 @@ export const useUi = create<UiState>()(
         });
       },
 
-      reveal: (id) => set({ scope: id, selectedIds: new Set([id]), anchorId: id, revealId: id }),
+      reveal: (id) => set({ scope: id, groupMailbox: null, selectedIds: new Set([id]), anchorId: id, revealId: id }),
       clearReveal: () => set({ revealId: null }),
 
-      openAddDialog: (tab) => set((state) => ({ addDialog: { open: true, tab: tab ?? state.addDialog.tab } })),
+      openAddDialog: (tab = "imap") => set({ addDialog: { open: true, tab } }),
       setAddDialogTab: (tab) => set((state) => ({ addDialog: { ...state.addDialog, tab } })),
       closeAddDialog: () => set((state) => ({ addDialog: { ...state.addDialog, open: false } })),
+      openNoteDialog: (accounts) => set({
+        noteTargets: accounts.length ? accounts.map(({ id, email, note }) => ({ id, email, note })) : null,
+      }),
+      closeNoteDialog: () => set({ noteTargets: null }),
       requestRemove: (ids) => set({ removeTarget: ids.length > 0 ? ids : null }),
       clearRemove: () => set({ removeTarget: null }),
+      openGroupCreate: (moveIds = [], onCreated) => set({ groupDialog: { mode: "create", moveIds, onCreated } }),
+      openGroupRename: (group) => set({ groupDialog: { mode: "rename", group } }),
+      closeGroupDialog: () => set({ groupDialog: null }),
+      requestRemoveGroup: (group) => set({ removeGroupTarget: group }),
+      clearRemoveGroup: () => set({ removeGroupTarget: null }),
+      setGroupCollapsed: (key, collapsed) =>
+        set((state) => {
+          const has = state.collapsedGroups.includes(key);
+          if (has === collapsed) return state;
+          return {
+            collapsedGroups: collapsed
+              ? [...state.collapsedGroups, key]
+              : state.collapsedGroups.filter((item) => item !== key),
+          };
+        }),
 
       setSidebarWidth: (width) =>
         set({ sidebarWidth: clamp(Math.round(width), SIDEBAR_WIDTH.min, SIDEBAR_WIDTH.max) }),
@@ -140,7 +201,11 @@ export const useUi = create<UiState>()(
     {
       name: "freemail.layout",
       version: 1,
-      partialize: (state) => ({ sidebarWidth: state.sidebarWidth, listWidth: state.listWidth }),
+      partialize: (state) => ({
+        sidebarWidth: state.sidebarWidth,
+        listWidth: state.listWidth,
+        collapsedGroups: state.collapsedGroups,
+      }),
     },
   ),
 );

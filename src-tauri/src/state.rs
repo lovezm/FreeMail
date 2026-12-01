@@ -20,12 +20,15 @@ const PROBE_CONCURRENCY: usize = 8;
 const LIST_REFRESH_INTERVAL: Duration = Duration::from_millis(400);
 
 pub const EVENT_ACCOUNTS_CHANGED: &str = "accounts://changed";
+pub const EVENT_GROUPS_CHANGED: &str = "groups://changed";
+pub const EVENT_SERVERS_CHANGED: &str = "servers://changed";
 pub const EVENT_PROBE_PROGRESS: &str = "probe://progress";
 pub const EVENT_PROBE_FINISHED: &str = "probe://finished";
 pub const EVENT_MS_LOGIN_FINISHED: &str = "auth://ms-finished";
 
 pub struct AppState {
     pub core: Core,
+    pub(crate) receive_job: Mutex<Option<crate::receive::ReceiveJob>>,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
@@ -37,6 +40,7 @@ impl AppState {
     pub fn open(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             core: open_core(data_dir, keychain_service)?,
+            receive_job: Mutex::new(None),
             probing: Mutex::new(HashSet::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),

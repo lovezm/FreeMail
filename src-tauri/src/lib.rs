@@ -1,6 +1,9 @@
 //! FreeMail 桌面外壳。这里只做三件事：启动、把核心库的操作注册成命令、把进度推给界面。
 
 mod commands;
+mod mail_clipboard;
+mod translation;
+mod receive;
 mod dto;
 mod state;
 
@@ -13,6 +16,7 @@ use crate::state::{AppState, start_probe_job};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let mut data_dir = app.path().app_data_dir()?;
             // 开发构建的数据单独存放，不和正式安装的数据混在一起
@@ -36,9 +40,42 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            receive::receive_start,
+            receive::receive_status,
+            receive::receive_settings,
+            receive::receive_settings_save,
+            receive::mail_list,
+            receive::mail_body,
+            receive::mail_content,
+            receive::mail_delete_local,
+            receive::mail_purge,
+            receive::mail_open_link,
+            mail_clipboard::mail_copy_link,
+            translation::mail_translate,
+            translation::mail_translation_settings,
+            receive::mail_image,
+            receive::mail_translate_local,
+            receive::mail_send,
+            commands::apple_alias_list,
+            commands::apple_alias_save,
+            commands::apple_alias_remove,
             commands::account_list,
             commands::account_remove,
             commands::account_reprobe,
+            commands::account_update,
+            commands::account_secrets,
+            commands::account_set_group,
+            commands::account_set_note,
+            commands::account_export,
+            commands::account_export_save,
+            commands::group_list,
+            commands::group_create,
+            commands::group_rename,
+            commands::group_remove,
+            commands::server_list,
+            commands::server_save,
+            commands::server_remove,
+            commands::server_test,
             commands::import_preview,
             commands::import_run,
             commands::ms_login_start,

@@ -1,12 +1,15 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Check, CircleAlert, Eye, EyeOff, Info, Lightbulb, Loader2, Minus, PlugZap, TriangleAlert, X } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, Eye, EyeOff, Info, Loader2, Minus, PlugZap, TriangleAlert, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { AppleAliasLink, useAppleAliases } from "@/features/apple-mail/AppleAliases";
+import { isApplePrivateDomain } from "@/lib/applePrivateMail";
+import { useServers } from "@/hooks/useServers";
+import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { api } from "@/ipc";
 import type { ConnTestReport, ConnTestStepName, ImapConfigInput, ImapSecurity } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
@@ -15,6 +18,8 @@ import { useUi } from "@/stores/ui";
 import { Callout, TabFooter } from "./TabFrame";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const emailDomain = (email: string) =>
+  EMAIL_RE.test(email.trim()) ? email.trim().split("@")[1].toLowerCase() : "";
 const STEP_ORDER: ConnTestStepName[] = ["connect", "tls", "greeting", "login", "list"];
 const DEFAULT_PORT: Record<ImapSecurity, string> = { tls: "993", starttls: "143", none: "143" };
 /** 诊断面板里最多直接列出几个文件夹名 */
@@ -40,38 +45,41 @@ const INITIAL_FORM: FormState = {
   acceptInvalidCerts: false,
 };
 
-type PresetState =
-  | { status: "idle" }
-  | { status: "loading" }
-  | { status: "found"; hint: string | null }
-  | { status: "none" };
-
 type TestState =
   | { status: "idle" }
   | { status: "running" }
   | { status: "done"; report: ConnTestReport }
   | { status: "failed"; message: string };
 
-/**
- * 自定义 IMAP：左边填表，右边是连接诊断。
- * 邮箱地址填完后自动查预设（服务器、端口、加密方式、提示语）；
- * “测试连接”逐步列出结果；“保存”时后端会再测一次，失败原因就地显示。
- */
+/** 账号密码添加：先按已登记域名匹配；显式选择邮局或手填主机时才改用其他目的地。 */
 export function ImapTab({ onDone }: { onDone(): void }) {
   const { t } = useTranslation();
   const ids = useId();
   const [form, setForm] = useState<FormState>(INITIAL_FORM);
+  const servers = useServers();
+  const [serverChoice, setServerChoice] = useState("auto");
+  const domain = emailDomain(form.email);
+  const isIcloud = domain === "icloud.com";
+  const exclusiveRelayDomain = isApplePrivateDomain(domain);
+  const aliases = useAppleAliases(isIcloud || exclusiveRelayDomain);
+  const address = form.email.trim().toLowerCase();
+  const [chosenAlias, setChosenAlias] = useState("");
+  const emailInput = useRef<HTMLInputElement>(null);
+  const linked = !!aliases.data?.some((a) => a.address.toLowerCase() === address);
+  const relayMode = exclusiveRelayDomain || (isIcloud && (linked || chosenAlias === address));
+  const directory = servers.data ?? [];
+  const matched = domain ? directory.find((s) => s.domains.includes(domain)) : undefined;
+  const selected = serverChoice === "auto" ? matched : directory.find((s) => String(s.id) === serverChoice);
+  const manual = serverChoice === "manual";
+  const microsoft = usesMicrosoftMail(domain, selected?.host ?? (manual ? form.host : ""));
   const [showPassword, setShowPassword] = useState(false);
-  const [preset, setPreset] = useState<PresetState>({ status: "idle" });
+  const [customLogin, setCustomLogin] = useState(false);
   const [test, setTest] = useState<TestState>({ status: "idle" });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-
-  /** 用户亲手改过的服务器字段，之后预设不再覆盖它们 */
-  const touched = useRef({ host: false, port: false, security: false });
-  const lookedUpDomain = useRef("");
-  const lookupSeq = useRef(0);
   const testSeq = useRef(0);
+  // 允许先选邮局再逐字填写邮箱；地址确认后改域名则恢复自动匹配。
+  const confirmedDomain = useRef("");
 
   /** 改动任何会影响连接的字段后，旧的测试结果和保存错误就作废 */
   const update = (patch: Partial<FormState>) => {
@@ -81,60 +89,43 @@ export function ImapTab({ onDone }: { onDone(): void }) {
     setSaveError(null);
   };
 
-  const lookupPreset = async (rawEmail: string) => {
-    const email = rawEmail.trim();
-    if (!EMAIL_RE.test(email)) return;
-    const domain = email.slice(email.lastIndexOf("@") + 1).toLowerCase();
-    if (domain === lookedUpDomain.current) return;
-    lookedUpDomain.current = domain;
-    const seq = ++lookupSeq.current;
-    setPreset({ status: "loading" });
-    try {
-      const found = await api.imapPreset(email);
-      if (seq !== lookupSeq.current) return;
-      if (!found) {
-        setPreset({ status: "none" });
-        return;
-      }
-      update({
-        ...(touched.current.host ? null : { host: found.host }),
-        ...(touched.current.port ? null : { port: String(found.port) }),
-        ...(touched.current.security ? null : { security: found.security }),
-      });
-      setPreset({ status: "found", hint: found.hint });
-    } catch (error) {
-      if (seq !== lookupSeq.current) return;
-      // 查预设失败不妨碍手动填写，但要让用户知道原因
-      lookedUpDomain.current = "";
-      setPreset({ status: "idle" });
-      toast.error(t("imap.presetFailed"), { description: errorMessage(error) });
+  const updateEmail = (email: string) => {
+    if (chosenAlias && email.trim().toLowerCase() !== chosenAlias) setChosenAlias("");
+    // 原地址已有完整域名时，改域名必须重新匹配，避免沿用上一账号的邮局或专用登录名。
+    if (confirmedDomain.current && emailDomain(email) !== confirmedDomain.current) {
+      confirmedDomain.current = "";
+      setServerChoice("auto");
+      setCustomLogin(false);
+      update({ ...INITIAL_FORM, email, password: form.password });
+      return;
     }
+    update({ email });
   };
 
-  // 邮箱地址停止输入一小会儿后自动查预设；失焦时也会立即查一次
-  const debouncedEmail = useDebouncedValue(form.email, 600);
+  // 用户换邮局或目录被编辑后，旧的连接诊断失效。仅输入地址不会发出网络登录请求。
   useEffect(() => {
-    // lookupPreset 只用到 ref 和 setState，不需要列入依赖
-    void lookupPreset(debouncedEmail);
-  }, [debouncedEmail]);
+    testSeq.current += 1;
+    setTest({ status: "idle" });
+    setSaveError(null);
+  }, [serverChoice, selected?.id, selected?.host, selected?.port, selected?.security, selected?.acceptInvalidCerts]);
 
   const portText = form.port.trim();
   const portNumber = Number(portText);
   const portValid = /^\d{1,5}$/.test(portText) && portNumber >= 1 && portNumber <= 65535;
   const emailValid = EMAIL_RE.test(form.email.trim());
-  const ready = emailValid && form.password !== "" && form.host.trim() !== "" && portValid;
+  const ready = !relayMode && (!isIcloud || aliases.isSuccess) && !microsoft && emailValid && form.password !== "" && ((!!selected && !servers.isError) || (manual && form.host.trim() !== "" && portValid));
 
   const config: ImapConfigInput = {
     email: form.email.trim(),
-    loginName: form.loginName.trim() || null,
+    loginName: customLogin ? form.loginName.trim() || null : null,
     password: form.password,
-    host: form.host.trim(),
-    port: portNumber,
-    security: form.security,
-    acceptInvalidCerts: form.acceptInvalidCerts,
+    ...(manual
+      ? { host: form.host.trim(), port: portNumber, security: form.security, acceptInvalidCerts: form.acceptInvalidCerts }
+      : { serverId: selected?.id }),
   };
 
   const runTest = async () => {
+    if (!ready) return;
     const seq = ++testSeq.current;
     setTest({ status: "running" });
     setSaveError(null);
@@ -147,7 +138,7 @@ export function ImapTab({ onDone }: { onDone(): void }) {
   };
 
   const save = async () => {
-    if (!ready || saving) return;
+    if (!ready || saving || test.status === "running") return;
     setSaving(true);
     setSaveError(null);
     try {
@@ -168,19 +159,21 @@ export function ImapTab({ onDone }: { onDone(): void }) {
     <>
       <div className="flex min-h-0 flex-1">
         <form
-          className="scroll-thin flex min-w-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 py-4"
+          className="scroll-thin min-w-0 flex-1 overflow-y-auto px-5 py-4"
           onSubmit={(event) => {
             event.preventDefault();
             void save();
           }}
         >
+          <fieldset disabled={saving} className="flex min-w-0 flex-col gap-3.5">
           <Field id={`${ids}-email`} label={t("imap.email")}>
             <Input
               id={`${ids}-email`}
+              ref={emailInput}
               type="email"
               value={form.email}
-              onChange={(event) => update({ email: event.target.value })}
-              onBlur={() => void lookupPreset(form.email)}
+              onChange={(event) => updateEmail(event.target.value)}
+              onBlur={() => { confirmedDomain.current = domain; }}
               placeholder="name@example.com"
               autoComplete="off"
               spellCheck={false}
@@ -188,19 +181,32 @@ export function ImapTab({ onDone }: { onDone(): void }) {
             />
           </Field>
 
-          {preset.status === "found" && preset.hint && (
-            <Callout tone="info" icon={<Lightbulb />} className="-mt-1">
-              {preset.hint}
+          {isIcloud && <fieldset className="grid gap-1.5">
+            <legend className="mb-1 text-xs font-medium">{t("appleMail.addressKind")}</legend>
+            <div className="flex gap-1 rounded-lg border bg-muted/40 p-1">
+              {[false, true].map((alias) => <button key={String(alias)} type="button" aria-pressed={relayMode === alias}
+                disabled={!alias && linked} className="flex-1 rounded-md px-2 py-1 text-xs aria-pressed:bg-background aria-pressed:font-semibold aria-pressed:shadow-sm disabled:opacity-60"
+                onClick={() => { setChosenAlias(alias ? address : ""); update({ password: "", loginName: "" }); setShowPassword(false); setCustomLogin(false); }}>
+                {t(alias ? "appleMail.hidden" : "appleMail.primary")}</button>)}
+            </div>
+          </fieldset>}
+          {relayMode ? <>
+            <Callout tone="info" icon={<Info />}><p className="font-semibold">{t("appleMail.title")}</p><p className="mt-1">{t("appleMail.explain")}</p></Callout>
+            <AppleAliasLink key={address} address={address} onOpen={onDone} onAddMailbox={() => {
+              setForm(INITIAL_FORM); setChosenAlias(""); setServerChoice("auto"); setCustomLogin(false);
+              setShowPassword(false); setSaveError(null); setTest({ status: "idle" }); confirmedDomain.current = "";
+              emailInput.current?.focus();
+            }} />
+          </> : <>
+          {isIcloud && !microsoft && <p className="text-xs leading-relaxed text-muted-foreground">{t("appleMail.primaryHint")}</p>}
+          {isIcloud && aliases.isError && <p role="alert" className="text-xs text-danger">{t("appleMail.readError")} <button type="button" className="underline" onClick={() => void aliases.refetch()}>{t("common.retry")}</button></p>}
+          {microsoft ? (
+            <Callout tone="info" icon={<Info />}>
+              <p>{t("imap.microsoftAuth")}</p>
+              <Button type="button" size="xs" variant="outline" className="mt-2"
+                onClick={() => useUi.getState().setAddDialogTab("microsoft")}>{t("imap.toMicrosoft")}</Button>
             </Callout>
-          )}
-          {preset.status === "none" && (
-            <p className="-mt-2 flex items-center gap-1.5 text-[12px] text-muted-foreground">
-              <Info className="size-3.5 shrink-0" />
-              {t("imap.presetNone")}
-            </p>
-          )}
-
-          <div className="grid grid-cols-2 gap-3">
+          ) : <>
             <Field id={`${ids}-password`} label={t("imap.password")}>
               <div className="relative">
                 <Input
@@ -223,35 +229,66 @@ export function ImapTab({ onDone }: { onDone(): void }) {
                 </button>
               </div>
             </Field>
-            <Field id={`${ids}-login`} label={t("imap.loginName")} optional={t("common.optional")}>
-              <Input
-                id={`${ids}-login`}
-                value={form.loginName}
-                onChange={(event) => update({ loginName: event.target.value })}
-                placeholder={t("imap.loginNamePlaceholder")}
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono text-[12.5px]! placeholder:font-sans"
-              />
-            </Field>
-          </div>
+            <div className="-mt-1.5 space-y-2">
+              <button type="button" aria-expanded={customLogin} aria-controls={`${ids}-advanced`}
+                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => { setCustomLogin(!customLogin); update({ loginName: "" }); }}>
+                <ChevronRight className={cn("size-3 transition-transform", customLogin && "rotate-90")} />
+                {t("imap.otherLogin")}
+              </button>
+              {customLogin && <div id={`${ids}-advanced`}>
+                <Field id={`${ids}-login`} label={t("imap.loginName")} optional={t("common.optional")}>
+                  <Input id={`${ids}-login`} value={form.loginName}
+                    onChange={(event) => update({ loginName: event.target.value })}
+                    placeholder={t("imap.loginNamePlaceholder")} autoComplete="off" spellCheck={false}
+                    className="font-mono text-[12.5px]! placeholder:font-sans" />
+                </Field>
+              </div>}
+            </div>
+          </>}
 
-          <div className="mt-1 flex items-center gap-2 text-[11px] font-medium tracking-wider text-faint">
-            {t("imap.serverSection")}
-            {preset.status === "loading" && <Loader2 className="size-3 animate-spin" />}
-            {preset.status === "found" && (
-              <span className="animate-rise font-normal tracking-normal text-ok">{t("imap.presetApplied")}</span>
-            )}
-            <span className="h-px flex-1 bg-border" />
-          </div>
-
+          <Field id={`${ids}-postoffice`} label={t("imap.postOffice")}>
+            <Select value={serverChoice} onValueChange={setServerChoice}>
+              <SelectTrigger id={`${ids}-postoffice`} className="w-full">
+                <SelectValue>{serverChoice === "auto" && matched
+                  ? t("imap.matchedOffice", { name: matched.name })
+                  : manual ? t("imap.manualOffice") : selected?.name ?? t("imap.autoOffice")}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("imap.autoOffice")}</SelectItem>
+                {(servers.data ?? []).map((s) => <SelectItem key={s.id} value={String(s.id)}>{s.name}</SelectItem>)}
+                <SelectItem value="manual">{t("imap.manualOffice")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+          {servers.isError && !manual ? (
+            <div role="alert" className="text-xs text-danger">{t("imap.officeUnavailable")}{" "}
+              <button type="button" className="underline" onClick={() => void servers.refetch()}>{t("common.retry")}</button>
+            </div>
+          ) : selected ? (
+            <div role="status" className="-mt-1 space-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
+              <p className="font-medium">{serverChoice === "auto"
+                ? t("imap.domainMatched", { domain })
+                : t("imap.officeForAccount")}</p>
+              <p className="break-all text-muted-foreground">IMAP · {selected.host}:{selected.port} · {t(`security.${selected.security}`)}</p>
+              <p className="break-all text-muted-foreground">{selected.smtp
+                ? `SMTP · ${selected.smtp.host}:${selected.smtp.port} · ${t(`security.${selected.smtp.security}`)}`
+                : t("imap.noSmtp")}</p>
+              {!microsoft && selected.security === "none" && <p className="text-danger">{t("imap.plainWarning")}</p>}
+              {!microsoft && selected.security !== "none" && selected.acceptInvalidCerts && <p className="text-danger">{t("imap.unverifiedOffice")}</p>}
+            </div>
+          ) : !manual ? (
+            <p role="status" className="-mt-1 text-xs leading-relaxed text-muted-foreground">
+              {servers.isPending ? t("imap.loadingOffices") : serverChoice !== "auto" ? t("imap.officeRemoved") :
+                domain ? t("imap.noMatchingOffice", { domain }) : t("imap.autoOfficeHint")}
+            </p>
+          ) : (<>
           <div className="grid grid-cols-[minmax(0,1fr)_76px_124px] gap-3">
             <Field id={`${ids}-host`} label={t("imap.host")}>
               <Input
                 id={`${ids}-host`}
                 value={form.host}
                 onChange={(event) => {
-                  touched.current.host = true;
                   update({ host: event.target.value });
                 }}
                 placeholder="imap.example.com"
@@ -265,7 +302,6 @@ export function ImapTab({ onDone }: { onDone(): void }) {
                 id={`${ids}-port`}
                 value={form.port}
                 onChange={(event) => {
-                  touched.current.port = true;
                   update({ port: event.target.value.replace(/[^\d]/g, "").slice(0, 5) });
                 }}
                 inputMode="numeric"
@@ -278,7 +314,6 @@ export function ImapTab({ onDone }: { onDone(): void }) {
                 value={form.security}
                 onValueChange={(value) => {
                   const security = value as ImapSecurity;
-                  touched.current.security = true;
                   // 端口还是某种加密方式的默认值时，跟着加密方式一起换
                   const portIsDefault = Object.values(DEFAULT_PORT).includes(form.port.trim());
                   update({ security, ...(portIsDefault ? { port: DEFAULT_PORT[security] } : null) });
@@ -320,17 +355,20 @@ export function ImapTab({ onDone }: { onDone(): void }) {
               />
             </label>
           )}
+          </>)}
+          </>}
 
+          </fieldset>
           {/* 让回车键可以提交表单 */}
           <button type="submit" className="hidden" tabIndex={-1} aria-hidden="true" />
         </form>
 
-        <aside className="scroll-thin w-[256px] shrink-0 overflow-y-auto border-l bg-muted/30 px-4 py-4">
-          <Diagnostics test={test} security={form.security} />
-        </aside>
+        {!relayMode && <aside className="scroll-thin w-[256px] shrink-0 overflow-y-auto border-l bg-muted/30 px-4 py-4">
+          <Diagnostics test={test} security={selected?.security ?? form.security} />
+        </aside>}
       </div>
 
-      <TabFooter
+      {relayMode ? <TabFooter note={<><Info />{t("appleMail.localOnly")}</>} /> : <TabFooter
         note={
           saveError ? (
             // 保存失败的原因紧挨着“保存”按钮显示，不挤占表单的高度
@@ -353,11 +391,11 @@ export function ImapTab({ onDone }: { onDone(): void }) {
           {testing ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <PlugZap data-icon="inline-start" />}
           {testing ? t("imap.testing") : t("imap.test")}
         </Button>
-        <Button disabled={!ready || saving} onClick={() => void save()}>
+        <Button disabled={!ready || testing || saving} onClick={() => void save()}>
           {saving && <Loader2 data-icon="inline-start" className="animate-spin" />}
           {saving ? t("imap.saving") : t("common.save")}
         </Button>
-      </TabFooter>
+      </TabFooter>}
     </>
   );
 }

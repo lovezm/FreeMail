@@ -1,0 +1,4 @@
+{
+  "domains": ["privaterelay.appleid.com", "private.icloud.com"],
+  "loginHint": "这是 Apple 隐私转发地址，请添加实际接收转发邮件的邮箱。"
+}

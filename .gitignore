@@ -28,3 +28,13 @@ dist-ssr
 
 # 本地工作笔记，不进仓库
 /tasks
+
+# 本地邮箱数据、密钥和明文导出（开发/测试时也不要提交）
+freemail.db
+freemail.db-*
+master.key
+FreeMail-账号导出.txt
+freemail-accounts-*.txt
+.env
+.env.*
+!.env.example

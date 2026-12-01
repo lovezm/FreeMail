@@ -1,19 +1,30 @@
-//! 四段式账号文本的解析。
+//! 账号文本的解析。每行一个账号，两种格式可以混在一起：
 //!
-//! 每行一个账号：`邮箱----密码----client_id----refresh_token`。
+//! - 四段式 `邮箱----密码----client_id----refresh_token`：微软账号
+//! - 二段式 `邮箱----密码`：自定义邮局的账号
 
 use std::collections::HashSet;
 
-const SEPARATOR: &str = "----";
+use crate::imap::presets;
 
-/// 解析出的一个账号。
+pub const SEPARATOR: &str = "----";
+
+/// 四段式解析出的微软账号。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportEntry {
+pub struct MicrosoftEntry {
     pub line_no: usize,
     pub email: String,
     pub password: String,
     pub client_id: String,
     pub refresh_token: String,
+}
+
+/// 二段式解析出的密码账号。它用哪个邮局由导入时决定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordEntry {
+    pub line_no: usize,
+    pub email: String,
+    pub password: String,
 }
 
 /// 格式不对的一行。
@@ -29,15 +40,24 @@ pub struct InvalidLine {
 pub struct Parsed {
     /// 非空行总数
     pub total: usize,
-    /// 格式正确且在文本内不重复的账号
-    pub entries: Vec<ImportEntry>,
+    pub microsoft: Vec<MicrosoftEntry>,
+    pub password: Vec<PasswordEntry>,
     pub invalid: Vec<InvalidLine>,
     /// 文本内部重复出现的邮箱数（保留第一次出现的那行）
     pub duplicates: usize,
 }
 
+enum Line {
+    Microsoft(MicrosoftEntry),
+    Password(PasswordEntry),
+}
+
 /// 解析整段文本。空行会被跳过，行号从 1 开始按原文计数。
 pub fn parse(text: &str) -> Parsed {
+    parse_with_aliases(text, &HashSet::new())
+}
+
+pub(crate) fn parse_with_aliases(text: &str, aliases: &HashSet<String>) -> Parsed {
     let mut parsed = Parsed::default();
     let mut seen = HashSet::new();
 
@@ -52,39 +72,79 @@ pub fn parse(text: &str) -> Parsed {
         parsed.total += 1;
         let line_no = index + 1;
 
-        match parse_line(line) {
-            Ok(mut entry) => {
-                entry.line_no = line_no;
-                if seen.insert(entry.email.to_lowercase()) {
-                    parsed.entries.push(entry);
-                } else {
-                    parsed.duplicates += 1;
-                }
+        let line = match parse_line(line, line_no, aliases) {
+            Ok(line) => line,
+            Err(reason) => {
+                parsed.invalid.push(InvalidLine {
+                    line_no,
+                    reason,
+                    preview: preview_of(line),
+                });
+                continue;
             }
-            Err(reason) => parsed.invalid.push(InvalidLine {
-                line_no,
-                reason,
-                preview: preview_of(line),
-            }),
+        };
+        let email = match &line {
+            Line::Microsoft(entry) => &entry.email,
+            Line::Password(entry) => &entry.email,
+        };
+        if !seen.insert(email.to_lowercase()) {
+            parsed.duplicates += 1;
+            continue;
+        }
+        match line {
+            Line::Microsoft(entry) => parsed.microsoft.push(entry),
+            Line::Password(entry) => parsed.password.push(entry),
         }
     }
     parsed
 }
 
-fn parse_line(line: &str) -> Result<ImportEntry, String> {
+fn parse_line(line: &str, line_no: usize, aliases: &HashSet<String>) -> Result<Line, String> {
     let parts: Vec<&str> = line.split(SEPARATOR).map(str::trim).collect();
-    if parts.len() < 4 {
-        return Err(format!(
-            "应为 4 段（邮箱、密码、client_id、refresh_token），实际只有 {} 段",
-            parts.len()
-        ));
-    }
 
     let email = parts[0];
-    if !looks_like_email(email) {
-        return Err("第 1 段不是邮箱地址".into());
+    if !aliases.is_empty() && aliases.contains(&email.to_ascii_lowercase()) {
+        return Err(presets::apple_hidden_hint().into());
     }
+    if let Some(hint) = crate::model::domain_of(email)
+        .filter(|_| looks_like_email(email))
+        .and_then(|domain| presets::apple_relay_hint(&domain))
+    {
+        return Err(hint.into());
+    }
+    match parts.len() {
+        2 => {
+            if !looks_like_email(email) {
+                return Err("第 1 段不是邮箱地址".into());
+            }
+            if presets::is_microsoft(email) {
+                return Err(
+                    "微软邮箱不能用密码登录，需要四段式：邮箱----密码----client_id----refresh_token".into(),
+                );
+            }
+            if parts[1].is_empty() {
+                return Err("密码为空".into());
+            }
+            Ok(Line::Password(PasswordEntry {
+                line_no,
+                email: email.to_string(),
+                password: parts[1].to_string(),
+            }))
+        }
+        1 | 3 => Err(format!(
+            "应为 2 段（邮箱、密码）或 4 段（邮箱、密码、client_id、refresh_token），实际是 {} 段",
+            parts.len()
+        )),
+        _ => {
+            if !looks_like_email(email) {
+                return Err("第 1 段不是邮箱地址".into());
+            }
+            parse_microsoft(&parts, line_no).map(Line::Microsoft)
+        }
+    }
+}
 
+fn parse_microsoft(parts: &[&str], line_no: usize) -> Result<MicrosoftEntry, String> {
     // client_id 是固定格式的标识，用它来定位。这样密码里含有分隔符、
     // 或者后两段顺序写反时也能正确解析。
     let Some(client_index) = (2..parts.len()).find(|&i| is_guid(parts[i])) else {
@@ -112,23 +172,23 @@ fn parse_line(line: &str) -> Result<ImportEntry, String> {
         return Err("refresh_token 中间有空白字符，可能是复制时被截断或换行".into());
     }
 
-    Ok(ImportEntry {
-        line_no: 0,
-        email: email.to_string(),
+    Ok(MicrosoftEntry {
+        line_no,
+        email: parts[0].to_string(),
         password,
         client_id: parts[client_index].to_ascii_lowercase(),
         refresh_token,
     })
 }
 
-fn looks_like_email(text: &str) -> bool {
+pub(crate) fn looks_like_email(text: &str) -> bool {
     match text.split_once('@') {
         Some((local, domain)) => {
             !local.is_empty()
                 && domain.contains('.')
                 && !domain.starts_with('.')
                 && !domain.ends_with('.')
-                && !text.contains(char::is_whitespace)
+                && !text.contains(|c: char| c.is_whitespace() || c.is_control())
                 && !domain.contains('@')
         }
         None => false,
@@ -136,7 +196,7 @@ fn looks_like_email(text: &str) -> bool {
 }
 
 /// 形如 `8-4-4-4-12` 的十六进制标识。
-fn is_guid(text: &str) -> bool {
+pub fn is_guid(text: &str) -> bool {
     let groups: Vec<&str> = text.split('-').collect();
     groups.len() == 5
         && groups
@@ -170,8 +230,8 @@ mod tests {
         let parsed = parse(&line("a@outlook.com"));
         assert_eq!(parsed.total, 1);
         assert_eq!(
-            parsed.entries,
-            vec![ImportEntry {
+            parsed.microsoft,
+            vec![MicrosoftEntry {
                 line_no: 1,
                 email: "a@outlook.com".into(),
                 password: "pass123".into(),
@@ -179,44 +239,70 @@ mod tests {
                 refresh_token: "M.C123_BAY.0.U.-token*value!".into(),
             }]
         );
-        assert!(parsed.invalid.is_empty());
+        assert!(parsed.password.is_empty() && parsed.invalid.is_empty());
     }
 
     #[test]
-    fn 多行并跳过空行和首尾空白() {
+    fn 苹果隐私转发地址不能作为密码或微软令牌账号导入() {
+        let text = format!("a@PrivateRelay.AppleID.COM----p\nb@private.icloud.com----p----{CID}----secret\nmain@icloud.com----p");
+        let parsed = parse(&text);
+        assert_eq!(parsed.invalid.len(), 2);
+        assert!(parsed.invalid.iter().all(|line| line.reason.contains("转发") && !line.preview.contains("secret")));
+        assert!(parsed.microsoft.is_empty());
+        assert_eq!(parsed.password.len(), 1);
+        assert_eq!(parsed.password[0].email, "main@icloud.com");
+    }
+
+    #[test]
+    fn 标准的二段() {
+        let parsed = parse("  me@my-company.cn----p@ss w0rd  ");
+        assert_eq!(
+            parsed.password,
+            vec![PasswordEntry {
+                line_no: 1,
+                email: "me@my-company.cn".into(),
+                password: "p@ss w0rd".into(),
+            }]
+        );
+        assert!(parsed.microsoft.is_empty() && parsed.invalid.is_empty());
+    }
+
+    #[test]
+    fn 两种格式可以混在一起() {
         let text = format!(
-            "\u{feff}{}\r\n\r\n   {}  \n\n{}\n",
+            "\u{feff}{}\r\n\r\nme@corp.com----pw\n   {}  \nyou@qq.com----code\n",
             line("a@outlook.com"),
             line("b@hotmail.com"),
-            line("c@live.com")
         );
         let parsed = parse(&text);
-        assert_eq!(parsed.total, 3);
-        let found: Vec<_> = parsed.entries.iter().map(|e| (e.line_no, e.email.as_str())).collect();
-        assert_eq!(found, vec![(1, "a@outlook.com"), (3, "b@hotmail.com"), (5, "c@live.com")]);
+        assert_eq!(parsed.total, 4);
+        let microsoft: Vec<_> = parsed.microsoft.iter().map(|e| (e.line_no, e.email.as_str())).collect();
+        assert_eq!(microsoft, vec![(1, "a@outlook.com"), (4, "b@hotmail.com")]);
+        let password: Vec<_> = parsed.password.iter().map(|e| (e.line_no, e.email.as_str())).collect();
+        assert_eq!(password, vec![(3, "me@corp.com"), (5, "you@qq.com")]);
     }
 
     #[test]
-    fn 后两段顺序写反也能识别() {
+    fn 四段式后两段顺序写反也能识别() {
         let parsed = parse(&format!("a@outlook.com----pw----TOKEN_VALUE----{CID}"));
-        let entry = &parsed.entries[0];
+        let entry = &parsed.microsoft[0];
         assert_eq!(entry.client_id, CID);
         assert_eq!(entry.refresh_token, "TOKEN_VALUE");
         assert_eq!(entry.password, "pw");
     }
 
     #[test]
-    fn 密码里含有分隔符() {
+    fn 四段式密码里含有分隔符() {
         let parsed = parse(&format!("a@outlook.com----pa----ss----{CID}----TOKEN"));
-        let entry = &parsed.entries[0];
+        let entry = &parsed.microsoft[0];
         assert_eq!(entry.password, "pa----ss");
         assert_eq!(entry.refresh_token, "TOKEN");
     }
 
     #[test]
-    fn 密码可以为空且大写的标识统一成小写() {
+    fn 四段式密码可以为空且大写的标识统一成小写() {
         let parsed = parse(&format!("a@outlook.com--------{}----TOKEN", CID.to_uppercase()));
-        let entry = &parsed.entries[0];
+        let entry = &parsed.microsoft[0];
         assert_eq!(entry.password, "");
         assert_eq!(entry.client_id, CID);
     }
@@ -230,35 +316,47 @@ mod tests {
             format!("a@outlook.com----pw----{CID}----"),
             format!("a@outlook.com----pw----{CID}----TOK EN"),
             "随便写的一行".to_string(),
+            "not-an-email----pw".to_string(),
+            "me@corp.com----".to_string(),
+            "someone@outlook.com----password".to_string(),
         ]
         .join("\n");
         let parsed = parse(&text);
 
-        assert!(parsed.entries.is_empty());
+        assert!(parsed.microsoft.is_empty() && parsed.password.is_empty());
         let reasons: Vec<_> = parsed.invalid.iter().map(|l| (l.line_no, l.reason.as_str())).collect();
-        assert_eq!(reasons.len(), 6);
-        assert!(reasons[0].1.contains("只有 3 段"));
+        assert_eq!(reasons.len(), 9);
+        assert!(reasons[0].1.contains("实际是 3 段"));
         assert!(reasons[1].1.contains("不是邮箱"));
         assert!(reasons[2].1.contains("client_id"));
-        assert!(reasons[3].1.contains("为空"));
+        assert!(reasons[3].1.contains("refresh_token 为空"));
         assert!(reasons[4].1.contains("空白"));
-        assert!(reasons[5].1.contains("只有 1 段"));
-        assert_eq!(reasons[5].0, 6);
+        assert!(reasons[5].1.contains("实际是 1 段"));
+        assert!(reasons[6].1.contains("不是邮箱"));
+        assert!(reasons[7].1.contains("密码为空"));
+        // 微软邮箱只给了密码：指出需要四段式
+        assert!(reasons[8].1.contains("四段式"));
+        assert_eq!(reasons[8].0, 9);
     }
 
     #[test]
     fn 文本内重复的邮箱只保留第一条() {
         let text = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\nme@corp.com----pw\nME@Corp.com----other\na@outlook.com----{}",
             line("a@outlook.com"),
             line("A@Outlook.COM"),
-            line("b@outlook.com")
+            line("b@outlook.com"),
+            "x",
         );
         let parsed = parse(&text);
-        assert_eq!(parsed.total, 3);
-        assert_eq!(parsed.entries.len(), 2);
-        assert_eq!(parsed.duplicates, 1);
-        assert_eq!(parsed.entries[0].line_no, 1);
+        // 最后一行是微软邮箱的二段式，属于格式错误，不计入重复
+        assert_eq!(parsed.total, 6);
+        assert_eq!(parsed.microsoft.len(), 2);
+        assert_eq!(parsed.password.len(), 1);
+        assert_eq!(parsed.password[0].password, "pw");
+        assert_eq!(parsed.duplicates, 2);
+        assert_eq!(parsed.invalid.len(), 1);
+        assert_eq!(parsed.microsoft[0].line_no, 1);
     }
 
     #[test]

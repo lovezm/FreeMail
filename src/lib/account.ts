@@ -29,6 +29,11 @@ export function groupOf(account: AccountDto): StatusGroup {
   return "pending";
 }
 
+/** 展示名不会替代账号的收发地址；在选择发件人等位置同时展示二者。 */
+export function accountLabel(account: Pick<AccountDto, "note" | "email">): string {
+  return account.note ? `${account.note} · ${account.email}` : account.email;
+}
+
 export function splitEmail(email: string): [local: string, domain: string] {
   const at = email.lastIndexOf("@");
   if (at <= 0) return [email, ""];
@@ -84,6 +89,8 @@ export function matchesQuery(account: AccountDto, query: string): boolean {
   return (
     account.email.toLowerCase().includes(needle) ||
     (account.displayName?.toLowerCase().includes(needle) ?? false) ||
+    (account.note?.toLowerCase().includes(needle) ?? false) ||
+    (account.serverName?.toLowerCase().includes(needle) ?? false) ||
     (account.imapHost?.toLowerCase().includes(needle) ?? false)
   );
 }

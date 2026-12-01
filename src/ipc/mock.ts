@@ -2,13 +2,18 @@
 //
 // 可用的地址栏参数（仅模拟实现识别）：
 //   ?count=300   内置账号数量，默认 42
-//   ?empty=1     以零账号启动，用于查看引导空状态
-//   ?fail=0.5    随机失败的概率（0 到 1），默认 0.2；fail=1 表示必定失败
+//   ?empty=1     以零账号、零分组启动；保留默认邮局，与新建数据库一致
+//   ?fail=0.5    随机失败的概率（0 到 1），默认 0.2；fail=1 表示必定失败，fail=0 表示从不失败
+//               （“保存为文件”时模拟用户点取消，用的也是这个概率）
 //
 // 另外有几个固定的触发方式，方便稳定复现错误态：
-//   · 自定义 IMAP 的服务器地址包含 "timeout" 或 "bad"：连接这一步失败
+//   · 服务器地址包含 "timeout" 或 "bad"：连接这一步失败
 //   · 自定义 IMAP 的密码为 "wrong"：登录这一步失败
 
+import { createMockReceive } from "./mockReceive";
+import builtins from "../../shared/mail-providers.json";
+import { usesMicrosoftMail } from "@/lib/microsoftMail";
+import { applePrivateMailHint, isApplePrivateDomain, normalizeHiddenAddress } from "@/lib/applePrivateMail";
 import type { Api, ApiEvents } from "./api";
 import type {
   AccountDto,
@@ -17,13 +22,20 @@ import type {
   ConnTestReport,
   ConnTestStep,
   ConnTestStepName,
+  ExportSkipped,
+  GroupDto,
   ImapConfigInput,
   ImapPreset,
   ImapSecurity,
+  ImportDomainCount,
   ImportInvalidLine,
+  ImportOptions,
   ImportPreview,
   ImportRunResult,
+  ImportServerCount,
   MsLoginFinishedEvent,
+  ServerDto,
+  ServerInput,
 } from "./types";
 
 // ---------- 基础工具 ----------
@@ -54,7 +66,7 @@ function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${uidCounter}`;
 }
 
-/** 可复现的伪随机数，保证每次刷新看到的内置账号一致。 */
+/** 可复现的伪随机数，保证每次刷新看到的内置数据一致。 */
 function seededRandom(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -66,12 +78,24 @@ function seededRandom(seed: number): () => number {
   };
 }
 
+function cleanAccountNote(raw: string | null): string | null {
+  const note = raw?.trim() || null;
+  if (note && Array.from(note).length > 128) throw appError("invalid", "账号备注最多 128 个字符");
+  return note;
+}
+
+function domainOf(email: string): string {
+  return email.slice(email.lastIndexOf("@") + 1).trim().toLowerCase();
+}
+
 // ---------- 事件 ----------
 
 type Handler<K extends keyof ApiEvents> = (payload: ApiEvents[K]) => void;
 
 const listeners: { [K in keyof ApiEvents]: Set<Handler<K>> } = {
   "accounts://changed": new Set(),
+  "groups://changed": new Set(),
+  "servers://changed": new Set(),
   "probe://progress": new Set(),
   "probe://finished": new Set(),
   "auth://ms-finished": new Set(),
@@ -81,7 +105,50 @@ function emit<K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]): void 
   for (const handler of [...listeners[event]]) handler(payload);
 }
 
-// ---------- 内置账号 ----------
+// ---------- 数据：邮局、分组、账号 ----------
+
+type MockServer = Omit<ServerDto, "accountCount">;
+
+/** 账号在模拟库里的样子：界面看到的字段，加上不会随列表下发的凭据。 */
+interface MockAccount extends AccountDto {
+  password: string | null;
+  refreshToken: string | null;
+}
+
+/** FreeMail 内置应用的标识（模拟值） */
+const BUILTIN_CLIENT_ID = "f4ee3a11-0000-4000-8000-0f4ee3a11000";
+
+const MS_DOMAINS = ["outlook.example.com", "hotmail.example.com", "live.example.com"];
+/** 写成二段式会被判为格式错误的微软域名 */
+const mockMicrosoftDomain = (domain: string) => usesMicrosoftMail(domain) || MS_DOMAINS.includes(domain) || domain === "outlook.jp";
+const CUSTOM_DOMAINS = ["example.com", "example.org", "example.net", "mail.example.com"];
+const MANAGED_DOMAINS = new Set(builtins.flatMap((provider) => provider.domains));
+
+function seedServers(): MockServer[] {
+  const examples: MockServer[] = SEED_COUNT > 0 ? [
+    { id: 1, name: "示例邮局", host: "imap.example.com", port: 993, security: "tls", acceptInvalidCerts: false, domains: ["example.com", "mail.example.com"], smtp: { host: "smtp.example.com", port: 465, security: "tls" } },
+    { id: 2, name: "公司邮局", host: "mail.example.org", port: 993, security: "tls", acceptInvalidCerts: true, domains: ["example.org"], smtp: { host: "mail.example.org", port: 587, security: "starttls" } },
+    { id: 3, name: "内网测试", host: "192.0.2.10", port: 143, security: "none", acceptInvalidCerts: false, domains: ["example.net"], smtp: null },
+  ] : [];
+  return [...examples, ...builtins.map((preset, index) => ({
+    ...preset,
+    id: examples.length + index + 1,
+    security: preset.security as ImapSecurity,
+    smtp: { ...preset.smtp, security: preset.smtp.security as ImapSecurity },
+    domains: [...preset.domains],
+    acceptInvalidCerts: false,
+  }))];
+}
+
+function seedGroups(): GroupDto[] {
+  return [
+    { id: 1, name: "采购组" },
+    { id: 2, name: "客服" },
+    { id: 3, name: "海外仓" },
+    // 空分组，用来试重命名和删除
+    { id: 4, name: "待清理" },
+  ];
+}
 
 type SeedKind =
   | "ms-imap-ok"
@@ -114,24 +181,6 @@ const SEED_MIX: [SeedKind, number][] = [
   ["custom-probing", 1],
 ];
 
-const MS_DOMAINS = ["outlook.example.com", "hotmail.example.com", "live.example.com"];
-const CUSTOM_DOMAINS = ["example.com", "example.org", "example.net", "mail.example.com"];
-
-interface MockServer {
-  host: string;
-  port: number;
-  security: ImapSecurity;
-}
-
-const CUSTOM_SERVERS: MockServer[] = [
-  { host: "imap.qq.com", port: 993, security: "tls" },
-  { host: "imap.163.com", port: 993, security: "tls" },
-  { host: "imap.gmail.com", port: 993, security: "tls" },
-  { host: "mail.example.org", port: 993, security: "tls" },
-  { host: "imap.corp.example.net", port: 143, security: "starttls" },
-  { host: "192.0.2.10", port: 143, security: "none" },
-];
-
 const GIVEN_NAMES = [
   "harper", "noah", "mia", "liam", "ava", "ethan", "zoe", "lucas", "ivy", "owen",
   "nora", "felix", "ruby", "hugo", "elsa", "jonas", "cora", "theo", "luna", "miles",
@@ -140,7 +189,7 @@ const FAMILY_NAMES = [
   "lin", "walker", "chen", "meyer", "tanaka", "novak", "silva", "park", "rossi", "kim",
   "berg", "santos", "wu", "dubois", "ivanov", "zhao", "moreno", "hale", "ortiz", "yang",
 ];
-const DISPLAY_NAMES = ["采购组", "客服一号", "海外仓", "市场部", "测试专用", "财务对账", "订阅收集"];
+const NOTES = ["主力号", "备用", "已绑定手机", "三月到期", "只收验证码", "客户转交"];
 
 const ERR_MS_AUTH = "刷新令牌已失效（AADSTS70000），请重新登录授权";
 const ERR_CUSTOM_AUTH = "登录失败：密码或授权码不正确";
@@ -167,7 +216,11 @@ function randomGuid(random: () => number): string {
   return `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`;
 }
 
-function buildSeedAccounts(count: number): AccountDto[] {
+function fakeRefreshToken(random: () => number): string {
+  return `M.C5${Math.floor(random() * 90 + 10)}_BAY.0.U.-${randomToken(random, 56)}`;
+}
+
+function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGroupList: GroupDto[]): MockAccount[] {
   if (count <= 0) return [];
   const random = seededRandom(20261201);
   const pick = <T,>(items: T[]) => items[Math.floor(random() * items.length)];
@@ -187,6 +240,8 @@ function buildSeedAccounts(count: number): AccountDto[] {
 
   const used = new Set<string>();
   const now = Date.now();
+  // 只在前三个分组里放账号，第四个留空
+  const filledGroups = seedGroupList.slice(0, 3);
 
   return kinds.map((kind, index) => {
     const isMs = kind.startsWith("ms-");
@@ -203,22 +258,41 @@ function buildSeedAccounts(count: number): AccountDto[] {
     } while (used.has(email));
     used.add(email);
 
-    const server = isMs ? null : pick(CUSTOM_SERVERS);
-    const account: AccountDto = {
+    // 自定义账号：多数按域名归到对应的邮局，少数是手动指定到 QQ、163 的
+    let serverId: number | null = null;
+    if (!isMs) {
+      const byDomain = seedServerList.find((server) => server.domains.includes(domainOf(email)));
+      serverId = random() < 0.3 ? pick([4, 5]) : (byDomain?.id ?? 1);
+    }
+
+    const groupRoll = random();
+    const group = groupRoll < 0.72 ? filledGroups[Math.floor((groupRoll / 0.72) * filledGroups.length)] : null;
+    // 少数账号的凭据不在钥匙串里，导出时会被跳过
+    const lostSecrets = random() < 0.05;
+
+    const account: MockAccount = {
       id: index + 1,
       email,
-      displayName: random() < 0.12 ? pick(DISPLAY_NAMES) : null,
+      displayName: null,
       provider: isMs ? "microsoft" : "imap",
       channel: null,
       state: "ok",
       probing: false,
       lastError: null,
-      imapHost: server?.host ?? null,
-      imapPort: server?.port ?? null,
-      imapSecurity: server?.security ?? null,
+      groupId: group?.id ?? null,
+      note: random() < 0.15 ? pick(NOTES) : null,
+      loginName: !isMs && random() < 0.15 ? email.split("@")[0] : null,
+      serverId,
+      // 下面四项在下发时按所属邮局重新填写
+      serverName: null,
+      imapHost: null,
+      imapPort: null,
+      imapSecurity: null,
       clientId: isMs && random() < 0.7 ? randomGuid(random) : null,
       unread: 0,
       createdAt: now - Math.floor(random() * 60) * 86_400_000 - index * 60_000,
+      password: lostSecrets ? null : `Pw-${randomToken(random, 10)}`,
+      refreshToken: isMs && !lostSecrets ? fakeRefreshToken(random) : null,
     };
 
     const someUnread = () => (random() < 0.45 ? Math.floor(random() * 40) + 1 : 0);
@@ -277,16 +351,81 @@ function buildSeedAccounts(count: number): AccountDto[] {
         account.probing = true;
         break;
     }
+    // 初次进入演示时还没有本地缓存邮件。
+    account.unread = 0;
     return account;
   });
 }
 
-let accounts: AccountDto[] = buildSeedAccounts(SEED_COUNT);
-let nextId = accounts.length + 1;
+let servers = seedServers();
+let groups: GroupDto[] = SEED_COUNT > 0 ? seedGroups() : [];
+let accounts: MockAccount[] = buildSeedAccounts(SEED_COUNT, servers, groups);
+let nextAccountId = accounts.length + 1;
+let nextServerId = servers.length + 1;
+let nextGroupId = groups.length + 1;
 
-function findByEmail(email: string): AccountDto | undefined {
+function findByEmail(email: string): MockAccount | undefined {
   const key = email.trim().toLowerCase();
   return accounts.find((a) => a.email.toLowerCase() === key);
+}
+
+function findServer(id: number | null | undefined): MockServer | undefined {
+  return id == null ? undefined : servers.find((server) => server.id === id);
+}
+
+/** 下发给界面的账号：去掉凭据，并按所属邮局填好只读的服务器字段。 */
+function toDto(account: MockAccount): AccountDto {
+  const { password: _password, refreshToken: _refreshToken, ...dto } = account;
+  const server = findServer(account.serverId);
+  return {
+    ...dto,
+    serverName: server?.name ?? null,
+    imapHost: server?.host ?? null,
+    imapPort: server?.port ?? null,
+    imapSecurity: server?.security ?? null,
+  };
+}
+
+function toServerDto(server: MockServer): ServerDto {
+  return {
+    ...server,
+    smtp: server.smtp ? { ...server.smtp } : null,
+    domains: [...server.domains],
+    accountCount: accounts.filter((account) => account.serverId === server.id).length,
+  };
+}
+
+const appleAliases = new Map<string, number>();
+function normalizeAppleAlias(raw: string): string {
+  const normalized = normalizeHiddenAddress(raw);
+  if (!normalized) throw appError("invalid", "请填写有效的 Apple 隐藏邮件地址");
+  return normalized;
+}
+
+function newAccount(fields: Partial<MockAccount> & Pick<MockAccount, "email" | "provider">): MockAccount {
+  if (appleAliases.has(fields.email.trim().toLowerCase())) throw appError("invalid", applePrivateMailHint);
+  return {
+    id: nextAccountId++,
+    displayName: null,
+    channel: null,
+    state: "new",
+    probing: false,
+    lastError: null,
+    groupId: null,
+    note: null,
+    loginName: null,
+    serverId: null,
+    serverName: null,
+    imapHost: null,
+    imapPort: null,
+    imapSecurity: null,
+    clientId: null,
+    unread: 0,
+    createdAt: Date.now(),
+    password: null,
+    refreshToken: null,
+    ...fields,
+  };
 }
 
 // ---------- 通道探测任务 ----------
@@ -297,7 +436,7 @@ interface ProbeOutcome {
   error: string | null;
 }
 
-function decideProbe(account: AccountDto): ProbeOutcome {
+function decideProbe(account: MockAccount): ProbeOutcome {
   if (chance(FAIL_RATE)) {
     if (account.provider === "microsoft") {
       return chance(0.5)
@@ -314,7 +453,7 @@ function decideProbe(account: AccountDto): ProbeOutcome {
   return { ok: true, channel: "imap", error: null };
 }
 
-function applyProbe(account: AccountDto, outcome: ProbeOutcome): void {
+function applyProbe(account: MockAccount, outcome: ProbeOutcome): void {
   account.probing = false;
   if (outcome.ok) {
     account.state = "ok";
@@ -328,11 +467,15 @@ function applyProbe(account: AccountDto, outcome: ProbeOutcome): void {
   if (!authFailed && account.provider === "microsoft") account.channel = null;
 }
 
-/** 启动一个模拟探测任务：逐个账号延时出结果并发出进度事件。 */
+/** 启动一个模拟探测任务：把账号标为探测中，然后逐个延时出结果并发出进度事件。 */
 function startProbeJob(ids: number[]): string {
   const jobId = uid("probe");
   const total = ids.length;
   const fast = total > 30;
+  for (const id of ids) {
+    const account = accounts.find((a) => a.id === id);
+    if (account) account.probing = true;
+  }
 
   void (async () => {
     let done = 0;
@@ -380,16 +523,240 @@ function startProbeJob(ids: number[]): string {
   return jobId;
 }
 
-// ---------- 四段式导入 ----------
+// ---------- 内置的服务器预设 ----------
+
+const IMAP_PRESETS: Record<string, ImapPreset> = {
+  "qq.com": {
+    host: "imap.qq.com",
+    port: 993,
+    security: "tls",
+    hint: "QQ 邮箱需要先在网页版“设置 → 账号”中开启 IMAP 服务，并使用授权码而不是登录密码",
+  },
+  "foxmail.com": {
+    host: "imap.qq.com",
+    port: 993,
+    security: "tls",
+    hint: "Foxmail 邮箱与 QQ 邮箱共用服务器，需要使用授权码而不是登录密码",
+  },
+  "163.com": {
+    host: "imap.163.com",
+    port: 993,
+    security: "tls",
+    hint: "网易邮箱需要开启 IMAP 服务并使用客户端授权码",
+  },
+  "126.com": {
+    host: "imap.126.com",
+    port: 993,
+    security: "tls",
+    hint: "网易邮箱需要开启 IMAP 服务并使用客户端授权码",
+  },
+  "yeah.net": { host: "imap.yeah.net", port: 993, security: "tls", hint: "网易邮箱需要开启 IMAP 服务并使用客户端授权码" },
+  "gmail.com": {
+    host: "imap.gmail.com",
+    port: 993,
+    security: "tls",
+    hint: "Gmail 需要开启两步验证后生成“应用专用密码”",
+  },
+  "icloud.com": {
+    host: "imap.mail.me.com",
+    port: 993,
+    security: "tls",
+    hint: "iCloud 邮箱需要在 Apple 账户页面生成 App 专用密码",
+  },
+  "yahoo.com": { host: "imap.mail.yahoo.com", port: 993, security: "tls", hint: "Yahoo 邮箱需要生成应用密码" },
+  "aliyun.com": { host: "imap.aliyun.com", port: 993, security: "tls", hint: null },
+  "sina.com": { host: "imap.sina.com", port: 993, security: "tls", hint: "新浪邮箱需要先开启 IMAP 服务" },
+};
+
+// ---------- 邮局 ----------
+
+const DOMAIN_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+
+function uniqueServerName(base: string): string {
+  const taken = new Set(servers.map((server) => server.name.toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let n = 2; ; n += 1) {
+    const candidate = `${base} (${n})`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
+function sameConnection(a: Pick<MockServer, "host" | "port" | "security">, b: Pick<MockServer, "host" | "port" | "security">): boolean {
+  return a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port && a.security === b.security;
+}
+
+/**
+ * 给一份服务器配置找到或新建邮局，并尽量把 domain 归到它名下
+ * （域名已经属于别的邮局时不抢）。
+ */
+function ensureServer(
+  config: Pick<MockServer, "host" | "port" | "security" | "acceptInvalidCerts">,
+  domain: string,
+): MockServer {
+  let server = servers.find((item) => sameConnection(item, config));
+  if (!server) {
+    server = {
+      id: nextServerId++,
+      name: uniqueServerName(config.host),
+      host: config.host,
+      port: config.port,
+      security: config.security,
+      acceptInvalidCerts: config.acceptInvalidCerts,
+      domains: [],
+      smtp: null,
+    };
+    servers.push(server);
+  }
+  const owned = servers.some((item) => item.domains.includes(domain));
+  if (domain && !owned) server.domains.push(domain);
+  return server;
+}
+
+function normalizeServerInput(input: ServerInput): Omit<MockServer, "id"> {
+  const name = input.name.trim();
+  const host = input.host.trim();
+  if (name === "") throw appError("invalid", "邮局名称不能为空");
+  if (host === "") throw appError("invalid", "服务器地址不能为空");
+  if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
+    throw appError("invalid", "端口必须是 1 到 65535 之间的整数");
+  }
+  const domains: string[] = [];
+  for (const raw of input.domains) {
+    const domain = raw.trim().toLowerCase().replace(/^@/, "");
+    if (domain === "") continue;
+    if (!DOMAIN_RE.test(domain)) throw appError("invalid", `“${raw}”不是有效的域名`);
+    if (!domains.includes(domain)) domains.push(domain);
+  }
+  const smtp = input.smtp ? { ...input.smtp, host: input.smtp.host.trim() } : null;
+  if (smtp && (!smtp.host || /[\s/]/.test(smtp.host) || !Number.isInteger(smtp.port) || smtp.port < 1 || smtp.port > 65535)) {
+    throw appError("invalid", "请填写有效的发信地址和端口");
+  }
+  return { name, host, port: input.port, security: input.security, acceptInvalidCerts: input.acceptInvalidCerts, domains, smtp };
+}
+
+// ---------- 连接测试 ----------
+
+interface ConnTarget {
+  host: string;
+  port: number;
+  security: ImapSecurity;
+  acceptInvalidCerts: boolean;
+}
+
+interface StepPlan {
+  name: ConnTestStepName;
+  ms: number;
+  detail: string;
+}
+
+/**
+ * 分步延时执行一次模拟的连接测试。
+ * login 为 null 时只测连接、加密、问候三步（邮局的连通性测试）。
+ */
+async function runConnTest(target: ConnTarget, login: { name: string; password: string } | null, protocol: "imap" | "smtp" = "imap"): Promise<ConnTestReport> {
+  const host = target.host.trim().toLowerCase();
+  const plan: StepPlan[] = [
+    { name: "connect", ms: between(140, 380), detail: `已连接 ${target.host}:${target.port}` },
+    ...(target.security === "none"
+      ? []
+      : [
+          {
+            name: "tls" as const,
+            ms: between(120, 320),
+            detail: target.security === "tls" ? "TLS 1.3 握手完成" : "STARTTLS 升级完成",
+          },
+        ]),
+    { name: "greeting", ms: between(30, 120), detail: protocol === "smtp" ? "220 SMTP 就绪；EHLO 已获响应" : "* OK IMAP4rev1 Service Ready" },
+    ...(login
+      ? [
+          { name: "login" as const, ms: between(260, 620), detail: `已作为 ${login.name} 登录` },
+          { name: "list" as const, ms: between(80, 240), detail: "共 6 个文件夹" },
+        ]
+      : []),
+  ];
+
+  // 决定在哪一步失败（如果要失败的话）。
+  let failAt: ConnTestStepName | null = null;
+  let failDetail = "";
+  let failError = "";
+  if (host.includes("timeout") || host.includes("bad")) {
+    failAt = "connect";
+    failDetail = "连接超时（10 秒内没有响应）";
+    failError = `无法连接到 ${target.host}:${target.port}，请检查服务器地址、端口和网络`;
+  } else if (login?.password === "wrong") {
+    failAt = "login";
+    failDetail = "NO [AUTHENTICATIONFAILED] Invalid credentials";
+    failError = "登录失败：密码或授权码不正确";
+  } else if (chance(FAIL_RATE)) {
+    const candidates: [ConnTestStepName, string, string][] = [
+      ["connect", "连接被拒绝", `无法连接到 ${target.host}:${target.port}，服务器拒绝了连接`],
+      ["tls", "证书校验失败：证书链不受信任", "服务器证书校验失败。如果是自建服务器，可以开启“接受自签名证书”后重试"],
+      ["login", "NO [AUTHENTICATIONFAILED] Invalid credentials", "登录失败：密码或授权码不正确"],
+    ];
+    const usable = candidates.filter(
+      ([name]) => plan.some((step) => step.name === name) && !(name === "tls" && target.acceptInvalidCerts),
+    );
+    [failAt, failDetail, failError] = usable[Math.floor(Math.random() * usable.length)];
+  }
+
+  const steps: ConnTestStep[] = [];
+  for (const step of plan) {
+    const ms = Math.round(step.name === failAt && failDetail.includes("超时") ? 1800 : step.ms);
+    await sleep(ms);
+    if (step.name === failAt) {
+      steps.push({ name: step.name, ok: false, ms, detail: failDetail });
+      return { ok: false, steps, error: failError, folders: [] };
+    }
+    steps.push({ name: step.name, ok: true, ms, detail: step.detail });
+  }
+  return {
+    ok: true,
+    steps,
+    error: null,
+    folders: login ? ["INBOX", "Sent", "Drafts", "Junk", "Trash", "Archive"] : [],
+  };
+}
+
+/** 校验添加单个账号的输入，并给出实际要连接的服务器。 */
+function resolveImapConfig(config: ImapConfigInput): ConnTarget & { serverId: number | null } {
+  if (!EMAIL_RE.test(config.email.trim())) throw appError("invalid", "邮箱地址格式不正确");
+  const domain = domainOf(config.email);
+  if (isApplePrivateDomain(domain) || appleAliases.has(config.email.trim().toLowerCase())) throw appError("invalid", applePrivateMailHint);
+  const host = config.host?.trim();
+  const server = config.serverId != null ? findServer(config.serverId)
+    : !host ? servers.find((s) => s.domains.includes(domain)) : undefined;
+  if (mockMicrosoftDomain(domain) || usesMicrosoftMail("", server?.host ?? host)) {
+    throw appError("invalid", "请使用微软登录或四段式导入");
+  }
+  if (config.password === "") throw appError("invalid", "密码不能为空");
+  if (server) return { serverId: server.id, host: server.host, port: server.port, security: server.security, acceptInvalidCerts: server.acceptInvalidCerts };
+  if (config.serverId != null) throw appError("invalid", "所选的邮局不存在，可能已经被删除");
+  if (!host) throw appError("invalid", "没有匹配该域名的邮局，请手动选择邮局");
+  const port = config.port ?? 993;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw appError("invalid", "端口必须是 1 到 65535 之间的整数");
+  }
+  return { serverId: null, host, port, security: config.security ?? "tls", acceptInvalidCerts: config.acceptInvalidCerts ?? false };
+}
+
+// ---------- 导入 ----------
+// 四段式  邮箱----密码----client_id----refresh_token   微软账号
+// 二段式  邮箱----密码                                 自定义邮局的账号
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SEPARATOR = "----";
 
+type ImportTarget =
+  | { kind: "microsoft"; clientId: string; refreshToken: string }
+  | { kind: "server"; server: MockServer }
+  | { kind: "preset"; preset: ImapPreset; domain: string };
+
 interface ImportEntry {
   lineNo: number;
   email: string;
-  clientId: string;
+  password: string;
+  target: ImportTarget;
 }
 
 interface ImportParsed {
@@ -397,7 +764,9 @@ interface ImportParsed {
   invalid: ImportInvalidLine[];
   duplicates: number;
   existing: number;
-  /** 去重、去已存在之后真正要导入的条目 */
+  /** 找不到邮局的二段式行，按域名计数 */
+  unmatched: Map<string, number>;
+  /** 去重、去已存在、去未匹配之后真正要导入的条目 */
   fresh: ImportEntry[];
 }
 
@@ -409,8 +778,21 @@ function maskLine(line: string): string {
   return cut === -1 ? shown : `${shown}${SEPARATOR}…`;
 }
 
-function parseImportText(text: string): ImportParsed {
-  const result: ImportParsed = { total: 0, invalid: [], duplicates: 0, existing: 0, fresh: [] };
+function parseImportText(text: string, options: ImportOptions | undefined): ImportParsed {
+  const forced = options?.serverId != null ? findServer(options.serverId) : undefined;
+  if (options?.serverId != null && !forced) throw appError("invalid", "所选的邮局不存在，可能已经被删除");
+  if (options?.groupId != null && !groups.some((group) => group.id === options.groupId)) {
+    throw appError("invalid", "所选的分组不存在，可能已经被删除");
+  }
+
+  const result: ImportParsed = {
+    total: 0,
+    invalid: [],
+    duplicates: 0,
+    existing: 0,
+    unmatched: new Map(),
+    fresh: [],
+  };
   const seen = new Set<string>();
 
   text.split(/\r?\n/).forEach((rawLine, index) => {
@@ -423,15 +805,27 @@ function parseImportText(text: string): ImportParsed {
     };
 
     const parts = line.split(SEPARATOR).map((part) => part.trim());
-    if (parts.length !== 4) {
-      reject(`应为 4 段，实际 ${parts.length} 段`);
+    if (parts.length !== 2 && parts.length !== 4) {
+      reject(`应为 2 段或 4 段，实际 ${parts.length} 段`);
       return;
     }
-    const [email, password, clientId, refreshToken] = parts;
+    const [email, password] = parts;
     if (!EMAIL_RE.test(email)) return reject("邮箱地址格式不正确");
-    if (password === "") return reject("密码为空");
-    if (!GUID_RE.test(clientId)) return reject("client_id 不是有效的 GUID");
-    if (refreshToken.length < 16) return reject("refresh_token 为空或过短");
+    const domain = domainOf(email);
+    if (isApplePrivateDomain(domain) || appleAliases.has(email.toLowerCase())) return reject(applePrivateMailHint);
+
+    let target: ImportTarget | null = null;
+    if (parts.length === 4) {
+      const [, , clientId, refreshToken] = parts;
+      if (!GUID_RE.test(clientId)) return reject("client_id 不是有效的 GUID");
+      if (refreshToken.length < 16) return reject("refresh_token 为空或过短");
+      target = { kind: "microsoft", clientId, refreshToken };
+    } else {
+      if (mockMicrosoftDomain(domain)) {
+        return reject("微软邮箱需要四段式（邮箱----密码----client_id----refresh_token）");
+      }
+      if (password === "") return reject("密码为空");
+    }
 
     const key = email.toLowerCase();
     if (seen.has(key)) {
@@ -443,10 +837,75 @@ function parseImportText(text: string): ImportParsed {
       result.existing += 1;
       return;
     }
-    result.fresh.push({ lineNo, email, clientId });
+
+    if (!target) {
+      // 二段式：手动指定的邮局 > 域名归属的邮局 > 内置预设
+      const saved = forced ?? servers.find((server) => server.domains.includes(domain));
+      if (saved && usesMicrosoftMail("", saved.host)) throw appError("invalid", "微软收信服务器需要微软授权，请使用微软登录或四段式导入");
+      if (saved) target = { kind: "server", server: saved };
+      else if (!MANAGED_DOMAINS.has(domain) && IMAP_PRESETS[domain]) target = { kind: "preset", preset: IMAP_PRESETS[domain], domain };
+      else {
+        result.unmatched.set(domain, (result.unmatched.get(domain) ?? 0) + 1);
+        return;
+      }
+    }
+    result.fresh.push({ lineNo, email, password, target });
   });
 
   return result;
+}
+
+function summarizeTargets(entries: ImportEntry[]): { microsoft: number; servers: ImportServerCount[] } {
+  let microsoft = 0;
+  const counts = new Map<string, ImportServerCount>();
+  for (const { target } of entries) {
+    if (target.kind === "microsoft") {
+      microsoft += 1;
+      continue;
+    }
+    // 预设如果和某个已保存的邮局配置相同，导入时会直接复用它
+    let saved: MockServer | undefined;
+    let presetHost = "";
+    if (target.kind === "server") {
+      saved = target.server;
+    } else {
+      const preset = target.preset;
+      presetHost = preset.host;
+      saved = servers.find((server) => sameConnection(server, preset));
+    }
+    const key = saved ? `s:${saved.id}` : `p:${presetHost}`;
+    const item = counts.get(key) ?? { serverId: saved?.id ?? null, name: saved?.name ?? presetHost, count: 0 };
+    item.count += 1;
+    counts.set(key, item);
+  }
+  return { microsoft, servers: [...counts.values()].sort((a, b) => b.count - a.count) };
+}
+
+// ---------- 导出 ----------
+
+function buildExport(ids: number[] | null): { lines: string[]; skipped: ExportSkipped[] } {
+  const wanted = ids === null ? null : new Set(ids);
+  const lines: string[] = [];
+  const skipped: ExportSkipped[] = [];
+  for (const account of accounts) {
+    if (wanted && !wanted.has(account.id)) continue;
+    if (account.provider === "microsoft") {
+      if (!account.refreshToken) {
+        skipped.push({ email: account.email, reason: "钥匙串里没有找到这个账号的刷新令牌" });
+        continue;
+      }
+      lines.push(
+        [account.email, account.password ?? "", account.clientId ?? BUILTIN_CLIENT_ID, account.refreshToken].join(SEPARATOR),
+      );
+    } else {
+      if (!account.password) {
+        skipped.push({ email: account.email, reason: "钥匙串里没有找到这个账号的密码" });
+        continue;
+      }
+      lines.push([account.email, account.password].join(SEPARATOR));
+    }
+  }
+  return { lines, skipped };
 }
 
 // ---------- 微软登录 ----------
@@ -479,6 +938,11 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
     return;
   }
 
+  if (loginHint && (isApplePrivateDomain(domainOf(loginHint)) || appleAliases.has(loginHint.trim().toLowerCase()))) {
+    emit("auth://ms-finished", { flowId, ok: false, cancelled: false, account: null, error: applePrivateMailHint });
+    return;
+  }
+
   // 申请 IMAP 权限时，少数账号最终只能走 Graph，用来演示“自动探测”。
   const channel: Channel = mode === "graph" ? "graph" : chance(0.85) ? "imap" : "graph";
   let account = loginHint ? findByEmail(loginHint) : undefined;
@@ -488,22 +952,13 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
     account.lastError = null;
     account.probing = false;
   } else {
-    account = {
-      id: nextId++,
+    account = newAccount({
       email: loginHint?.trim() || `user${Math.floor(between(1000, 9999))}@outlook.example.com`,
-      displayName: null,
       provider: "microsoft",
       channel,
       state: "ok",
-      probing: false,
-      lastError: null,
-      imapHost: null,
-      imapPort: null,
-      imapSecurity: null,
-      clientId: null,
-      unread: 0,
-      createdAt: Date.now(),
-    };
+      refreshToken: fakeRefreshToken(Math.random),
+    });
     accounts.push(account);
   }
   emit("accounts://changed", null);
@@ -511,164 +966,277 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
     flowId,
     ok: true,
     cancelled: false,
-    account: { ...account },
+    account: toDto(account),
     error: null,
   });
-}
-
-// ---------- 自定义 IMAP ----------
-
-const IMAP_PRESETS: Record<string, ImapPreset> = {
-  "qq.com": {
-    host: "imap.qq.com",
-    port: 993,
-    security: "tls",
-    hint: "QQ 邮箱需要先在网页版“设置 → 账号”中开启 IMAP 服务，并使用授权码而不是登录密码",
-  },
-  "foxmail.com": {
-    host: "imap.qq.com",
-    port: 993,
-    security: "tls",
-    hint: "Foxmail 邮箱与 QQ 邮箱共用服务器，需要使用授权码而不是登录密码",
-  },
-  "163.com": {
-    host: "imap.163.com",
-    port: 993,
-    security: "tls",
-    hint: "网易邮箱需要开启 IMAP 服务并使用客户端授权码",
-  },
-  "126.com": {
-    host: "imap.126.com",
-    port: 993,
-    security: "tls",
-    hint: "网易邮箱需要开启 IMAP 服务并使用客户端授权码",
-  },
-  "gmail.com": {
-    host: "imap.gmail.com",
-    port: 993,
-    security: "tls",
-    hint: "Gmail 需要开启两步验证后生成“应用专用密码”",
-  },
-  "icloud.com": {
-    host: "imap.mail.me.com",
-    port: 993,
-    security: "tls",
-    hint: "iCloud 邮箱需要在 Apple 账户页面生成 App 专用密码",
-  },
-  "yahoo.com": { host: "imap.mail.yahoo.com", port: 993, security: "tls", hint: "Yahoo 邮箱需要生成应用密码" },
-  "aliyun.com": { host: "imap.aliyun.com", port: 993, security: "tls", hint: null },
-  "sina.com": { host: "imap.sina.com", port: 993, security: "tls", hint: "新浪邮箱需要先开启 IMAP 服务" },
-  "example.com": { host: "imap.example.com", port: 993, security: "tls", hint: null },
-  "example.org": { host: "mail.example.org", port: 143, security: "starttls", hint: "这是一条模拟预设，用于预览提示语的样式" },
-};
-
-interface StepPlan {
-  name: ConnTestStepName;
-  ms: number;
-  detail: string;
-}
-
-/** 分步延时执行一次模拟的连接测试。 */
-async function runConnTest(config: ImapConfigInput): Promise<ConnTestReport> {
-  const host = config.host.trim().toLowerCase();
-  const plan: StepPlan[] = [
-    { name: "connect", ms: between(140, 380), detail: `已连接 ${config.host}:${config.port}` },
-    ...(config.security === "none"
-      ? []
-      : [
-          {
-            name: "tls" as const,
-            ms: between(120, 320),
-            detail: config.security === "tls" ? "TLS 1.3 握手完成" : "STARTTLS 升级完成",
-          },
-        ]),
-    { name: "greeting", ms: between(30, 120), detail: "* OK IMAP4rev1 Service Ready" },
-    { name: "login", ms: between(260, 620), detail: `已作为 ${config.loginName?.trim() || config.email} 登录` },
-    { name: "list", ms: between(80, 240), detail: "共 6 个文件夹" },
-  ];
-
-  // 决定在哪一步失败（如果要失败的话）。
-  let failAt: ConnTestStepName | null = null;
-  let failDetail = "";
-  let failError = "";
-  if (host.includes("timeout") || host.includes("bad")) {
-    failAt = "connect";
-    failDetail = "连接超时（10 秒内没有响应）";
-    failError = `无法连接到 ${config.host}:${config.port}，请检查服务器地址、端口和网络`;
-  } else if (config.password === "wrong") {
-    failAt = "login";
-    failDetail = "NO [AUTHENTICATIONFAILED] Invalid credentials";
-    failError = "登录失败：密码或授权码不正确";
-  } else if (chance(FAIL_RATE)) {
-    const candidates: [ConnTestStepName, string, string][] = [
-      ["connect", "连接被拒绝", `无法连接到 ${config.host}:${config.port}，服务器拒绝了连接`],
-      ["tls", "证书校验失败：证书链不受信任", "服务器证书校验失败。如果是自建服务器，可以开启“接受自签名证书”后重试"],
-      ["login", "NO [AUTHENTICATIONFAILED] Invalid credentials", "登录失败：密码或授权码不正确"],
-    ];
-    const usable = candidates.filter(
-      ([name]) => plan.some((step) => step.name === name) && !(name === "tls" && config.acceptInvalidCerts),
-    );
-    const chosen = usable[Math.floor(Math.random() * usable.length)];
-    [failAt, failDetail, failError] = chosen;
-  }
-
-  const steps: ConnTestStep[] = [];
-  for (const step of plan) {
-    const ms = Math.round(step.name === failAt && failAt === "connect" && failDetail.includes("超时") ? 1800 : step.ms);
-    await sleep(ms);
-    if (step.name === failAt) {
-      steps.push({ name: step.name, ok: false, ms, detail: failDetail });
-      return { ok: false, steps, error: failError, folders: [] };
-    }
-    steps.push({ name: step.name, ok: true, ms, detail: step.detail });
-  }
-  return {
-    ok: true,
-    steps,
-    error: null,
-    folders: ["INBOX", "Sent", "Drafts", "Junk", "Trash", "Archive"],
-  };
-}
-
-function validateImapConfig(config: ImapConfigInput): void {
-  if (!EMAIL_RE.test(config.email.trim())) throw appError("invalid", "邮箱地址格式不正确");
-  if (config.password === "") throw appError("invalid", "密码不能为空");
-  if (config.host.trim() === "") throw appError("invalid", "服务器地址不能为空");
-  if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) {
-    throw appError("invalid", "端口必须是 1 到 65535 之间的整数");
-  }
 }
 
 // ---------- Api ----------
 
 export const mockApi: Api = {
+  ...createMockReceive(() => accounts),
+  async appleAliasList() {
+    return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
+  },
+  async appleAliasSave(raw, accountId) {
+    const address = normalizeAppleAlias(raw);
+    const target = accounts.find((a) => a.id === accountId);
+    if (!target) throw appError("invalid", "实际收件账号已不存在，请重新选择");
+    if (target.email.toLowerCase() === address) throw appError("invalid", "隐藏地址与实际收件邮箱必须不同");
+    if (isApplePrivateDomain(domainOf(target.email))) throw appError("invalid", "请选择实际收件邮箱，而不是另一个 Apple 隐私转发地址");
+    if (findByEmail(address)) throw appError("invalid", "这个地址已经是登录账号，不能再登记为隐藏地址");
+    if (appleAliases.has(address) && appleAliases.get(address) !== accountId) {
+      throw appError("invalid", "隐藏地址已经关联其他收件账号，请先移除原关联");
+    }
+    appleAliases.set(address, accountId);
+  },
+  async appleAliasRemove(address) {
+    appleAliases.delete(normalizeAppleAlias(address));
+  },
+
+  // ---------- 账号 ----------
+
   async accountList() {
     await sleep(between(180, 320));
-    return accounts.map((account) => ({ ...account }));
+    return accounts.map(toDto);
   },
 
   async accountRemove(ids) {
     await sleep(between(160, 300));
     const doomed = new Set(ids);
     accounts = accounts.filter((account) => !doomed.has(account.id));
+    for (const [address,id] of appleAliases) if (doomed.has(id)) appleAliases.delete(address);
     emit("accounts://changed", null);
+    emit("servers://changed", null);
   },
 
   async accountReprobe(ids) {
     await sleep(120);
     const targets = accounts.filter((account) => ids.includes(account.id));
     if (targets.length === 0) throw appError("invalid", "没有可检测的账号");
-    for (const account of targets) account.probing = true;
+    const jobId = startProbeJob(targets.map((account) => account.id));
     emit("accounts://changed", null);
-    return { jobId: startProbeJob(targets.map((account) => account.id)) };
+    return { jobId };
   },
 
-  async importPreview(text) {
+  async accountUpdate(id, edit) {
+    await sleep(between(200, 380));
+    const account = accounts.find((item) => item.id === id);
+    if (!account) throw appError("invalid", "账号不存在，可能已经被删除");
+    if (edit.groupId !== null && !groups.some((group) => group.id === edit.groupId)) {
+      throw appError("invalid", "所选的分组不存在，可能已经被删除");
+    }
+
+    const note = cleanAccountNote(edit.note);
+    let needsProbe = edit.password !== undefined || edit.refreshToken !== undefined;
+    let serverChanged = false;
+    if (account.provider === "microsoft") {
+      const clientId = edit.clientId?.trim() || null;
+      if (clientId !== null && !GUID_RE.test(clientId)) throw appError("invalid", "client_id 不是有效的 GUID");
+      if (edit.refreshToken !== undefined && edit.refreshToken.trim().length < 16) {
+        throw appError("invalid", "刷新令牌为空或过短");
+      }
+      if (clientId !== account.clientId) needsProbe = true;
+      account.clientId = clientId;
+      if (edit.password !== undefined) account.password = edit.password === "" ? null : edit.password;
+      if (edit.refreshToken !== undefined) account.refreshToken = edit.refreshToken.trim();
+    } else {
+      const server = findServer(edit.serverId);
+      if (!server) throw appError("invalid", "自定义账号必须选择一个邮局");
+      if (edit.password !== undefined && edit.password === "") throw appError("invalid", "密码不能为空");
+      const loginName = edit.loginName?.trim() || null;
+      if (loginName !== account.loginName) needsProbe = true;
+      if (server.id !== account.serverId) {
+        needsProbe = true;
+        serverChanged = true;
+      }
+      account.loginName = loginName;
+      account.serverId = server.id;
+      if (edit.password !== undefined) account.password = edit.password;
+    }
+    account.groupId = edit.groupId;
+    account.note = note;
+
+    const jobId = needsProbe ? startProbeJob([account.id]) : null;
+    emit("accounts://changed", null);
+    if (serverChanged) emit("servers://changed", null);
+    return { account: toDto(account), jobId };
+  },
+
+  async accountSecrets(id) {
+    await sleep(between(180, 360));
+    const account = accounts.find((item) => item.id === id);
+    if (!account) throw appError("invalid", "账号不存在，可能已经被删除");
+    if (chance(FAIL_RATE / 4)) throw appError("keyring", "读取系统钥匙串失败，请稍后重试");
+    return {
+      password: account.password,
+      refreshToken: account.refreshToken,
+      clientId: account.provider === "microsoft" ? (account.clientId ?? BUILTIN_CLIENT_ID) : null,
+    };
+  },
+
+  async accountSetNote(ids, rawNote) {
+    await sleep(between(80, 160));
+    const note = cleanAccountNote(rawNote);
+    const selected = new Set(ids);
+    if (!selected.size) throw appError("invalid", "没有选中任何账号");
+    const targets = accounts.filter((a) => selected.has(a.id));
+    if (targets.length !== selected.size) throw appError("invalid", "所选账号已发生变化，请重新选择后再修改备注");
+    targets.forEach((a) => { a.note = note; });
+    emit("accounts://changed", null);
+    return targets.length;
+  },
+
+  async accountSetGroup(ids, groupId) {
+    await sleep(between(120, 240));
+    if (groupId !== null && !groups.some((group) => group.id === groupId)) {
+      throw appError("invalid", "所选的分组不存在，可能已经被删除");
+    }
+    const wanted = new Set(ids);
+    for (const account of accounts) {
+      if (wanted.has(account.id)) account.groupId = groupId;
+    }
+    emit("accounts://changed", null);
+  },
+
+  async accountExport(ids) {
+    await sleep(between(200, 400));
+    const { lines, skipped } = buildExport(ids);
+    return { text: lines.join("\n"), exported: lines.length, skipped };
+  },
+
+  async accountExportSave(ids) {
+    // 真实后端在这里弹出系统的保存对话框；这里用一段延时代替，并偶尔模拟用户点了取消
+    await sleep(between(500, 900));
+    if (chance(FAIL_RATE)) return { saved: false, path: null, exported: 0, skipped: [] };
+    const { lines, skipped } = buildExport(ids);
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    return {
+      saved: true,
+      path: `/Users/demo/Documents/freemail-accounts-${stamp}.txt`,
+      exported: lines.length,
+      skipped,
+    };
+  },
+
+  // ---------- 分组 ----------
+
+  async groupList() {
+    await sleep(between(100, 200));
+    return groups.map((group) => ({ ...group }));
+  },
+
+  async groupCreate(name) {
+    await sleep(between(120, 240));
+    const trimmed = name.trim();
+    if (trimmed === "") throw appError("invalid", "分组名称不能为空");
+    if (groups.some((group) => group.name.toLowerCase() === trimmed.toLowerCase())) {
+      throw appError("invalid", `已经有一个叫“${trimmed}”的分组`);
+    }
+    const group: GroupDto = { id: nextGroupId++, name: trimmed };
+    groups.push(group);
+    emit("groups://changed", null);
+    return { ...group };
+  },
+
+  async groupRename(id, name) {
+    await sleep(between(120, 240));
+    const group = groups.find((item) => item.id === id);
+    if (!group) throw appError("invalid", "分组不存在，可能已经被删除");
+    const trimmed = name.trim();
+    if (trimmed === "") throw appError("invalid", "分组名称不能为空");
+    if (groups.some((item) => item.id !== id && item.name.toLowerCase() === trimmed.toLowerCase())) {
+      throw appError("invalid", `已经有一个叫“${trimmed}”的分组`);
+    }
+    group.name = trimmed;
+    emit("groups://changed", null);
+    return { ...group };
+  },
+
+  async groupRemove(id) {
+    await sleep(between(140, 260));
+    if (!groups.some((group) => group.id === id)) throw appError("invalid", "分组不存在，可能已经被删除");
+    groups = groups.filter((group) => group.id !== id);
+    for (const account of accounts) {
+      if (account.groupId === id) account.groupId = null;
+    }
+    emit("groups://changed", null);
+    emit("accounts://changed", null);
+  },
+
+  // ---------- 邮局 ----------
+
+  async serverList() {
+    await sleep(between(100, 220));
+    return servers.map(toServerDto);
+  },
+
+  async serverSave(input) {
+    await sleep(between(220, 420));
+    const next = normalizeServerInput(input);
+    const editing = input.id != null ? findServer(input.id) : undefined;
+    if (input.id != null && !editing) throw appError("invalid", "邮局不存在，可能已经被删除");
+
+    const sameName = servers.find(
+      (server) => server.id !== editing?.id && server.name.toLowerCase() === next.name.toLowerCase(),
+    );
+    if (sameName) throw appError("invalid", `已经有一个叫“${sameName.name}”的邮局`);
+    for (const domain of next.domains) {
+      const owner = servers.find((server) => server.id !== editing?.id && server.domains.includes(domain));
+      if (owner) throw appError("invalid", `域名 ${domain} 已经归属邮局“${owner.name}”，一个域名只能归属一个邮局`);
+    }
+
+    if (!editing) {
+      const created: MockServer = { id: nextServerId++, ...next };
+      servers.push(created);
+      emit("servers://changed", null);
+      return { server: toServerDto(created), jobId: null };
+    }
+
+    const connectionChanged =
+      !sameConnection(editing, next) || editing.acceptInvalidCerts !== next.acceptInvalidCerts;
+    Object.assign(editing, next);
+    const users = accounts.filter((account) => account.serverId === editing.id).map((account) => account.id);
+    const jobId = connectionChanged && users.length > 0 ? startProbeJob(users) : null;
+    emit("servers://changed", null);
+    // 账号上的邮局名称、地址等只读字段跟着变了
+    if (users.length > 0) emit("accounts://changed", null);
+    return { server: toServerDto(editing), jobId };
+  },
+
+  async serverRemove(id) {
+    await sleep(between(160, 300));
+    const server = findServer(id);
+    if (!server) throw appError("invalid", "邮局不存在，可能已经被删除");
+    const users = accounts.filter((account) => account.serverId === id).length;
+    if (users > 0) throw appError("invalid", `还有 ${users} 个账号在使用“${server.name}”，不能删除`);
+    servers = servers.filter((item) => item.id !== id);
+    emit("servers://changed", null);
+  },
+
+  async serverTest(input, protocol = "imap") {
+    const target = protocol === "smtp" ? input.smtp : input;
+    if (!target?.host.trim() || !Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+      throw appError("invalid", "请填写有效的服务器地址和端口");
+    }
+    return runConnTest({ ...target, acceptInvalidCerts: input.acceptInvalidCerts }, null, protocol);
+  },
+
+  // ---------- 导入 ----------
+
+  async importPreview(text, options) {
     await sleep(between(80, 180));
-    const parsed = parseImportText(text);
+    const parsed = parseImportText(text, options);
+    const { microsoft, servers: serverCounts } = summarizeTargets(parsed.fresh);
+    const unmatched: ImportDomainCount[] = [...parsed.unmatched]
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count);
     const preview: ImportPreview = {
       total: parsed.total,
       valid: parsed.fresh.length,
+      microsoft,
+      servers: serverCounts,
+      unmatched,
       invalid: parsed.invalid,
       duplicates: parsed.duplicates,
       existing: parsed.existing,
@@ -677,43 +1245,70 @@ export const mockApi: Api = {
     return preview;
   },
 
-  async importRun(text) {
+  async importRun(text, options) {
     await sleep(between(300, 520));
-    const parsed = parseImportText(text);
+    const parsed = parseImportText(text, options);
+    const groupId = options?.groupId ?? null;
     const added: number[] = [];
-    const now = Date.now();
+    let serversTouched = false;
+
     for (const entry of parsed.fresh) {
-      const account: AccountDto = {
-        id: nextId++,
-        email: entry.email,
-        displayName: null,
-        provider: "microsoft",
-        channel: null,
-        state: "new",
-        probing: true,
-        lastError: null,
-        imapHost: null,
-        imapPort: null,
-        imapSecurity: null,
-        clientId: entry.clientId,
-        unread: 0,
-        createdAt: now,
-      };
+      const target = entry.target;
+      let account: MockAccount;
+      if (target.kind === "microsoft") {
+        account = newAccount({
+          email: entry.email,
+          provider: "microsoft",
+          groupId,
+          clientId: target.clientId,
+          password: entry.password === "" ? null : entry.password,
+          refreshToken: target.refreshToken,
+        });
+      } else {
+        // 内置预设在这里落地成邮局（已有相同配置的就复用）
+        const server =
+          target.kind === "server"
+            ? target.server
+            : ensureServer(
+                {
+                  host: target.preset.host,
+                  port: target.preset.port,
+                  security: target.preset.security,
+                  acceptInvalidCerts: false,
+                },
+                target.domain,
+              );
+        serversTouched = true;
+        account = newAccount({
+          email: entry.email,
+          provider: "imap",
+          groupId,
+          serverId: server.id,
+          password: entry.password,
+        });
+      }
       accounts.push(account);
       added.push(account.id);
     }
+
+    let unmatched = 0;
+    for (const count of parsed.unmatched.values()) unmatched += count;
     const result: ImportRunResult = {
       added,
       skippedExisting: parsed.existing,
       invalid: parsed.invalid.length,
+      unmatched,
       jobId: null,
     };
     if (added.length > 0) {
-      emit("accounts://changed", null);
       result.jobId = startProbeJob(added);
+      emit("accounts://changed", null);
+      if (serversTouched) emit("servers://changed", null);
     }
     return result;
   },
+
+  // ---------- 微软登录 ----------
 
   async msLoginStart(options) {
     await sleep(180);
@@ -746,46 +1341,53 @@ export const mockApi: Api = {
     emit("auth://ms-finished", { flowId, ok: false, cancelled: true, account: null, error: null });
   },
 
+  // ---------- 单个自定义账号 ----------
+
   async imapPreset(email) {
     await sleep(between(120, 260));
-    const domain = email.trim().toLowerCase().split("@")[1];
-    if (!domain) return null;
+    const domain = domainOf(email);
+    if (!domain || isApplePrivateDomain(domain) || appleAliases.has(email.trim().toLowerCase())) return null;
     return IMAP_PRESETS[domain] ?? null;
   },
 
   async imapTest(config) {
-    validateImapConfig(config);
-    return runConnTest(config);
+    const target = resolveImapConfig(config);
+    return runConnTest(target, { name: config.loginName?.trim() || config.email.trim(), password: config.password });
   },
 
   async imapAdd(config) {
-    validateImapConfig(config);
+    const target = resolveImapConfig(config);
     const email = config.email.trim();
     if (findByEmail(email)) throw appError("invalid", `账号 ${email} 已经存在`);
-    const report = await runConnTest(config);
+    if (config.groupId != null && !groups.some((group) => group.id === config.groupId)) {
+      throw appError("invalid", "所选的分组不存在，可能已经被删除");
+    }
+    const report = await runConnTest(target, { name: config.loginName?.trim() || email, password: config.password });
     if (!report.ok) {
       const failedStep = report.steps.find((step) => !step.ok);
       throw appError(failedStep?.name === "login" ? "auth" : "network", report.error ?? "连接测试未通过");
     }
-    const account: AccountDto = {
-      id: nextId++,
+    // 只有显式手填主机才可建邮局并绑定域名；已选邮局消失或连接参数变了就停止保存。
+    const bound = findServer(target.serverId);
+    if (target.serverId !== null && (!bound || !sameConnection(target, bound) || bound.acceptInvalidCerts !== target.acceptInvalidCerts)) {
+      throw appError("invalid", "邮局配置已变更，请重新选择并验证");
+    }
+    if (findByEmail(email)) throw appError("invalid", `账号 ${email} 已经存在`);
+    const server = bound ?? ensureServer(target, domainOf(email));
+    const account = newAccount({
       email,
-      displayName: null,
       provider: "imap",
       channel: "imap",
       state: "ok",
-      probing: false,
-      lastError: null,
-      imapHost: config.host.trim(),
-      imapPort: config.port,
-      imapSecurity: config.security,
-      clientId: null,
-      unread: 0,
-      createdAt: Date.now(),
-    };
+      groupId: config.groupId ?? null,
+      loginName: config.loginName?.trim() || null,
+      serverId: server.id,
+      password: config.password,
+    });
     accounts.push(account);
     emit("accounts://changed", null);
-    return { ...account };
+    emit("servers://changed", null);
+    return toDto(account);
   },
 
   async on(event, handler) {

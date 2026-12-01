@@ -57,7 +57,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// IMAP 连接的加密方式
+    /// 邮件服务器连接的加密方式（IMAP、SMTP 共用）
     ImapSecurity { Tls => "tls", StartTls => "starttls", None => "none" }
 }
 
@@ -78,10 +78,12 @@ pub struct Account {
     pub auth_kind: AuthKind,
     /// IMAP 登录名，为空时使用邮箱地址
     pub login_name: Option<String>,
-    pub imap_host: Option<String>,
-    pub imap_port: Option<u16>,
-    pub imap_security: Option<ImapSecurity>,
-    pub tls_accept_invalid: bool,
+    /// 自定义账号所属的邮局；微软账号为空
+    pub server_id: Option<i64>,
+    /// 所属分组，为空表示未分组
+    pub group_id: Option<i64>,
+    /// 备注
+    pub note: Option<String>,
     /// 微软应用标识，为空表示使用内置应用
     pub oauth_client_id: Option<String>,
     /// 上次换令牌成功的端点，下次优先使用
@@ -106,10 +108,8 @@ pub struct NewAccount {
     pub channel: Option<Channel>,
     pub auth_kind: AuthKind,
     pub login_name: Option<String>,
-    pub imap_host: Option<String>,
-    pub imap_port: Option<u16>,
-    pub imap_security: Option<ImapSecurity>,
-    pub tls_accept_invalid: bool,
+    pub server_id: Option<i64>,
+    pub group_id: Option<i64>,
     pub oauth_client_id: Option<String>,
     pub state: AccountState,
 }
@@ -123,14 +123,132 @@ impl NewAccount {
             channel: None,
             auth_kind: AuthKind::OAuth2,
             login_name: None,
-            imap_host: None,
-            imap_port: None,
-            imap_security: None,
-            tls_accept_invalid: false,
+            server_id: None,
+            group_id: None,
             oauth_client_id: client_id,
             state: AccountState::New,
         }
     }
+
+    /// 自定义邮局的密码账号。`state` 由调用方决定：已经验证过登录的填 `Ok`，批量导入的填 `New`。
+    pub fn password(email: impl Into<String>, server_id: i64, state: AccountState) -> Self {
+        Self {
+            email: email.into(),
+            provider: Provider::Imap,
+            channel: Some(Channel::Imap),
+            auth_kind: AuthKind::Password,
+            login_name: None,
+            server_id: Some(server_id),
+            group_id: None,
+            oauth_client_id: None,
+            state,
+        }
+    }
+
+    pub fn in_group(mut self, group_id: Option<i64>) -> Self {
+        self.group_id = group_id;
+        self
+    }
+}
+
+/// 编辑账号时整体替换的那些字段。凭据（密码、刷新令牌）另行保存。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountUpdate {
+    pub login_name: Option<String>,
+    pub server_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub note: Option<String>,
+    pub oauth_client_id: Option<String>,
+}
+
+/// 账号分组。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+}
+
+/// 可选的发信服务器；不从收信地址猜测，也不包含账号凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmtpEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub security: ImapSecurity,
+}
+
+/// 接受主机名、IP 和方括号 IPv6；端口和加密方式必须单独填写。
+pub fn clean_server_host(host: &str) -> Result<String> {
+    let invalid = || Error::Invalid("请填写服务器地址（主机名或 IP），不要带协议、端口或路径".into());
+    let host = host.trim();
+    if let Some(address) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return address.parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string()).map_err(|_| invalid());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace() || ":/@?#%\\".contains(c)) {
+        return Err(invalid());
+    }
+    let Ok(url::Host::Domain(domain)) = url::Host::parse(host) else {
+        return Err(invalid());
+    };
+    let name = domain.strip_suffix('.').unwrap_or(&domain);
+    let valid = name.len() <= 253 && name.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !valid {
+        return Err(invalid());
+    }
+    Ok(name.to_owned())
+}
+
+/// 邮局：一份保存下来的服务器配置，外加归它管的域名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailServer {
+    pub id: i64,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub security: ImapSecurity,
+    pub accept_invalid_certs: bool,
+    pub smtp: Option<SmtpEndpoint>,
+    /// 归属这个邮局的域名（小写）
+    pub domains: Vec<String>,
+}
+
+/// 新建或修改邮局时提交的内容。`id` 为空表示新建。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailServerInput {
+    pub id: Option<i64>,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub security: ImapSecurity,
+    pub accept_invalid_certs: bool,
+    pub smtp: Option<SmtpEndpoint>,
+    pub domains: Vec<String>,
+}
+
+/// 用户在本机登记的 Apple 隐藏地址，邮件实际由 account_id 对应账号接收。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleMailAlias {
+    pub address: String,
+    pub account_id: i64,
+}
+
+/// 取邮箱地址里的域名（小写）。地址里没有合法域名时返回 `None`。
+pub fn domain_of(email: &str) -> Option<String> {
+    let (local, domain) = email.trim().rsplit_once('@')?;
+    let domain = domain.trim().to_ascii_lowercase();
+    let valid = !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains(char::is_whitespace);
+    valid.then_some(domain)
 }
 
 /// 当前时间的毫秒时间戳。
@@ -162,10 +280,9 @@ mod tests {
             channel: Some(Channel::Imap),
             auth_kind: AuthKind::Password,
             login_name: None,
-            imap_host: None,
-            imap_port: None,
-            imap_security: None,
-            tls_accept_invalid: false,
+            server_id: Some(1),
+            group_id: None,
+            note: None,
             oauth_client_id: None,
             oauth_token_endpoint: None,
             state: AccountState::Ok,
@@ -175,5 +292,14 @@ mod tests {
         assert_eq!(account.imap_user(), "a@example.com");
         account.login_name = Some("alice".into());
         assert_eq!(account.imap_user(), "alice");
+    }
+
+    #[test]
+    fn 取邮箱域名() {
+        assert_eq!(domain_of(" Someone@Example.COM ").as_deref(), Some("example.com"));
+        assert_eq!(domain_of("a@b@mail.example.cn").as_deref(), Some("mail.example.cn"));
+        for bad in ["no-at-sign", "a@", "@example.com", "a@localhost", "a@.com", "a@example."] {
+            assert_eq!(domain_of(bad), None, "{bad}");
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! 本地数据库。这是唯一直接接触 SQLite 的模块，凭据在这里加密后落盘。
 
-use std::collections::HashSet;
+mod mail;
+mod apple_alias;
+
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -8,17 +11,40 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Account, AccountState, AuthKind, Channel, ImapSecurity, NewAccount, Provider, SecretKind,
-    now_ms,
+    Account, AccountState, AccountUpdate, AuthKind, Channel, Group, ImapSecurity, MailServer,
+    MailServerInput, NewAccount, Provider, SecretKind, SmtpEndpoint, clean_server_host, now_ms,
 };
 use crate::secrets::{Cipher, Sealed};
 
-/// 按顺序执行的建表脚本。已发布的脚本不能再改，只能在末尾追加新的。
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+/// 按顺序执行的结构脚本。已经随程序发出去的脚本不能再改，只能在末尾追加新的。
+const MIGRATIONS: &[Migration] = &[
+    Migration::Schema(include_str!("../migrations/0001_init.sql")),
+    Migration::Schema(include_str!("../migrations/0002_groups_servers.sql")),
+    Migration::SchemaAndProviders(include_str!("../migrations/0003_server_smtp.sql")),
+    Migration::SchemaAndProviders(include_str!("../migrations/0004_hotmail_outlook.sql")),
+    Migration::Schema(include_str!("../migrations/0005_receive.sql")),
+    Migration::Schema(include_str!("../migrations/0006_apple_aliases.sql")),
+    Migration::Schema(include_str!("../migrations/0007_mail_content.sql")),
+    Migration::Schema(include_str!("../migrations/0008_local_mail_deletions.sql")),
+];
+
+enum Migration {
+    Schema(&'static str),
+    SchemaAndProviders(&'static str),
+}
+
+const PROVIDERS_JSON: &str = include_str!("../../../shared/mail-providers.json");
 
 const ACCOUNT_COLUMNS: &str = "id, email, display_name, provider, channel, auth_kind, login_name, \
-     imap_host, imap_port, imap_security, tls_accept_invalid, oauth_client_id, \
-     oauth_token_endpoint, state, last_error, created_at";
+     server_id, group_id, note, oauth_client_id, oauth_token_endpoint, state, last_error, \
+     created_at";
+
+const SERVER_COLUMNS: &str = "id, name, imap_host, imap_port, imap_security, tls_accept_invalid, \
+     smtp_host, smtp_port, smtp_security";
+
+/// 分组名和邮局名的长度上限（按字符计）。
+const NAME_MAX_CHARS: usize = 40;
+const ACCOUNT_NOTE_MAX_CHARS: usize = 128;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -76,44 +102,96 @@ impl Store {
     ) -> Result<Vec<i64>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let ids = self.write_accounts(&tx, items)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// 登录验证需要等网络。保存时必须在同一事务中核对验证过的端点，防止账号绑到
+    /// 这期间被改动的邮局。手动选目录中的邮局，只绑定当前账号，不认领额外域名。
+    pub(crate) fn insert_verified_imap(
+        &self,
+        account: &NewAccount,
+        password: &str,
+        tested: &crate::imap::conn::ImapEndpoint,
+        domain_to_bind: Option<&str>,
+    ) -> Result<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail_servers WHERE id=?1
+             AND rtrim(imap_host,'.')=rtrim(?2,'.') COLLATE NOCASE AND imap_port=?3
+             AND imap_security=?4 AND tls_accept_invalid=?5)",
+            params![account.server_id, tested.host, tested.port, tested.security.as_str(), tested.accept_invalid_certs],
+            |r| r.get(0),
+        )?;
+        if !current {
+            return Err(Error::Invalid("验证期间邮局已删除或连接配置已变更，请重新选择邮局后再保存".into()));
+        }
+        let ids = self.write_accounts(
+            &tx, &[(account.clone(), vec![(SecretKind::Password, password)])],
+        )?;
+        if let Some(domain) = domain_to_bind {
+            tx.execute("INSERT OR IGNORE INTO mail_server_domains(domain,server_id) VALUES(?1,?2)",
+                params![domain, account.server_id])?;
+        }
+        tx.commit()?;
+        Ok(ids[0])
+    }
+
+    fn write_accounts(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        items: &[(NewAccount, Vec<(SecretKind, &str)>)],
+    ) -> Result<Vec<i64>> {
         let now = now_ms();
+        if items.is_empty() { return Ok(Vec::new()); }
+        // 同事务预留编号，不让已删除账号的在途网络操作落到后来添加的账号上。
+        let mut last_id: i64 = tx.query_row(
+            "SELECT max(coalesce((SELECT max(id) FROM accounts),0),coalesce((SELECT cast(value AS integer)
+             FROM settings WHERE key='internal.account-id-highwater'),0))", [], |r|r.get(0))?;
         let mut ids = Vec::with_capacity(items.len());
         for (account, secrets) in items {
+            last_id=last_id.checked_add(1).ok_or_else(|| Error::Invalid("账号编号已达上限".into()))?;
             let inserted = tx.execute(
-                "INSERT INTO accounts (email, provider, channel, auth_kind, login_name, imap_host, \
-                 imap_port, imap_security, tls_accept_invalid, oauth_client_id, state, \
-                 created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                "INSERT INTO accounts (email, provider, channel, auth_kind, login_name, server_id, \
+                 group_id, oauth_client_id, state, created_at, updated_at, id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                 params![
                     account.email.trim(),
                     account.provider.as_str(),
                     account.channel.map(Channel::as_str),
                     account.auth_kind.as_str(),
                     account.login_name,
-                    account.imap_host,
-                    account.imap_port,
-                    account.imap_security.map(ImapSecurity::as_str),
-                    account.tls_accept_invalid,
+                    account.server_id,
+                    account.group_id,
                     account.oauth_client_id,
                     account.state.as_str(),
                     now,
+                    last_id,
                 ],
             );
             match inserted {
                 Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message == "apple_mail_alias_is_not_an_account" => {
+                    return Err(Error::Invalid(crate::imap::presets::apple_hidden_hint().into()));
+                }
                 Err(e) if is_unique_violation(&e) => {
                     return Err(Error::Invalid(format!("账号 {} 已存在", account.email)));
+                }
+                Err(e) if is_foreign_key_violation(&e) => {
+                    return Err(Error::Invalid("所选的邮局或分组不存在，可能已被删除".into()));
                 }
                 Err(e) => return Err(e.into()),
             }
             let id = tx.last_insert_rowid();
             for (kind, plaintext) in secrets {
                 let sealed = self.cipher.seal(&secret_context(id, *kind), plaintext.as_bytes())?;
-                write_secret(&tx, id, *kind, &sealed, now)?;
+                write_secret(tx, id, *kind, &sealed, now)?;
             }
             ids.push(id);
         }
-        tx.commit()?;
+        tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('internal.account-id-highwater',?1)", [last_id])?;
         Ok(ids)
     }
 
@@ -168,6 +246,81 @@ impl Store {
         Ok(deleted)
     }
 
+    /// 编辑账号：整体替换登录名、邮局、分组、备注和应用标识。
+    /// 应用标识变了的话，原先记住的令牌端点不再可信，一并清掉。
+    pub fn update_account(&self, id: i64, update: &AccountUpdate) -> Result<()> {
+        let note = clean_account_note(update.note.as_deref())?;
+        let updated = self.conn().execute(
+            "UPDATE accounts SET login_name = ?2, server_id = ?3, group_id = ?4, note = ?5, \
+             oauth_token_endpoint = CASE WHEN oauth_client_id IS ?6 THEN oauth_token_endpoint ELSE NULL END, \
+             oauth_client_id = ?6, updated_at = ?7 WHERE id = ?1",
+            params![
+                id,
+                update.login_name,
+                update.server_id,
+                update.group_id,
+                note,
+                update.oauth_client_id,
+                now_ms(),
+            ],
+        );
+        match updated {
+            Ok(0) => Err(Error::NotFound),
+            Ok(_) => Ok(()),
+            Err(e) if is_foreign_key_violation(&e) => {
+                Err(Error::Invalid("所选的邮局或分组不存在，可能已被删除".into()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 只改备注。返回去重后成功处理的账号数；选择中有已删除账号时整批回滚。
+    pub fn set_accounts_note(&self, ids: &[i64], note: Option<&str>) -> Result<usize> {
+        if ids.is_empty() {
+            return Err(Error::Invalid("请先选择要修改备注的账号".into()));
+        }
+        let note = clean_account_note(note)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let mut processed = HashSet::with_capacity(ids.len());
+        {
+            let mut update = tx.prepare_cached(
+                "UPDATE accounts SET note = ?2, updated_at = ?3 WHERE id = ?1",
+            )?;
+            for &id in ids {
+                if processed.insert(id) && update.execute(params![id, note, now])? != 1 {
+                    return Err(Error::Invalid("所选账号已发生变化，请重新选择后再修改备注".into()));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(processed.len())
+    }
+
+    /// 把一批账号移到某个分组；`group_id` 为空表示移出分组。返回实际改动的账号数。
+    pub fn set_accounts_group(&self, ids: &[i64], group_id: Option<i64>) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let mut changed = 0;
+        for id in ids {
+            let result = tx.execute(
+                "UPDATE accounts SET group_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, group_id, now],
+            );
+            changed += match result {
+                Ok(n) => n,
+                Err(e) if is_foreign_key_violation(&e) => {
+                    return Err(Error::Invalid("这个分组不存在，可能已被删除".into()));
+                }
+                Err(e) => return Err(e.into()),
+            };
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// 记录一次通道探测的结果。
     pub fn set_probe_result(
         &self,
@@ -207,6 +360,265 @@ impl Store {
         Ok(())
     }
 
+    // ---------- 分组 ----------
+
+    pub fn list_groups(&self) -> Result<Vec<Group>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT id, name FROM groups ORDER BY sort_order, id")?;
+        let rows = statement.query_map([], |row| {
+            Ok(Group {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn create_group(&self, name: &str) -> Result<Group> {
+        let name = clean_name(name, "分组")?;
+        let conn = self.conn();
+        match conn.execute(
+            "INSERT INTO groups (name, created_at) VALUES (?1, ?2)",
+            params![name, now_ms()],
+        ) {
+            Ok(_) => Ok(Group {
+                id: conn.last_insert_rowid(),
+                name,
+            }),
+            Err(e) if is_unique_violation(&e) => {
+                Err(Error::Invalid(format!("分组\u{201c}{name}\u{201d}已存在")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn rename_group(&self, id: i64, name: &str) -> Result<Group> {
+        let name = clean_name(name, "分组")?;
+        match self
+            .conn()
+            .execute("UPDATE groups SET name = ?2 WHERE id = ?1", params![id, name])
+        {
+            Ok(0) => Err(Error::NotFound),
+            Ok(_) => Ok(Group { id, name }),
+            Err(e) if is_unique_violation(&e) => {
+                Err(Error::Invalid(format!("分组\u{201c}{name}\u{201d}已存在")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 删除分组。组里的账号不会被删除，只是回到"未分组"。
+    pub fn delete_group(&self, id: i64) -> Result<()> {
+        match self.conn().execute("DELETE FROM groups WHERE id = ?1", [id])? {
+            0 => Err(Error::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    // ---------- 邮局 ----------
+
+    pub fn list_servers(&self) -> Result<Vec<MailServer>> {
+        let conn = self.conn();
+        let mut domains: HashMap<i64, Vec<String>> = HashMap::new();
+        {
+            let mut statement =
+                conn.prepare("SELECT server_id, domain FROM mail_server_domains ORDER BY domain")?;
+            let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (server_id, domain) = row?;
+                domains.entry(server_id).or_default().push(domain);
+            }
+        }
+        let mut statement =
+            conn.prepare(&format!("SELECT {SERVER_COLUMNS} FROM mail_servers ORDER BY name"))?;
+        let rows = statement.query_map([], server_from_row)?;
+        let mut servers = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for server in &mut servers {
+            server.domains = domains.remove(&server.id).unwrap_or_default();
+        }
+        Ok(servers)
+    }
+
+    pub fn get_server(&self, id: i64) -> Result<MailServer> {
+        let conn = self.conn();
+        load_server(&conn, "id = ?1", params![id])?.ok_or(Error::NotFound)
+    }
+
+    /// 按域名找邮局。
+    pub fn find_server_by_domain(&self, domain: &str) -> Result<Option<MailServer>> {
+        let conn = self.conn();
+        load_server(
+            &conn,
+            "id = (SELECT server_id FROM mail_server_domains WHERE domain = ?1)",
+            params![domain.trim()],
+        )
+    }
+
+    /// 找连接参数完全相同的邮局，用来避免重复保存同一个服务器。
+    pub fn find_server_by_endpoint(
+        &self,
+        host: &str,
+        port: u16,
+        security: ImapSecurity,
+        accept_invalid_certs: bool,
+    ) -> Result<Option<MailServer>> {
+        let conn = self.conn();
+        load_server(
+            &conn,
+            "rtrim(imap_host, '.') = rtrim(?1, '.') COLLATE NOCASE AND imap_port = ?2 AND imap_security = ?3 \
+             AND tls_accept_invalid = ?4 ORDER BY id LIMIT 1",
+            params![host.trim(), port, security.as_str(), accept_invalid_certs],
+        )
+    }
+
+    /// 使用某个邮局的全部账号编号。
+    pub fn accounts_by_server(&self, server_id: i64) -> Result<Vec<i64>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT id FROM accounts WHERE server_id = ?1 ORDER BY id")?;
+        let rows = statement.query_map([server_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 每个邮局被多少个账号使用。没有账号使用的邮局不在结果里。
+    pub fn server_usage(&self) -> Result<HashMap<i64, usize>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT server_id, count(*) FROM accounts WHERE server_id IS NOT NULL GROUP BY server_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    }
+
+    /// 新建或修改邮局，连同它的域名列表一起保存。
+    ///
+    /// 域名列表是整体替换的。某个域名已经归属别的邮局时拒绝保存，
+    /// 因为一个域名只能自动匹配到一个邮局。
+    pub fn save_server(&self, input: &MailServerInput) -> Result<MailServer> {
+        let name = clean_name(&input.name, "邮局")?;
+        let host = clean_server_host(&input.host)?;
+        let smtp = input.smtp.as_ref().map(|endpoint| -> Result<SmtpEndpoint> {
+            if endpoint.port == 0 {
+                return Err(Error::Invalid("发信端口号应在 1 到 65535 之间".into()));
+            }
+            Ok(SmtpEndpoint {
+                host: clean_server_host(&endpoint.host)?, port: endpoint.port, security: endpoint.security,
+            })
+        }).transpose()?;
+        let smtp_host = smtp.as_ref().map(|s| s.host.as_str());
+        let smtp_port = smtp.as_ref().map(|s| s.port);
+        let smtp_security = smtp.as_ref().map(|s| s.security.as_str());
+        if input.port == 0 {
+            return Err(Error::Invalid("端口号应在 1 到 65535 之间".into()));
+        }
+        let domains = clean_domains(&input.domains)?;
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+
+        let id = match input.id {
+            Some(id) => {
+                let updated = tx.execute(
+                    "UPDATE mail_servers SET name = ?2, imap_host = ?3, imap_port = ?4, \
+                     imap_security = ?5, tls_accept_invalid = ?6, updated_at = ?7, \
+                     smtp_host = ?8, smtp_port = ?9, smtp_security = ?10 WHERE id = ?1",
+                    params![id, name, host, input.port, input.security.as_str(), input.accept_invalid_certs, now, smtp_host, smtp_port, smtp_security],
+                );
+                match updated {
+                    Ok(0) => return Err(Error::NotFound),
+                    Ok(_) => id,
+                    Err(e) if is_unique_violation(&e) => {
+                        return Err(Error::Invalid(format!("邮局\u{201c}{name}\u{201d}已存在")));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None => {
+                let inserted = tx.execute(
+                    "INSERT INTO mail_servers (name, imap_host, imap_port, imap_security, \
+                     tls_accept_invalid, created_at, updated_at, smtp_host, smtp_port, smtp_security) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9)",
+                    params![name, host, input.port, input.security.as_str(), input.accept_invalid_certs, now, smtp_host, smtp_port, smtp_security],
+                );
+                match inserted {
+                    Ok(_) => tx.last_insert_rowid(),
+                    Err(e) if is_unique_violation(&e) => {
+                        return Err(Error::Invalid(format!("邮局\u{201c}{name}\u{201d}已存在")));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+
+        for domain in &domains {
+            let owner: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT s.id, s.name FROM mail_server_domains d \
+                     JOIN mail_servers s ON s.id = d.server_id WHERE d.domain = ?1",
+                    [domain],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((owner_id, owner_name)) = owner
+                && owner_id != id
+            {
+                return Err(Error::Invalid(format!(
+                    "域名 {domain} 已经归属邮局\u{201c}{owner_name}\u{201d}，一个域名只能归属一个邮局"
+                )));
+            }
+        }
+        tx.execute("DELETE FROM mail_server_domains WHERE server_id = ?1", [id])?;
+        for domain in &domains {
+            tx.execute(
+                "INSERT INTO mail_server_domains (domain, server_id) VALUES (?1, ?2)",
+                params![domain, id],
+            )?;
+        }
+        tx.commit()?;
+
+        Ok(MailServer {
+            id,
+            name,
+            host,
+            port: input.port,
+            security: input.security,
+            accept_invalid_certs: input.accept_invalid_certs,
+            smtp,
+            domains,
+        })
+    }
+
+    /// 把一个域名归到某个邮局名下。域名已经有归属时什么都不做，返回 `false`。
+    pub fn bind_domain_if_free(&self, server_id: i64, domain: &str) -> Result<bool> {
+        let domain = domain.trim().to_ascii_lowercase();
+        let inserted = self.conn().execute(
+            "INSERT OR IGNORE INTO mail_server_domains (domain, server_id) VALUES (?1, ?2)",
+            params![domain, server_id],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// 删除邮局。还有账号在用时拒绝。
+    pub fn delete_server(&self, id: i64) -> Result<()> {
+        let conn = self.conn();
+        let in_use: i64 = conn.query_row(
+            "SELECT count(*) FROM accounts WHERE server_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if in_use > 0 {
+            return Err(Error::Invalid(format!(
+                "还有 {in_use} 个账号在使用这个邮局，不能删除。请先把这些账号改到别的邮局或删除它们"
+            )));
+        }
+        match conn.execute("DELETE FROM mail_servers WHERE id = ?1", [id])? {
+            0 => Err(Error::NotFound),
+            _ => Ok(()),
+        }
+    }
+
     // ---------- 凭据 ----------
 
     pub fn put_secret(&self, account_id: i64, kind: SecretKind, plaintext: &str) -> Result<()> {
@@ -237,6 +649,38 @@ impl Store {
         String::from_utf8(plaintext).map(Some).map_err(|_| Error::Crypto)
     }
 
+    /// 网络往返期间账号可能被删除或重新授权。只对启动刷新时的同一份凭据提交轮换。
+    pub(crate) fn commit_refresh(&self, account: &Account, expected: &str, rotated: Option<&str>, endpoint: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let kind = SecretKind::RefreshToken;
+        let sealed = tx.query_row(
+            "SELECT s.nonce,s.ciphertext FROM secrets s JOIN accounts a ON a.id=s.account_id
+             WHERE a.id=?1 AND a.email=?2 AND a.oauth_client_id IS ?3 AND s.kind=?4",
+            params![account.id,account.email,account.oauth_client_id,kind.as_str()],
+            |r| Ok(Sealed {nonce:r.get(0)?,ciphertext:r.get(1)?})
+        ).optional()?.ok_or(Error::NotFound)?;
+        let context = secret_context(account.id,kind);
+        if self.cipher.open(&context,&sealed)? != expected.as_bytes() {
+            return Err(Error::Auth("账号凭据已变更，请重新操作".into()));
+        }
+        if let Some(token)=rotated.filter(|s|*s!=expected) {
+            write_secret(&tx,account.id,kind,&self.cipher.seal(&context,token.as_bytes())?,now_ms())?;
+        }
+        tx.execute("UPDATE accounts SET oauth_token_endpoint=?2,updated_at=?3 WHERE id=?1 AND oauth_token_endpoint IS NOT ?2",
+                   params![account.id,endpoint,now_ms()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_secret(&self, account_id: i64, kind: SecretKind) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM secrets WHERE account_id = ?1 AND kind = ?2",
+            params![account_id, kind.as_str()],
+        )?;
+        Ok(())
+    }
+
     // ---------- 设置 ----------
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -259,7 +703,7 @@ impl Store {
 }
 
 /// 把数据库升级到最新结构。`user_version` 记录已经执行到第几个脚本。
-fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let current = usize::try_from(current).unwrap_or(usize::MAX);
     if current > migrations.len() {
@@ -269,10 +713,66 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
         )));
     }
     for (index, script) in migrations.iter().enumerate().skip(current) {
+        let version = index + 1;
         let tx = conn.transaction()?;
-        tx.execute_batch(script)?;
-        tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+        match script {
+            Migration::Schema(sql) => tx.execute_batch(sql)?,
+            Migration::SchemaAndProviders(sql) => {
+                tx.execute_batch(sql)?;
+                insert_default_providers(&tx, version)?;
+            }
+        }
+        tx.pragma_update(None, "user_version", version as i64)?;
         tx.commit()?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct ProviderPreset {
+    /// 未标注的预设属于第一次引入收发目录的 v3 迁移。
+    since: Option<usize>,
+    name: String,
+    domains: Vec<String>,
+    host: String,
+    port: u16,
+    security: ImapSecurity,
+    smtp: SmtpEndpoint,
+}
+
+fn default_providers() -> Result<&'static [ProviderPreset]> {
+    static CATALOG: std::sync::LazyLock<serde_json::Result<Vec<ProviderPreset>>> =
+        std::sync::LazyLock::new(|| serde_json::from_str(PROVIDERS_JSON));
+    CATALOG.as_ref().map(Vec::as_slice).map_err(|_| Error::Invalid("内置邮局配置格式错误".into()))
+}
+
+pub(crate) fn is_catalog_domain(domain: &str) -> Result<bool> {
+    Ok(default_providers()?.iter().any(|p| p.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))))
+}
+
+/// 只作为迁移的一部分运行。任一域名、名称或主机已有归属时，整项留给原配置；
+/// 不合并凭据策略，不填旧记录的 SMTP，也不会在用户删除后重新生成。
+fn insert_default_providers(tx: &rusqlite::Transaction<'_>, version: usize) -> Result<()> {
+    let now = now_ms();
+    for p in default_providers()?.iter().filter(|p| p.since.unwrap_or(3) == version) {
+        let clash: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM mail_servers WHERE name = ?1 OR rtrim(imap_host, '.') = ?2 COLLATE NOCASE) \
+             OR EXISTS (SELECT 1 FROM mail_server_domains WHERE domain IN (SELECT value FROM json_each(?3)))",
+            params![p.name, p.host, serde_json::json!(p.domains).to_string()],
+            |row| row.get(0),
+        )?;
+        if clash {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO mail_servers (name, imap_host, imap_port, imap_security, created_at, updated_at, \
+             smtp_host, smtp_port, smtp_security) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)",
+            params![p.name, p.host, p.port, p.security.as_str(), now, p.smtp.host, p.smtp.port, p.smtp.security.as_str()],
+        )?;
+        let id = tx.last_insert_rowid();
+        for domain in &p.domains {
+            tx.execute("INSERT INTO mail_server_domains (server_id, domain) VALUES (?1, ?2)", params![id, domain])?;
+        }
     }
     Ok(())
 }
@@ -299,11 +799,90 @@ fn write_secret(
     Ok(())
 }
 
+/// 整理分组名或邮局名：去掉首尾空白，检查非空和长度。
+fn clean_name(name: &str, what: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::Invalid(format!("请填写{what}名称")));
+    }
+    if name.chars().count() > NAME_MAX_CHARS {
+        return Err(Error::Invalid(format!("{what}名称不能超过 {NAME_MAX_CHARS} 个字")));
+    }
+    Ok(name.to_string())
+}
+
+/// 单个编辑与批量设置使用同样的空值与 Unicode 长度规则。
+fn clean_account_note(note: Option<&str>) -> Result<Option<&str>> {
+    let note = note.map(str::trim).filter(|text| !text.is_empty());
+    if note.is_some_and(|text| text.chars().count() > ACCOUNT_NOTE_MAX_CHARS) {
+        return Err(Error::Invalid(format!("账号备注最多 {ACCOUNT_NOTE_MAX_CHARS} 个字符")));
+    }
+    Ok(note)
+}
+
+/// 整理域名列表：转小写、去掉开头的 @、去重，并检查格式。
+fn clean_domains(domains: &[String]) -> Result<Vec<String>> {
+    let mut cleaned = Vec::new();
+    for raw in domains {
+        let domain = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+        if domain.is_empty() {
+            continue;
+        }
+        let valid = domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && !domain.contains(|c: char| c.is_whitespace() || c == '@' || c == '/');
+        if !valid {
+            return Err(Error::Invalid(format!(
+                "\u{201c}{}\u{201d}不是合法的域名，应形如 example.com",
+                raw.trim()
+            )));
+        }
+        if !cleaned.contains(&domain) {
+            cleaned.push(domain);
+        }
+    }
+    Ok(cleaned)
+}
+
+fn load_server(
+    conn: &Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<Option<MailServer>> {
+    let server = conn
+        .query_row(
+            &format!("SELECT {SERVER_COLUMNS} FROM mail_servers WHERE {condition}"),
+            params,
+            server_from_row,
+        )
+        .optional()?;
+    let Some(mut server) = server else {
+        return Ok(None);
+    };
+    let mut statement =
+        conn.prepare("SELECT domain FROM mail_server_domains WHERE server_id = ?1 ORDER BY domain")?;
+    server.domains = statement
+        .query_map([server.id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(Some(server))
+}
+
 fn is_unique_violation(error: &rusqlite::Error) -> bool {
+    use rusqlite::ffi;
     matches!(
         error,
         rusqlite::Error::SqliteFailure(e, _)
-            if e.code == rusqlite::ErrorCode::ConstraintViolation
+            if e.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE
+                || e.extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+    )
+}
+
+fn is_foreign_key_violation(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
     )
 }
 
@@ -316,15 +895,34 @@ fn account_from_row(row: &Row<'_>) -> rusqlite::Result<Account> {
         channel: parse_optional_column(row, 4, Channel::parse)?,
         auth_kind: parse_column(row, 5, AuthKind::parse)?,
         login_name: row.get(6)?,
-        imap_host: row.get(7)?,
-        imap_port: row.get(8)?,
-        imap_security: parse_optional_column(row, 9, ImapSecurity::parse)?,
-        tls_accept_invalid: row.get(10)?,
-        oauth_client_id: row.get(11)?,
-        oauth_token_endpoint: row.get(12)?,
-        state: parse_column(row, 13, AccountState::parse)?,
-        last_error: row.get(14)?,
-        created_at: row.get(15)?,
+        server_id: row.get(7)?,
+        group_id: row.get(8)?,
+        note: row.get(9)?,
+        oauth_client_id: row.get(10)?,
+        oauth_token_endpoint: row.get(11)?,
+        state: parse_column(row, 12, AccountState::parse)?,
+        last_error: row.get(13)?,
+        created_at: row.get(14)?,
+    })
+}
+
+fn server_from_row(row: &Row<'_>) -> rusqlite::Result<MailServer> {
+    Ok(MailServer {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        host: row.get(2)?,
+        port: row.get(3)?,
+        security: parse_column(row, 4, ImapSecurity::parse)?,
+        accept_invalid_certs: row.get(5)?,
+        smtp: match row.get::<_, Option<String>>(6)? {
+            Some(host) => Some(SmtpEndpoint {
+                host,
+                port: row.get(7)?,
+                security: parse_column(row, 8, ImapSecurity::parse)?,
+            }),
+            None => None,
+        },
+        domains: Vec::new(),
     })
 }
 
@@ -362,36 +960,51 @@ pub(crate) mod tests {
         Store::open_in_memory(cipher).unwrap()
     }
 
-    fn imap_account(email: &str) -> NewAccount {
-        NewAccount {
-            email: email.into(),
-            provider: Provider::Imap,
-            channel: Some(Channel::Imap),
-            auth_kind: AuthKind::Password,
-            login_name: Some("login".into()),
-            imap_host: Some("imap.example.com".into()),
-            imap_port: Some(993),
-            imap_security: Some(ImapSecurity::Tls),
-            tls_accept_invalid: true,
-            oauth_client_id: None,
-            state: AccountState::Ok,
+    /// 供各模块测试使用：新建一个邮局。
+    pub(crate) fn server_input(name: &str, host: &str, domains: &[&str]) -> MailServerInput {
+        MailServerInput {
+            smtp: None,
+            id: None,
+            name: name.into(),
+            host: host.into(),
+            port: 993,
+            security: ImapSecurity::Tls,
+            accept_invalid_certs: false,
+            domains: domains.iter().map(|d| d.to_string()).collect(),
         }
     }
+
+    fn password_account(store: &Store, email: &str) -> (i64, i64) {
+        let server = match store
+            .find_server_by_endpoint("imap.example.com", 993, ImapSecurity::Tls, false)
+            .unwrap()
+        {
+            Some(server) => server,
+            None => store.save_server(&server_input("示例邮局", "imap.example.com", &[])).unwrap(),
+        };
+        let id = store
+            .insert_account(
+                &NewAccount::password(email, server.id, AccountState::Ok),
+                &[(SecretKind::Password, "pw")],
+            )
+            .unwrap();
+        (id, server.id)
+    }
+
+    // ---------- 账号 ----------
 
     #[test]
     fn 新建后能原样读出() {
         let store = memory_store();
-        let id = store
-            .insert_account(&imap_account("a@example.com"), &[(SecretKind::Password, "pw")])
-            .unwrap();
+        let (id, server_id) = password_account(&store, "a@example.com");
 
         let account = store.get_account(id).unwrap();
         assert_eq!(account.email, "a@example.com");
         assert_eq!(account.provider, Provider::Imap);
         assert_eq!(account.channel, Some(Channel::Imap));
-        assert_eq!(account.imap_port, Some(993));
-        assert_eq!(account.imap_security, Some(ImapSecurity::Tls));
-        assert!(account.tls_accept_invalid);
+        assert_eq!(account.auth_kind, AuthKind::Password);
+        assert_eq!(account.server_id, Some(server_id));
+        assert_eq!((account.group_id, account.note.clone()), (None, None));
         assert_eq!(account.state, AccountState::Ok);
         assert_eq!(store.get_secret(id, SecretKind::Password).unwrap().as_deref(), Some("pw"));
         assert_eq!(store.get_secret(id, SecretKind::RefreshToken).unwrap(), None);
@@ -401,9 +1014,11 @@ pub(crate) mod tests {
     #[test]
     fn 邮箱不区分大小写且不能重复() {
         let store = memory_store();
-        store.insert_account(&imap_account("A@Example.com"), &[]).unwrap();
+        store.insert_account(&NewAccount::microsoft("A@Example.com", None), &[]).unwrap();
 
-        let error = store.insert_account(&imap_account("a@example.COM"), &[]).unwrap_err();
+        let error = store
+            .insert_account(&NewAccount::microsoft("a@example.COM", None), &[])
+            .unwrap_err();
         assert!(matches!(error, Error::Invalid(m) if m.contains("已存在")));
         assert!(store.find_account_by_email("a@EXAMPLE.com").unwrap().is_some());
         assert!(store.existing_emails().unwrap().contains("a@example.com"));
@@ -422,7 +1037,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 凭据落盘的是密文且可以覆盖() {
+    fn 引用不存在的邮局或分组时拒绝() {
+        let store = memory_store();
+        let error = store
+            .insert_account(&NewAccount::password("a@example.com", 999, AccountState::New), &[])
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid(m) if m.contains("不存在")));
+
+        let error = store
+            .insert_account(&NewAccount::microsoft("a@example.com", None).in_group(Some(999)), &[])
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid(m) if m.contains("不存在")));
+    }
+
+    #[test]
+    fn 凭据落盘的是密文且可以覆盖和删除() {
         let store = memory_store();
         let id = store
             .insert_account(
@@ -442,6 +1071,9 @@ pub(crate) mod tests {
             store.get_secret(id, SecretKind::RefreshToken).unwrap().as_deref(),
             Some("token-two")
         );
+
+        store.delete_secret(id, SecretKind::RefreshToken).unwrap();
+        assert_eq!(store.get_secret(id, SecretKind::RefreshToken).unwrap(), None);
     }
 
     #[test]
@@ -467,9 +1099,7 @@ pub(crate) mod tests {
     #[test]
     fn 删除账号时连带删除凭据() {
         let store = memory_store();
-        let id = store
-            .insert_account(&imap_account("a@example.com"), &[(SecretKind::Password, "pw")])
-            .unwrap();
+        let (id, _) = password_account(&store, "a@example.com");
         assert_eq!(store.delete_accounts(&[id, 999]).unwrap(), 1);
         assert!(matches!(store.get_account(id), Err(Error::NotFound)));
         let left: i64 = store
@@ -515,6 +1145,261 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn 编辑账号替换可编辑的字段() {
+        let store = memory_store();
+        let (id, server_id) = password_account(&store, "a@example.com");
+        let group = store.create_group("工作").unwrap();
+
+        store
+            .update_account(
+                id,
+                &AccountUpdate {
+                    login_name: Some("alice".into()),
+                    server_id: Some(server_id),
+                    group_id: Some(group.id),
+                    note: Some("备用号".into()),
+                    oauth_client_id: None,
+                },
+            )
+            .unwrap();
+        let account = store.get_account(id).unwrap();
+        assert_eq!(account.login_name.as_deref(), Some("alice"));
+        assert_eq!(account.group_id, Some(group.id));
+        assert_eq!(account.note.as_deref(), Some("备用号"));
+
+        // 再次编辑时传空值就是清空
+        store
+            .update_account(id, &AccountUpdate { server_id: Some(server_id), ..Default::default() })
+            .unwrap();
+        let account = store.get_account(id).unwrap();
+        assert_eq!((account.login_name, account.group_id, account.note), (None, None, None));
+
+        assert!(matches!(
+            store.update_account(999, &AccountUpdate::default()),
+            Err(Error::NotFound)
+        ));
+        let error = store
+            .update_account(id, &AccountUpdate { server_id: Some(999), ..Default::default() })
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid(m) if m.contains("不存在")));
+    }
+
+    #[test]
+    fn 编辑时只有应用标识变了才清掉端点记录() {
+        let store = memory_store();
+        let id = store
+            .insert_account(&NewAccount::microsoft("a@outlook.com", Some("cid-1".into())), &[])
+            .unwrap();
+        store.set_token_endpoint(id, "https://example.com/token").unwrap();
+
+        let same_client = AccountUpdate {
+            oauth_client_id: Some("cid-1".into()),
+            note: Some("改了备注".into()),
+            ..Default::default()
+        };
+        store.update_account(id, &same_client).unwrap();
+        assert!(store.get_account(id).unwrap().oauth_token_endpoint.is_some());
+
+        let new_client = AccountUpdate { oauth_client_id: Some("cid-2".into()), ..Default::default() };
+        store.update_account(id, &new_client).unwrap();
+        let account = store.get_account(id).unwrap();
+        assert_eq!(account.oauth_client_id.as_deref(), Some("cid-2"));
+        assert_eq!(account.oauth_token_endpoint, None);
+    }
+
+    // ---------- 分组 ----------
+
+    #[test]
+    fn 分组的新建改名与重名() {
+        let store = memory_store();
+        let work = store.create_group("  工作  ").unwrap();
+        assert_eq!(work.name, "工作");
+        store.create_group("测试").unwrap();
+
+        let error = store.create_group("工作").unwrap_err();
+        assert!(matches!(error, Error::Invalid(m) if m.contains("已存在")));
+        assert!(matches!(store.create_group("   "), Err(Error::Invalid(_))));
+        assert!(matches!(store.create_group(&"长".repeat(41)), Err(Error::Invalid(_))));
+
+        let renamed = store.rename_group(work.id, "公司").unwrap();
+        assert_eq!(renamed.name, "公司");
+        let error = store.rename_group(work.id, "测试").unwrap_err();
+        assert!(matches!(error, Error::Invalid(m) if m.contains("已存在")));
+        assert!(matches!(store.rename_group(999, "x"), Err(Error::NotFound)));
+
+        let names: Vec<_> = store.list_groups().unwrap().into_iter().map(|g| g.name).collect();
+        assert_eq!(names, vec!["公司", "测试"]);
+    }
+
+    #[test]
+    fn 移动账号到分组以及删除分组后账号回到未分组() {
+        let store = memory_store();
+        let a = store.insert_account(&NewAccount::microsoft("a@outlook.com", None), &[]).unwrap();
+        let b = store.insert_account(&NewAccount::microsoft("b@outlook.com", None), &[]).unwrap();
+        let group = store.create_group("一组").unwrap();
+
+        assert_eq!(store.set_accounts_group(&[a, b, 999], Some(group.id)).unwrap(), 2);
+        assert_eq!(store.get_account(a).unwrap().group_id, Some(group.id));
+
+        assert_eq!(store.set_accounts_group(&[a], None).unwrap(), 1);
+        assert_eq!(store.get_account(a).unwrap().group_id, None);
+
+        let error = store.set_accounts_group(&[a], Some(999)).unwrap_err();
+        assert!(matches!(error, Error::Invalid(m) if m.contains("不存在")));
+
+        store.delete_group(group.id).unwrap();
+        // 账号还在，只是不再属于任何分组
+        assert_eq!(store.get_account(b).unwrap().group_id, None);
+        assert_eq!(store.list_accounts().unwrap().len(), 2);
+        assert!(matches!(store.delete_group(group.id), Err(Error::NotFound)));
+    }
+
+    // ---------- 邮局 ----------
+
+    #[test]
+    fn 邮局保存后可按域名和地址找到() {
+        let store = memory_store();
+        let saved = store
+            .save_server(&MailServerInput {
+                smtp: None,
+                id: None,
+                name: " 公司邮局 ".into(),
+                host: " Mail.Example.COM ".into(),
+                port: 143,
+                security: ImapSecurity::StartTls,
+                accept_invalid_certs: true,
+                domains: vec![" @Example.com ".into(), "example.cn".into(), "EXAMPLE.com".into(), "".into()],
+            })
+            .unwrap();
+        assert_eq!(saved.name, "公司邮局");
+        assert_eq!(saved.host, "mail.example.com");
+        // 域名转小写、去掉 @、去重
+        assert_eq!(saved.domains, vec!["example.com", "example.cn"]);
+
+        let by_domain = store.find_server_by_domain("Example.CN").unwrap().unwrap();
+        assert_eq!(by_domain.id, saved.id);
+        assert_eq!(by_domain.port, 143);
+        assert_eq!(by_domain.security, ImapSecurity::StartTls);
+        assert!(by_domain.accept_invalid_certs);
+        assert_eq!(by_domain.domains, vec!["example.cn", "example.com"]);
+        assert_eq!(store.find_server_by_domain("other.com").unwrap(), None);
+
+        let by_endpoint = store
+            .find_server_by_endpoint("MAIL.example.com", 143, ImapSecurity::StartTls, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_endpoint.id, saved.id);
+        // 端口、加密方式、证书策略有一项不同就不算同一个
+        assert_eq!(
+            store.find_server_by_endpoint("mail.example.com", 993, ImapSecurity::Tls, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.find_server_by_endpoint("mail.example.com", 143, ImapSecurity::StartTls, false).unwrap(),
+            None
+        );
+        assert_eq!(store.get_server(saved.id).unwrap().id, saved.id);
+        assert_eq!(store.list_servers().unwrap().len(), default_providers().unwrap().len() + 1);
+    }
+
+    #[test]
+    fn 修改邮局时整体替换域名列表() {
+        let store = memory_store();
+        let saved = store.save_server(&server_input("甲", "a.example.com", &["one.com", "two.com"])).unwrap();
+
+        let mut edit = server_input("甲改", "b.example.com", &["two.com", "three.com"]);
+        edit.id = Some(saved.id);
+        let updated = store.save_server(&edit).unwrap();
+        assert_eq!((updated.id, updated.name.as_str(), updated.host.as_str()), (saved.id, "甲改", "b.example.com"));
+
+        assert_eq!(store.find_server_by_domain("one.com").unwrap(), None);
+        assert!(store.find_server_by_domain("three.com").unwrap().is_some());
+        assert_eq!(store.get_server(saved.id).unwrap().domains, vec!["three.com", "two.com"]);
+
+        let mut missing = server_input("不存在", "x.example.com", &[]);
+        missing.id = Some(999);
+        assert!(matches!(store.save_server(&missing), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn 一个域名只能归属一个邮局() {
+        let store = memory_store();
+        store.save_server(&server_input("甲", "a.example.com", &["shared.com"])).unwrap();
+
+        let error = store
+            .save_server(&server_input("乙", "b.example.com", &["other.com", "Shared.com"]))
+            .unwrap_err();
+        assert!(matches!(&error, Error::Invalid(m) if m.contains("shared.com") && m.contains("甲")), "{error}");
+        // 整个保存被撤销，乙没有被创建
+        assert_eq!(store.list_servers().unwrap().len(), default_providers().unwrap().len() + 1);
+        assert_eq!(store.find_server_by_domain("other.com").unwrap(), None);
+    }
+
+    #[test]
+    fn 邮局的各种不合规输入() {
+        let store = memory_store();
+        store.save_server(&server_input("甲", "a.example.com", &[])).unwrap();
+
+        let cases: [(&str, fn(&mut MailServerInput)); 6] = [
+            ("已存在", |i| i.name = "甲".into()),
+            ("名称", |i| i.name = "  ".into()),
+            ("服务器地址", |i| i.host = "".into()),
+            ("服务器地址", |i| i.host = "https://a.example.com/".into()),
+            ("端口号", |i| i.port = 0),
+            ("不是合法的域名", |i| i.domains = vec!["nodot".into()]),
+        ];
+        for (expected, change) in cases {
+            let mut input = server_input("乙", "b.example.com", &[]);
+            change(&mut input);
+            let error = store.save_server(&input).unwrap_err();
+            assert!(
+                matches!(&error, Error::Invalid(m) if m.contains(expected)),
+                "期望提到“{expected}”，实际：{error}"
+            );
+        }
+        assert_eq!(store.list_servers().unwrap().len(), default_providers().unwrap().len() + 1);
+    }
+
+    #[test]
+    fn 域名已有归属时不会被顺手改掉() {
+        let store = memory_store();
+        let a = store.save_server(&server_input("甲", "a.example.com", &["taken.com"])).unwrap();
+        let b = store.save_server(&server_input("乙", "b.example.com", &[])).unwrap();
+
+        assert!(!store.bind_domain_if_free(b.id, "Taken.com").unwrap());
+        assert_eq!(store.find_server_by_domain("taken.com").unwrap().unwrap().id, a.id);
+
+        assert!(store.bind_domain_if_free(b.id, "Free.com").unwrap());
+        assert_eq!(store.find_server_by_domain("free.com").unwrap().unwrap().id, b.id);
+    }
+
+    #[test]
+    fn 在用的邮局不能删除() {
+        let store = memory_store();
+        let (id, server_id) = password_account(&store, "a@example.com");
+        password_account(&store, "b@example.com");
+        assert_eq!(store.server_usage().unwrap().get(&server_id), Some(&2));
+        assert_eq!(store.accounts_by_server(server_id).unwrap().len(), 2);
+
+        let error = store.delete_server(server_id).unwrap_err();
+        assert!(matches!(&error, Error::Invalid(m) if m.contains("2 个账号")), "{error}");
+
+        store.delete_accounts(&[id]).unwrap();
+        assert!(store.delete_server(server_id).is_err());
+        let rest: Vec<i64> = store.list_accounts().unwrap().iter().map(|a| a.id).collect();
+        store.delete_accounts(&rest).unwrap();
+
+        store.bind_domain_if_free(server_id, "example.com").unwrap();
+        store.delete_server(server_id).unwrap();
+        // 邮局名下的域名一并删除
+        assert_eq!(store.find_server_by_domain("example.com").unwrap(), None);
+        assert!(store.server_usage().unwrap().is_empty());
+        assert!(matches!(store.delete_server(server_id), Err(Error::NotFound)));
+    }
+
+    // ---------- 设置与结构升级 ----------
+
+    #[test]
     fn 设置可以写入和覆盖() {
         let store = memory_store();
         assert_eq!(store.get_setting("k").unwrap(), None);
@@ -525,11 +1410,12 @@ pub(crate) mod tests {
 
     #[test]
     fn 迁移可以重复执行且只补缺的部分() {
+        use Migration::Schema;
         let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn, &["CREATE TABLE a (x)"]).unwrap();
+        migrate(&mut conn, &[Schema("CREATE TABLE a (x)")]).unwrap();
         // 再次执行同一批脚本不会重复建表
-        migrate(&mut conn, &["CREATE TABLE a (x)"]).unwrap();
-        migrate(&mut conn, &["CREATE TABLE a (x)", "CREATE TABLE b (y)"]).unwrap();
+        migrate(&mut conn, &[Schema("CREATE TABLE a (x)")]).unwrap();
+        migrate(&mut conn, &[Schema("CREATE TABLE a (x)"), Schema("CREATE TABLE b (y)")]).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(version, 2);
         conn.execute("INSERT INTO b (y) VALUES (1)", []).unwrap();
@@ -543,6 +1429,224 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn 脚本出错时整个脚本回滚且版本号不前进() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let broken = "CREATE TABLE ok_table (x); CREATE TABLE ok_table (x);";
+        assert!(migrate(&mut conn, &[Migration::Schema(broken)]).is_err());
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 0);
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'ok_table'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    /// 第一版结构的数据库升级到当前结构：原有账号和凭据都要保留，
+    /// 内嵌的服务器配置要变成邮局。
+    #[test]
+    fn 从第一版升级时保留数据并把服务器配置整理成邮局() {
+        let key_store = MemoryKeyStore::default();
+        let cipher = Cipher::load_or_create(&key_store).unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..1]).unwrap();
+
+        // 第一版的数据：一个微软账号，三个自定义账号（其中两个共用一台服务器）
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, provider, channel, auth_kind, oauth_client_id, oauth_token_endpoint, state, created_at, updated_at)
+               VALUES (1, 'ms@outlook.com', 'microsoft', 'imap', 'oauth2', 'cid', 'https://example.com/token', 'ok', 10, 10);
+             INSERT INTO accounts (id, email, provider, channel, auth_kind, login_name, imap_host, imap_port, imap_security, tls_accept_invalid, state, last_error, created_at, updated_at)
+               VALUES (2, 'a@Corp.com', 'imap', 'imap', 'password', 'alice', 'Mail.Corp.com', 993, 'tls', 1, 'ok', NULL, 20, 20),
+                      (3, 'b@corp.com', 'imap', 'imap', 'password', NULL, 'mail.corp.com', 993, 'tls', 0, 'error', '连接超时', 30, 30),
+                      (4, 'c@other.net', 'imap', 'imap', 'password', NULL, 'imap.other.net', 143, 'starttls', 0, 'ok', NULL, 40, 40);",
+        )
+        .unwrap();
+        for (account_id, kind, plaintext) in [
+            (1, SecretKind::RefreshToken, "RT"),
+            (1, SecretKind::Password, "ms-pw"),
+            (2, SecretKind::Password, "pw-a"),
+        ] {
+            let sealed = cipher.seal(&secret_context(account_id, kind), plaintext.as_bytes()).unwrap();
+            write_secret(&conn, account_id, kind, &sealed, 1).unwrap();
+        }
+
+        // 升级
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let store = Store {
+            conn: Mutex::new(conn),
+            cipher: Cipher::load_or_create(&key_store).unwrap(),
+        };
+
+        // 账号一个不少，原有字段原样保留
+        let accounts = store.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 4);
+        let ms = &accounts[0];
+        assert_eq!((ms.email.as_str(), ms.provider, ms.channel), ("ms@outlook.com", Provider::Microsoft, Some(Channel::Imap)));
+        assert_eq!(ms.oauth_client_id.as_deref(), Some("cid"));
+        assert_eq!(ms.oauth_token_endpoint.as_deref(), Some("https://example.com/token"));
+        assert_eq!((ms.server_id, ms.group_id, ms.created_at), (None, None, 10));
+        assert_eq!(accounts[1].login_name.as_deref(), Some("alice"));
+        assert_eq!(accounts[2].state, AccountState::Error);
+        assert_eq!(accounts[2].last_error.as_deref(), Some("连接超时"));
+
+        // 凭据没有因为改表而丢失，仍然能解开
+        assert_eq!(store.get_secret(1, SecretKind::RefreshToken).unwrap().as_deref(), Some("RT"));
+        assert_eq!(store.get_secret(1, SecretKind::Password).unwrap().as_deref(), Some("ms-pw"));
+        assert_eq!(store.get_secret(2, SecretKind::Password).unwrap().as_deref(), Some("pw-a"));
+
+        // 两台服务器整理成两个邮局；共用服务器的两个账号指向同一个
+        let servers = store.list_servers().unwrap();
+        assert_eq!(servers.len(), default_providers().unwrap().len() + 2);
+        let corp = servers.iter().find(|s| s.host == "mail.corp.com").unwrap();
+        assert_eq!((corp.name.as_str(), corp.port, corp.security), ("mail.corp.com", 993, ImapSecurity::Tls));
+        // 其中一个账号接受自签名证书，合并后保留这个设置，否则它会连不上
+        assert!(corp.accept_invalid_certs);
+        assert_eq!(corp.domains, vec!["corp.com"]);
+        let other = servers.iter().find(|s| s.host == "imap.other.net").unwrap();
+        assert_eq!((other.name.as_str(), other.port, other.security), ("imap.other.net:143", 143, ImapSecurity::StartTls));
+        assert_eq!(other.domains, vec!["other.net"]);
+
+        assert_eq!(accounts[1].server_id, Some(corp.id));
+        assert_eq!(accounts[2].server_id, Some(corp.id));
+        assert_eq!(accounts[3].server_id, Some(other.id));
+
+        // 升级后的库可以正常继续使用
+        let group = store.create_group("新分组").unwrap();
+        store.set_accounts_group(&[1, 2], Some(group.id)).unwrap();
+        store.insert_account(&NewAccount::password("d@corp.com", corp.id, AccountState::New), &[]).unwrap();
+    }
+
+    #[test]
+    fn 默认邮局按所有别名解析且同时具备加密收发配置() {
+        let store = memory_store();
+        for p in default_providers().unwrap() {
+            assert!(!p.domains.is_empty());
+            for domain in &p.domains {
+                let server = store.find_server_by_domain(domain).unwrap().unwrap();
+                assert_eq!(server.name, p.name);
+                assert_eq!((server.host.as_str(), server.port, server.security), (p.host.as_str(), p.port, p.security));
+                assert_eq!(server.smtp.as_ref(), Some(&p.smtp));
+                assert_ne!(server.security, ImapSecurity::None);
+                assert_ne!(p.smtp.security, ImapSecurity::None);
+                assert!(!server.accept_invalid_certs);
+            }
+        }
+    }
+
+    #[test]
+    fn 第二版升级不会占用已有邮局的名称主机或域名() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO mail_servers (id, name, imap_host, imap_port, imap_security, tls_accept_invalid, created_at, updated_at)
+             VALUES (40, '我的邮局', 'Imap.QQ.com.', 1143, 'starttls', 1, 1, 2),
+                    (41, 'GMAIL', 'private.test', 993, 'tls', 0, 1, 2);
+             INSERT INTO mail_server_domains VALUES ('163.com', 40), ('corp.test', 41);",
+        ).unwrap();
+        let store = Store::init(conn, Cipher::load_or_create(&MemoryKeyStore::default()).unwrap()).unwrap();
+
+        // QQ 主机、Gmail 名称、网易域名各有冲突，三份模板均跳过；其他模板正常装入。
+        let old = store.find_server_by_domain("163.com").unwrap().unwrap();
+        assert_eq!((old.id, &*old.host, old.port, old.security), (40, "Imap.QQ.com.", 1143, ImapSecurity::StartTls));
+        assert!(old.accept_invalid_certs);
+        assert_eq!(old.smtp, None);
+        assert_eq!(store.get_server(41).unwrap().domains, ["corp.test"]);
+        assert!(store.find_server_by_domain("qq.com").unwrap().is_none());
+        assert!(store.find_server_by_domain("gmail.com").unwrap().is_none());
+        assert!(store.find_server_by_domain("icloud.com").unwrap().unwrap().smtp.is_some());
+        assert_eq!(store.list_servers().unwrap().len(), default_providers().unwrap().len() - 3 + 2);
+    }
+
+    fn store_at_v3() -> Store {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+        Store { conn: Mutex::new(conn), cipher: Cipher::load_or_create(&MemoryKeyStore::default()).unwrap() }
+    }
+
+    #[test]
+    fn 第四版只补微软预设且不恢复用户删除的邮局() {
+        let store = store_at_v3();
+        assert_eq!(store.list_servers().unwrap().len(), 7);
+        assert!(store.find_server_by_domain("hotmail.com").unwrap().is_none());
+        let qq = store.find_server_by_domain("qq.com").unwrap().unwrap();
+        store.delete_server(qq.id).unwrap();
+
+        migrate(&mut store.conn(), MIGRATIONS).unwrap();
+        assert!(store.find_server_by_domain("qq.com").unwrap().is_none());
+        let ms = store.find_server_by_domain("Hotmail.COM").unwrap().unwrap();
+        assert_eq!(ms.host, "outlook.office365.com");
+        assert_eq!(store.find_server_by_domain("outlook.com").unwrap().unwrap().id, ms.id);
+        assert_eq!(store.list_servers().unwrap().len(), 7);
+
+        store.delete_server(ms.id).unwrap();
+        migrate(&mut store.conn(), MIGRATIONS).unwrap();
+        assert!(store.find_server_by_domain("hotmail.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn 第四版保留已绑定微软域名的自定义邮局及其账号() {
+        let store = store_at_v3();
+        let custom = store.save_server(&server_input("自定义路由", "mail.example.test", &["hotmail.com"])).unwrap();
+        let account = store.insert_account(
+            &NewAccount::password("a@example.test", custom.id, AccountState::Ok),
+            &[(SecretKind::Password, "test-only")],
+        ).unwrap();
+
+        migrate(&mut store.conn(), MIGRATIONS).unwrap();
+        assert_eq!(store.find_server_by_domain("hotmail.com").unwrap(), Some(custom.clone()));
+        assert!(store.find_server_by_domain("outlook.com").unwrap().is_none());
+        assert_eq!(store.get_account(account).unwrap().server_id, Some(custom.id));
+        assert_eq!(store.get_secret(account, SecretKind::Password).unwrap().as_deref(), Some("test-only"));
+    }
+
+    #[test]
+    fn 邮局发信配置和手动删除的预设在磁盘上保留() {
+        let dir = std::env::temp_dir().join(format!("freemail-smtp-{:016x}", getrandom::u64().unwrap()));
+        let keys = MemoryKeyStore::default();
+        let open = || Store::open(&dir.join("freemail.db"), Cipher::load_or_create(&keys).unwrap()).unwrap();
+        let mut input = server_input("自建", "imap.example.test", &["example.test"]);
+        input.smtp = Some(SmtpEndpoint {
+            host: " SMTP.Example.Test ".into(), port: 587, security: ImapSecurity::StartTls,
+        });
+        let saved = {
+            let store = open();
+            store.delete_server(store.find_server_by_domain("icloud.com").unwrap().unwrap().id).unwrap();
+            store.save_server(&input).unwrap()
+        };
+        {
+            let store = open();
+            assert!(store.find_server_by_domain("icloud.com").unwrap().is_none());
+            let actual = store.find_server_by_domain("example.test").unwrap().unwrap();
+            assert_eq!(actual, saved);
+            assert_eq!(actual.smtp.unwrap(), SmtpEndpoint {
+                host: "smtp.example.test".into(), port: 587, security: ImapSecurity::StartTls,
+            });
+            input.id = Some(actual.id);
+            input.smtp = None;
+            store.save_server(&input).unwrap();
+        }
+        assert_eq!(open().get_server(saved.id).unwrap().smtp, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 发信配置不完整或含网址时拒绝且不会留下半条记录() {
+        let store = memory_store();
+        let mut input = server_input("自建", "localhost", &["example.test"]);
+        for (host, port) in [("", 465), ("smtp.example.test", 0), ("smtp://host", 587),
+            ("host:465", 465), ("smtp.example.test/path", 465), ("bad\r\nhost", 465)] {
+            input.smtp = Some(SmtpEndpoint { host: host.into(), port, security: ImapSecurity::Tls });
+            assert!(matches!(store.save_server(&input), Err(Error::Invalid(_))), "{host}:{port}");
+            assert!(store.find_server_by_domain("example.test").unwrap().is_none());
+        }
+        let row = store.find_server_by_domain("gmail.com").unwrap().unwrap();
+        assert!(store.conn().execute("UPDATE mail_servers SET smtp_port = NULL WHERE id = ?1", [row.id]).is_err());
+        assert!(row.smtp.is_some());
+    }
+
+    #[test]
     fn 数据库文件可以关闭后重新打开() {
         let dir = std::env::temp_dir().join(format!("freemail-db-test-{}", std::process::id()));
         let path = dir.join("freemail.db");
@@ -550,12 +1654,11 @@ pub(crate) mod tests {
 
         let id = {
             let store = Store::open(&path, Cipher::load_or_create(&key_store).unwrap()).unwrap();
-            store
-                .insert_account(&imap_account("a@example.com"), &[(SecretKind::Password, "pw")])
-                .unwrap()
+            password_account(&store, "a@example.com").0
         };
         let store = Store::open(&path, Cipher::load_or_create(&key_store).unwrap()).unwrap();
         assert_eq!(store.get_secret(id, SecretKind::Password).unwrap().as_deref(), Some("pw"));
+        assert_eq!(store.list_servers().unwrap().len(), default_providers().unwrap().len() + 1);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }

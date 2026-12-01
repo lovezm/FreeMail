@@ -2,55 +2,135 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, 
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
-import type { AccountDto } from "@/ipc";
-import { useUi } from "@/stores/ui";
-import { AccountMenuItems, ListMenuItems } from "./AccountMenu";
-import { ACCOUNT_ROW_HEIGHT, AccountRow } from "./AccountRow";
+import type { AccountDto, GroupDto } from "@/ipc";
+import { groupKey, useUi } from "@/stores/ui";
+import { AccountMenuItems, GroupMenuItems, ListMenuItems } from "./AccountMenu";
+import { accountRowHeight, AccountRow } from "./AccountRow";
+import { GROUP_ROW_HEIGHT, GroupHeaderRow } from "./GroupHeaderRow";
 
 interface AccountListProps {
-  /** 经过搜索与筛选后要显示的账号，顺序即显示顺序 */
+  /** 经过搜索与筛选后要显示的账号 */
   accounts: AccountDto[];
   /** 全部账号，用来还原选择集对应的账号对象 */
   allAccounts: AccountDto[];
+  groups: GroupDto[];
+  /** 搜索或筛选中：展示匹配账号，临时展开，不写入平时的折叠偏好。 */
+  filtering: boolean;
 }
 
+/** 列表里的一行：组头，或者一个账号 */
+type ListRow =
+  | { kind: "group"; key: string; group: GroupDto | null; count: number; collapsed: boolean }
+  | { kind: "account"; key: string; account: AccountDto };
+
+/** 右键点在了哪里，决定菜单显示哪一组内容 */
+type MenuTarget = { kind: "blank" } | { kind: "accounts" } | { kind: "group"; group: GroupDto | null };
+
 /**
- * 账号列表：虚拟滚动，只渲染视口附近的行，几百上千个账号也保持流畅。
+ * 账号列表：按分组折叠展示。虚拟滚动把组头和账号都当作行，只渲染视口附近的行，
+ * 几百上千个账号也保持流畅。
  * 选择方式：单击单选；Cmd/Ctrl 点选；Shift 连选；方向键移动，按住 Shift 扩展；
  * Cmd/Ctrl+A 全选；Esc 收回到单选；Delete（macOS 上为 Cmd+Backspace）删除。
+ * 折叠起来的账号不参与这些操作。
  */
-export function AccountList({ accounts, allAccounts }: AccountListProps) {
+export function AccountList({ accounts, allAccounts, groups, filtering }: AccountListProps) {
   const { t } = useTranslation();
   const selectedIds = useUi((state) => state.selectedIds);
   const revealId = useUi((state) => state.revealId);
+  const savedCollapsed = useUi((state) => state.collapsedGroups);
+  // 查询结果默认展开；只在当前筛选视图里折叠，不覆盖普通视图的折叠偏好。
+  const [filteredCollapsed, setFilteredCollapsed] = useState<string[]>([]);
+  const collapsedGroups = filtering ? filteredCollapsed : savedCollapsed;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   /** 键盘移动的当前位置；与 Shift 连选的起点分开记 */
   const cursorRef = useRef<number | null>(null);
-  /** 这次右键是否点在某一行上，决定菜单显示哪一组内容 */
-  const [menuOnRow, setMenuOnRow] = useState(false);
+  const [menuTarget, setMenuTarget] = useState<MenuTarget>({ kind: "blank" });
 
-  const orderedIds = useMemo(() => accounts.map((account) => account.id), [accounts]);
+  const rows = useMemo<ListRow[]>(() => {
+    const known = new Set(groups.map((group) => group.id));
+    const buckets = new Map<number | null, AccountDto[]>();
+    for (const account of accounts) {
+      // 指向已删除分组的账号按未分组处理
+      const id = account.groupId !== null && known.has(account.groupId) ? account.groupId : null;
+      const bucket = buckets.get(id);
+      if (bucket) bucket.push(account);
+      else buckets.set(id, [account]);
+    }
+    const collapsed = new Set(collapsedGroups);
+    const result: ListRow[] = [];
+    const push = (group: GroupDto | null) => {
+      const members = buckets.get(group?.id ?? null) ?? [];
+      // “未分组”没有账号时不占一行；真实分组只在没有搜索和筛选时才显示空的
+      if (members.length === 0 && (group === null || filtering)) return;
+      const key = groupKey(group?.id ?? null);
+      const isCollapsed = collapsed.has(key);
+      result.push({ kind: "group", key: `h${key}`, group, count: members.length, collapsed: isCollapsed });
+      if (isCollapsed) return;
+      for (const account of members) result.push({ kind: "account", key: `a${account.id}`, account });
+    };
+    for (const group of groups) push(group);
+    push(null);
+    return result;
+  }, [accounts, groups, collapsedGroups, filtering]);
+
+  /** 当前展开可见的账号，按显示顺序；连选、全选、方向键都以它为准 */
+  const orderedIds = useMemo(
+    () => rows.flatMap((row) => (row.kind === "account" ? [row.account.id] : [])),
+    [rows],
+  );
   const orderedIdsRef = useRef(orderedIds);
   orderedIdsRef.current = orderedIds;
 
+  const rowIndexById = useMemo(() => {
+    const map = new Map<number, number>();
+    rows.forEach((row, index) => {
+      if (row.kind === "account") map.set(row.account.id, index);
+    });
+    return map;
+  }, [rows]);
+
   const virtualizer = useVirtualizer({
-    count: accounts.length,
+    count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => ACCOUNT_ROW_HEIGHT,
-    getItemKey: (index) => accounts[index].id,
+    estimateSize: useCallback(
+      (index: number) => {
+        const row = rows[index];
+        return row.kind === "group" ? GROUP_ROW_HEIGHT : accountRowHeight(row.account);
+      },
+      [rows],
+    ),
+    getItemKey: useCallback((index: number) => rows[index].key, [rows]),
     overscan: 12,
   });
 
-  // 新添加或刚登录成功的账号：滚动到它
+  // 折叠分组后清掉不可见的选择，避免对看不见的账号执行快捷操作
+  useEffect(() => {
+    const { selectedIds: current, selectMany } = useUi.getState();
+    if (current.size === 0 || useUi.getState().revealId !== null) return;
+    const visible = new Set(orderedIds);
+    const kept = [...current].filter((id) => visible.has(id));
+    if (kept.length !== current.size) selectMany(kept);
+  }, [orderedIds]);
+
+  // 新添加或刚登录成功的账号：滚动到它；它所在的分组折叠着就先展开
   useEffect(() => {
     if (revealId === null) return;
-    const index = orderedIds.indexOf(revealId);
-    if (index === -1) return;
+    const index = rowIndexById.get(revealId);
+    if (index === undefined) {
+      const account = accounts.find((item) => item.id === revealId);
+      if (account) {
+        const known = groups.some((group) => group.id === account.groupId);
+        const key = groupKey(known ? account.groupId : null);
+        if (!filtering) useUi.getState().setGroupCollapsed(key, false);
+        else setFilteredCollapsed((old) => old.includes(key) ? old.filter((item) => item !== key) : old);
+      }
+      return;
+    }
     virtualizer.scrollToIndex(index, { align: "center" });
     cursorRef.current = revealId;
     useUi.getState().clearReveal();
-  }, [revealId, orderedIds, virtualizer]);
+  }, [revealId, rowIndexById, accounts, groups, filtering, virtualizer]);
 
   const handleClick = useCallback((event: MouseEvent, account: AccountDto) => {
     const ui = useUi.getState();
@@ -67,7 +147,18 @@ export function AccountList({ accounts, allAccounts }: AccountListProps) {
       ui.selectOnly(account.id);
       cursorRef.current = account.id;
     }
-    setMenuOnRow(true);
+    setMenuTarget({ kind: "accounts" });
+  }, []);
+
+  const handleGroupToggle = useCallback((group: GroupDto | null) => {
+    const ui = useUi.getState();
+    const key = groupKey(group?.id ?? null);
+    if (!filtering) ui.setGroupCollapsed(key, !ui.collapsedGroups.includes(key));
+    else setFilteredCollapsed((old) => old.includes(key) ? old.filter((item) => item !== key) : [...old, key]);
+  }, [filtering]);
+
+  const handleGroupContextMenu = useCallback((group: GroupDto | null) => {
+    setMenuTarget({ kind: "group", group });
   }, []);
 
   const selectAll = useCallback(() => {
@@ -75,8 +166,16 @@ export function AccountList({ accounts, allAccounts }: AccountListProps) {
   }, []);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const ui = useUi.getState();
     const mod = event.metaKey || event.ctrlKey;
+    if (mod && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      scrollRef.current?.focus({ preventScroll: true });
+      selectAll();
+      return;
+    }
+    // 组头保留按钮本身的回车和空格；删除快捷键只针对账号列表。
+    if ((event.target as HTMLElement).closest("[data-group-header]") && event.key !== "Escape") return;
+    const ui = useUi.getState();
 
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -94,13 +193,8 @@ export function AccountList({ accounts, allAccounts }: AccountListProps) {
       cursorRef.current = nextId;
       if (event.shiftKey) ui.selectRange(orderedIds, nextId);
       else ui.selectOnly(nextId);
-      virtualizer.scrollToIndex(nextIndex, { align: "auto" });
-      return;
-    }
-
-    if (mod && event.key.toLowerCase() === "a") {
-      event.preventDefault();
-      selectAll();
+      const rowIndex = rowIndexById.get(nextId);
+      if (rowIndex !== undefined) virtualizer.scrollToIndex(rowIndex, { align: "auto" });
       return;
     }
 
@@ -114,13 +208,13 @@ export function AccountList({ accounts, allAccounts }: AccountListProps) {
 
     if ((event.key === "Delete" || (event.key === "Backspace" && mod)) && ui.selectedIds.size > 0) {
       event.preventDefault();
-      ui.requestRemove([...ui.selectedIds]);
+      ui.requestRemove([...ui.selectedIds].filter((id) => rowIndexById.has(id)));
     }
   };
 
   const targets = useMemo(
-    () => allAccounts.filter((account) => selectedIds.has(account.id)),
-    [allAccounts, selectedIds],
+    () => allAccounts.filter((account) => selectedIds.has(account.id) && rowIndexById.has(account.id)),
+    [allAccounts, selectedIds, rowIndexById],
   );
 
   return (
@@ -134,18 +228,35 @@ export function AccountList({ accounts, allAccounts }: AccountListProps) {
           tabIndex={0}
           onKeyDown={handleKeyDown}
           onContextMenu={(event) => {
-            if (!(event.target as HTMLElement).closest("[role=option]")) setMenuOnRow(false);
+            const element = event.target as HTMLElement;
+            if (!element.closest("[role=option]") && !element.closest("[data-group-header]")) {
+              setMenuTarget({ kind: "blank" });
+            }
           }}
           className="scroll-thin min-h-0 flex-1 overflow-y-auto px-2 pb-2 outline-none"
         >
           <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
             {virtualizer.getVirtualItems().map((item) => {
-              const account = accounts[item.index];
+              const row = rows[item.index];
+              if (row.kind === "group") {
+                return (
+                  <GroupHeaderRow
+                    key={item.key}
+                    group={row.group}
+                    label={row.group?.name ?? t("groups.ungrouped")}
+                    count={row.count}
+                    collapsed={row.collapsed}
+                    start={item.start}
+                    onToggle={handleGroupToggle}
+                    onContextMenu={handleGroupContextMenu}
+                  />
+                );
+              }
               return (
                 <AccountRow
                   key={item.key}
-                  account={account}
-                  selected={selectedIds.has(account.id)}
+                  account={row.account}
+                  selected={selectedIds.has(row.account.id)}
                   onClick={handleClick}
                   onContextMenu={handleRowContextMenu}
                   start={item.start}
@@ -156,8 +267,10 @@ export function AccountList({ accounts, allAccounts }: AccountListProps) {
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent className="min-w-52">
-        {menuOnRow && targets.length > 0 ? (
-          <AccountMenuItems targets={targets} />
+        {menuTarget.kind === "accounts" && targets.length > 0 ? (
+          <AccountMenuItems targets={targets} groups={groups} />
+        ) : menuTarget.kind === "group" ? (
+          <GroupMenuItems group={menuTarget.group} />
         ) : (
           <ListMenuItems onSelectAll={selectAll} canSelectAll={orderedIds.length > 0} />
         )}

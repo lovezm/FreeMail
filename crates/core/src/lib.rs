@@ -2,13 +2,20 @@
 
 pub mod auth;
 pub mod error;
+pub mod export;
 pub mod http;
+pub mod graph;
+pub mod mail_images;
+pub mod local_translate;
+pub mod netroute;
+pub mod receive;
 pub mod imap;
 pub mod import;
 pub mod model;
 pub mod probe;
 pub mod secrets;
 pub mod service;
+pub mod smtp;
 pub mod store;
 
 pub use error::{Error, Result};

@@ -2,16 +2,28 @@
 // 不直接引用 @tauri-apps/*，这样在普通浏览器里可以换成模拟实现。
 
 import type {
+  AppleMailAlias,
   AccountDto,
+  AccountEdit,
+  AccountSecrets,
+  AccountUpdateResult,
   ConnTestReport,
+  ExportSaveResult,
+  ExportText,
+  GroupDto,
   ImapConfigInput,
   ImapPreset,
+  ImportOptions,
   ImportPreview,
   ImportRunResult,
+  MailScope, MailFolder, ReceiveFolders, OutgoingMail, MailContent, MailPage, ReceiveJob, ReceiveSettings,
   MsLoginFinishedEvent,
   MsLoginStartOptions,
   ProbeFinishedEvent,
   ProbeProgressEvent,
+  ServerDto,
+  ServerInput,
+  ServerSaveResult,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -19,24 +31,82 @@ export type Unlisten = () => void;
 export interface ApiEvents {
   /** 账号列表有增删改，收到后应重新拉取列表 */
   "accounts://changed": null;
+  /** 分组有增删改 */
+  "groups://changed": null;
+  /** 邮局有增删改，或者各邮局的使用数量变了 */
+  "servers://changed": null;
   "probe://progress": ProbeProgressEvent;
   "probe://finished": ProbeFinishedEvent;
   "auth://ms-finished": MsLoginFinishedEvent;
 }
 
 export interface Api {
+  appleAliasList(): Promise<AppleMailAlias[]>;
+  appleAliasSave(address: string, accountId: number): Promise<void>;
+  appleAliasRemove(address: string): Promise<void>;
+
+  receiveStart(scope: MailScope, folders: ReceiveFolders): Promise<ReceiveJob>;
+  receiveStatus(): Promise<ReceiveJob | null>;
+  receiveSettings(): Promise<ReceiveSettings>;
+  receiveSettingsSave(settings: ReceiveSettings): Promise<ReceiveSettings>;
+  mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number): Promise<MailPage>;
+  mailSend(draft: OutgoingMail): Promise<void>;
+  mailContent(id: number): Promise<MailContent>;
+  mailImage(url: string, publicDns?: boolean): Promise<string>;
+  mailTranslate(id: number): Promise<string>;
+  mailTranslateLocal(id: number): Promise<string>;
+  mailTranslationSettings(): Promise<void>;
+  mailCopyLink(url: string): Promise<void>;
+  mailOpenLink(url: string): Promise<void>;
+  mailDeleteLocal(id: number): Promise<void>;
+  mailPurge(id: number): Promise<void>;
+  mailBody(id: number): Promise<string>;
+
+  // ---------- 账号 ----------
   accountList(): Promise<AccountDto[]>;
   accountRemove(ids: number[]): Promise<void>;
   /** 重新探测通道，返回任务号，进度走 probe:// 事件 */
   accountReprobe(ids: number[]): Promise<{ jobId: string }>;
+  /** 编辑账号。改动需要重新验证登录时，结果里带着随即启动的探测任务号 */
+  accountUpdate(id: number, edit: AccountEdit): Promise<AccountUpdateResult>;
+  /** 取账号凭据的明文。只在用户点击查看或复制时调用 */
+  accountSecrets(id: number): Promise<AccountSecrets>;
+  /** 把一批账号移到某个分组；groupId 为 null 表示移出分组 */
+  accountSetGroup(ids: number[], groupId: number | null): Promise<void>;
+  /** 仅修改备注，null 表示清空；任一账号不存在时整批不变。 */
+  accountSetNote(ids: number[], note: string | null): Promise<number>;
+  /** 导出账号文本，用于复制到剪贴板。ids 为 null 表示全部账号 */
+  accountExport(ids: number[] | null): Promise<ExportText>;
+  /** 导出到文件：后端弹出系统的保存对话框并写入。ids 为 null 表示全部账号 */
+  accountExportSave(ids: number[] | null): Promise<ExportSaveResult>;
 
-  importPreview(text: string): Promise<ImportPreview>;
-  importRun(text: string): Promise<ImportRunResult>;
+  // ---------- 分组 ----------
+  groupList(): Promise<GroupDto[]>;
+  groupCreate(name: string): Promise<GroupDto>;
+  groupRename(id: number, name: string): Promise<GroupDto>;
+  /** 删除分组。组里的账号不会被删除，只是回到未分组 */
+  groupRemove(id: number): Promise<void>;
 
+  // ---------- 邮局 ----------
+  serverList(): Promise<ServerDto[]>;
+  /** 新建或修改邮局 */
+  serverSave(input: ServerInput): Promise<ServerSaveResult>;
+  /** 删除邮局。还有账号在用时会失败并说明原因 */
+  serverRemove(id: number): Promise<void>;
+  /** 检查一份邮局配置能否连通：只测连接、加密、问候三步，不需要账号 */
+  serverTest(input: ServerInput, protocol?: "imap" | "smtp"): Promise<ConnTestReport>;
+
+  // ---------- 导入 ----------
+  importPreview(text: string, options?: ImportOptions): Promise<ImportPreview>;
+  importRun(text: string, options?: ImportOptions): Promise<ImportRunResult>;
+
+  // ---------- 微软登录 ----------
   /** 打开系统浏览器开始登录，结果走 auth://ms-finished 事件 */
   msLoginStart(options?: MsLoginStartOptions): Promise<{ flowId: string }>;
   msLoginCancel(flowId: string): Promise<void>;
 
+  // ---------- 单个自定义账号 ----------
+  /** 按邮箱域名给出内置的服务器预设（不查已保存的邮局，那个由界面用 serverList 的结果自己匹配） */
   imapPreset(email: string): Promise<ImapPreset | null>;
   imapTest(config: ImapConfigInput): Promise<ConnTestReport>;
   imapAdd(config: ImapConfigInput): Promise<AccountDto>;

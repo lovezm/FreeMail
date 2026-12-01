@@ -9,9 +9,9 @@ export function SidebarEmpty() {
   const openAddDialog = useUi((state) => state.openAddDialog);
 
   const options: { tab: AddAccountTab; icon: ComponentType<{ className?: string }> }[] = [
+    { tab: "imap", icon: Server },
     { tab: "microsoft", icon: KeyRound },
     { tab: "import", icon: Files },
-    { tab: "imap", icon: Server },
   ];
 
   return (

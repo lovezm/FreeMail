@@ -14,6 +14,9 @@ pub enum Error {
     #[error("网络错误：{0}")]
     Network(String),
 
+    #[error("系统将图片域名解析到了代理虚拟地址。可单独选择使用公共 DNS 重试")]
+    ImageDns,
+
     /// 凭据无效：密码错误、令牌失效、没有权限等，需要用户介入
     #[error("{0}")]
     Auth(String),
@@ -44,6 +47,7 @@ impl Error {
             Error::Keyring(_) => "keyring",
             Error::Crypto => "crypto",
             Error::Network(_) => "network",
+            Error::ImageDns => "image_dns",
             Error::Auth(_) => "auth",
             Error::Invalid(_) => "invalid",
             Error::Protocol(_) => "protocol",

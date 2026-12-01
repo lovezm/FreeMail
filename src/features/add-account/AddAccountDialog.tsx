@@ -12,13 +12,13 @@ import { ImportTab } from "./ImportTab";
 import { MsLoginTab } from "./MsLoginTab";
 
 const TABS: { value: AddAccountTab; icon: ComponentType<{ className?: string }> }[] = [
+  { value: "imap", icon: Server },
   { value: "microsoft", icon: KeyRound },
   { value: "import", icon: Files },
-  { value: "imap", icon: Server },
 ];
 
 /**
- * “添加账号”对话框：微软登录 / 批量导入 / 自定义 IMAP 三个标签页。
+ * “添加账号”对话框：邮箱密码 / 微软登录 / 批量导入 三个标签页。
  * 关闭对话框不会中断后台任务（登录、通道探测都在后端进行），
  * 结果会改用提示条和侧栏底部的任务条告知。
  */
@@ -72,13 +72,13 @@ export function AddAccountDialog() {
         >
           <TabsList
             variant="line"
-            className="h-9! w-full shrink-0 justify-start gap-5 rounded-none border-b px-5 py-0"
+            className="h-9! w-full shrink-0 justify-start gap-4 rounded-none border-b px-4 py-0"
           >
             {TABS.map(({ value, icon: Icon }) => (
               <TabsTrigger
                 key={value}
                 value={value}
-                className="h-full flex-none gap-1.5 rounded-none border-0 px-0.5 text-[13px] after:bottom-[-1px]! data-active:after:bg-primary [&_svg]:size-3.5!"
+                className="h-full flex-none gap-1.5 rounded-md border-0 px-1 text-[13px] after:bottom-[-1px]! focus-visible:ring-2 focus-visible:outline-none data-active:after:bg-primary [&_svg]:size-3.5!"
               >
                 <Icon />
                 {t(`add.tabs.${value}`)}

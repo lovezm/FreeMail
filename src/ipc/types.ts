@@ -15,6 +15,12 @@ export type AccountState = "new" | "ok" | "auth_required" | "error";
 
 export type ImapSecurity = "tls" | "starttls" | "none";
 
+/** Apple 隐藏地址只绑定本机收件账号，不是独立登录账号。 */
+export interface AppleMailAlias {
+  address: string;
+  accountId: number;
+}
+
 export interface AccountDto {
   id: number;
   email: string;
@@ -26,12 +32,22 @@ export interface AccountDto {
   /** 正在探测通道（进行中的后台任务），此时 state 还是旧值 */
   probing: boolean;
   lastError: string | null;
+  /** 所属分组；null 表示未分组 */
+  groupId: number | null;
+  /** 备注 */
+  note: string | null;
+  /** IMAP 登录名；null 表示用邮箱地址登录。仅自定义账号有意义 */
+  loginName: string | null;
+  /** 自定义账号所属的邮局；微软账号为 null */
+  serverId: number | null;
+  serverName: string | null;
+  /** 下面三项取自所属邮局，只读 */
   imapHost: string | null;
   imapPort: number | null;
   imapSecurity: ImapSecurity | null;
   /** 微软账号使用的应用标识；null 表示使用 FreeMail 内置应用 */
   clientId: string | null;
-  /** 未读数。收信功能完成前恒为 0 */
+  /** 已缓存收件箱与垃圾箱中的未读数，不含已发送 */
   unread: number;
   /** 毫秒时间戳 */
   createdAt: number;
@@ -45,20 +61,158 @@ export interface AppError {
   message: string;
 }
 
-// ---------- 四段式导入 ----------
+// ---------- 编辑账号、查看凭据、导出 ----------
+
+/**
+ * 编辑账号时提交的内容。分组、备注、登录名、邮局、应用标识是整体替换：传 null 就是清空。
+ * password 和 refreshToken 不传（undefined）表示不改动。
+ */
+export interface AccountEdit {
+  groupId: number | null;
+  note: string | null;
+  /** 仅自定义账号 */
+  loginName: string | null;
+  /** 仅自定义账号，必填 */
+  serverId: number | null;
+  /** 仅微软账号；null 或空串表示使用内置应用 */
+  clientId: string | null;
+  /** 微软账号传空串表示清除保存的密码；自定义账号不能为空 */
+  password?: string;
+  /** 仅微软账号 */
+  refreshToken?: string;
+}
+
+export interface AccountUpdateResult {
+  account: AccountDto;
+  /** 改了凭据、应用标识、登录名或邮局时，后端随即启动的探测任务；否则为 null */
+  jobId: string | null;
+}
+
+/** 账号凭据的明文。只在用户点击"查看"或"复制"时才去取，用完不要长期留在界面状态里。 */
+export interface AccountSecrets {
+  password: string | null;
+  refreshToken: string | null;
+  /** 微软账号实际使用的应用标识（用内置应用时给出内置应用的标识）；自定义账号为 null */
+  clientId: string | null;
+}
+
+export interface ExportSkipped {
+  email: string;
+  reason: string;
+}
+
+/** 导出的文本，用于复制到剪贴板。内容是明文密码和令牌。 */
+export interface ExportText {
+  /** 每行一个账号：微软账号是四段式，自定义账号是二段式 */
+  text: string;
+  exported: number;
+  skipped: ExportSkipped[];
+}
+
+export interface ExportSaveResult {
+  /** 用户在系统的保存对话框里点了取消时为 false，此时其余字段无意义 */
+  saved: boolean;
+  path: string | null;
+  exported: number;
+  skipped: ExportSkipped[];
+}
+
+// ---------- 分组 ----------
+
+export interface GroupDto {
+  id: number;
+  name: string;
+}
+
+// ---------- 邮局 ----------
+
+export interface SmtpEndpoint {
+  host: string;
+  port: number;
+  security: ImapSecurity;
+}
+
+/** 邮局：一份保存下来的服务器配置，外加归它管的域名。 */
+export interface ServerDto {
+  id: number;
+  name: string;
+  host: string;
+  port: number;
+  security: ImapSecurity;
+  /** 接受自签名证书 */
+  acceptInvalidCerts: boolean;
+  /** 归属这个邮局的域名（小写）。导入时按域名自动匹配邮局 */
+  domains: string[];
+  /** 有多少个账号在使用这个邮局；大于 0 时不能删除 */
+  accountCount: number;
+  /** 未设置时是仅收信邮局；不从收信地址猜测发信地址。 */
+  smtp: SmtpEndpoint | null;
+}
+
+export interface ServerInput {
+  smtp?: SmtpEndpoint | null;
+  /** 不传或为 null 表示新建 */
+  id?: number | null;
+  name: string;
+  host: string;
+  port: number;
+  security: ImapSecurity;
+  acceptInvalidCerts: boolean;
+  /** 整体替换。某个域名已归属别的邮局时保存会失败并说明原因 */
+  domains: string[];
+}
+
+export interface ServerSaveResult {
+  server: ServerDto;
+  /** 改了连接参数、需要重新验证使用它的账号时，后端随即启动的探测任务；否则为 null */
+  jobId: string | null;
+}
+
+// ---------- 导入 ----------
+// 同一段文本里可以混用两种格式，每行一个账号：
+//   四段式  邮箱----密码----client_id----refresh_token   微软账号
+//   二段式  邮箱----密码                                 自定义邮局的账号
+
+export interface ImportOptions {
+  /**
+   * 手动指定邮局：所有二段式的行都用它。
+   * 不传或为 null 时按邮箱域名自动匹配已保存的邮局，其次匹配内置预设。
+   */
+  serverId?: number | null;
+  /** 导入到哪个分组；不传或为 null 表示不分组 */
+  groupId?: number | null;
+}
 
 export interface ImportInvalidLine {
   lineNo: number;
   reason: string;
-  /** 该行开头的一小段，已隐去令牌 */
+  /** 该行开头的一小段，已隐去密码和令牌 */
   preview: string;
+}
+
+export interface ImportServerCount {
+  /** null 表示这是内置预设（如 imap.qq.com），还没保存成邮局，导入时会自动保存 */
+  serverId: number | null;
+  name: string;
+  count: number;
+}
+
+export interface ImportDomainCount {
+  domain: string;
+  count: number;
 }
 
 export interface ImportPreview {
   /** 非空行总数 */
   total: number;
-  /** 格式正确、可以导入的行数（已去掉文本内重复和库里已有的） */
+  /** 将被导入的账号数：微软账号加上匹配到邮局的二段式账号 */
   valid: number;
+  /** 其中微软账号的数量 */
+  microsoft: number;
+  /** 二段式账号将分别使用哪些邮局 */
+  servers: ImportServerCount[];
+  /** 找不到邮局的域名。这些行不会被导入，除非手动指定邮局或先去添加邮局 */
+  unmatched: ImportDomainCount[];
   invalid: ImportInvalidLine[];
   /** 文本内部重复的邮箱数 */
   duplicates: number;
@@ -73,6 +227,8 @@ export interface ImportRunResult {
   added: number[];
   skippedExisting: number;
   invalid: number;
+  /** 因为找不到邮局而没有导入的账号数 */
+  unmatched: number;
   /** 随后自动启动的通道探测任务；没有新增账号时为 null */
   jobId: string | null;
 }
@@ -117,7 +273,7 @@ export interface MsLoginFinishedEvent {
   error: string | null;
 }
 
-// ---------- 自定义 IMAP ----------
+// ---------- 单个自定义账号 ----------
 
 export interface ImapPreset {
   host: string;
@@ -129,14 +285,17 @@ export interface ImapPreset {
 
 export interface ImapConfigInput {
   email: string;
-  /** 登录名，留空则使用邮箱地址 */
-  loginName: string | null;
   password: string;
-  host: string;
-  port: number;
-  security: ImapSecurity;
-  /** 接受自签名证书 */
-  acceptInvalidCerts: boolean;
+  /** 登录名默认用邮箱地址。 */
+  loginName?: string | null;
+  /** 手动指定或界面已匹配的邮局；优先于域名与手填配置，跨域也可复用。 */
+  serverId?: number | null;
+  groupId?: number | null;
+  /** 无 serverId 和 host 时，只在已保存的邮局中匹配域名，不猜测服务器。 */
+  host?: string;
+  port?: number;
+  security?: ImapSecurity;
+  acceptInvalidCerts?: boolean;
 }
 
 export type ConnTestStepName = "connect" | "tls" | "greeting" | "login" | "list";
@@ -157,3 +316,37 @@ export interface ConnTestReport {
   /** 成功时服务器上的文件夹名 */
   folders: string[];
 }
+
+/** 由后端按当前分组成员解析范围；未分组与全部账号是两个独立范围。 */
+export type MailScope = { kind: "all" } | { kind: "accounts"; ids: number[] } | { kind: "group"; groupId: number | null };
+export type MailKind = "inbox" | "junk" | "sent";
+export type MailFolder = "all" | MailKind;
+export type ReceiveFolders = "incoming" | "sent";
+export interface OutgoingMail { accountId: number; expectedFrom: string; to: string; subject: string; body: string }
+export interface ReceiveSettings {
+  concurrency: number;
+  proxyUrl: string | null;
+}
+export interface ReceiveJob {
+  id: string;
+  total: number;
+  done: number;
+  failed: number;
+  messages: number;
+  running: boolean;
+  errors: { accountId: number; email: string; message: string }[];
+}
+export interface MailRow {
+  id: number;
+  accountId: number;
+  email: string;
+  folder: string;
+  kind: MailKind;
+  subject: string;
+  sender: string;
+  receivedAt: number;
+  seen: boolean;
+}
+export interface InlineMailImage { cid: string; dataUrl: string }
+export interface MailContent { inlineImages?: InlineMailImage[]; text: string; html: string | null; complete: boolean; legacy: boolean }
+export interface MailPage { items: MailRow[]; total: number }

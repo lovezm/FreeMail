@@ -36,6 +36,10 @@ pub enum Resource {
     Outlook,
     /// graph.microsoft.com
     Graph,
+    SmtpSend,
+    GraphSend,
+    /// 移动邮件需要明确的读写权限，不复用只读的 Graph 缓存。
+    GraphWrite,
 }
 
 impl Resource {
@@ -44,6 +48,9 @@ impl Resource {
     pub fn scope_candidates(self) -> Vec<Option<String>> {
         let with_offline = |scope: &str| Some(format!("{scope} {SCOPE_OFFLINE}"));
         match self {
+            Resource::SmtpSend => vec![with_offline(SCOPE_SMTP), None],
+            Resource::GraphSend => vec![with_offline(SCOPE_GRAPH_MAIL_SEND), None],
+            Resource::GraphWrite => vec![with_offline(SCOPE_GRAPH_MAIL_READWRITE), None],
             Resource::Outlook => vec![with_offline(SCOPE_IMAP), None],
             Resource::Graph => vec![
                 with_offline(SCOPE_GRAPH_MAIL_READWRITE),
@@ -58,9 +65,12 @@ impl Resource {
     pub fn is_granted_by(self, scope: &str) -> bool {
         let scope = scope.to_ascii_lowercase();
         match self {
+            Resource::SmtpSend => scope.split_whitespace().any(|s| s == "smtp.send" || s == "https://outlook.office.com/smtp.send"),
+            Resource::GraphSend => scope.split_whitespace().any(|s| s == "mail.send" || s == "https://graph.microsoft.com/mail.send"),
+            Resource::GraphWrite => scope.split_whitespace().any(|s| s == "mail.readwrite" || s == "https://graph.microsoft.com/mail.readwrite"),
             Resource::Outlook => scope.contains("imap.accessasuser.all"),
             Resource::Graph => {
-                scope.contains("mail.read") || scope.contains("graph.microsoft.com")
+                scope.split_whitespace().any(|s| matches!(s.strip_prefix("https://graph.microsoft.com/").unwrap_or(s), "mail.read" | "mail.readwrite"))
             }
         }
     }
@@ -68,6 +78,9 @@ impl Resource {
     pub fn label(self) -> &'static str {
         match self {
             Resource::Outlook => "IMAP",
+            Resource::SmtpSend => "SMTP.Send",
+            Resource::GraphSend => "Mail.Send",
+            Resource::GraphWrite => "Mail.ReadWrite",
             Resource::Graph => "Graph",
         }
     }
@@ -487,6 +500,10 @@ mod tests {
         ));
         assert!(!Resource::Outlook.is_granted_by("https://graph.microsoft.com/Mail.Read"));
         assert!(Resource::Graph.is_granted_by("Mail.ReadWrite Mail.Send"));
+        assert!(Resource::GraphWrite.is_granted_by("Mail.ReadWrite Mail.Send"));
+        assert!(Resource::GraphWrite.is_granted_by(SCOPE_GRAPH_MAIL_READWRITE));
+        assert!(!Resource::GraphWrite.is_granted_by("Mail.Read Mail.Send"));
+        assert!(!Resource::GraphWrite.is_granted_by("https://example.invalid/Mail.ReadWrite"));
         assert!(!Resource::Graph.is_granted_by("https://outlook.office.com/IMAP.AccessAsUser.All"));
     }
 }

@@ -50,3 +50,20 @@ export async function copyEmails(accounts: AccountDto[]): Promise<void> {
     showError(error, i18n.t("accounts.copyFailed"));
   }
 }
+
+/** 把一批账号移到某个分组；groupId 为 null 表示移出分组。groupName 只用于提示文字。 */
+export async function moveToGroup(ids: number[], groupId: number | null, groupName?: string): Promise<boolean> {
+  if (ids.length === 0) return false;
+  try {
+    await api.accountSetGroup(ids, groupId);
+    toast.success(
+      groupId === null
+        ? i18n.t("groups.movedOut", { count: ids.length })
+        : i18n.t("groups.moved", { count: ids.length, name: groupName ?? "" }),
+    );
+    return true;
+  } catch (error) {
+    showError(error, i18n.t("groups.moveFailed"));
+    return false;
+  }
+}

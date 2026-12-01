@@ -12,7 +12,7 @@ use crate::auth::microsoft::{
     TokenFailureKind, TokenSet,
 };
 use crate::http::HttpClient;
-use crate::model::SecretKind;
+use crate::model::{Account, SecretKind};
 use crate::store::Store;
 
 /// 访问令牌剩余有效期少于这个值就提前刷新。
@@ -66,32 +66,12 @@ impl TokenManager {
             .ok_or_else(|| {
                 TokenFailure::new(TokenFailureKind::Grant, "这个账号没有保存刷新令牌，需要重新授权")
             })?;
-        let client_id = account.oauth_client_id.as_deref().unwrap_or(BUILTIN_CLIENT_ID);
-
-        let (tokens, endpoint) = self
-            .refresh_any(
-                client_id,
-                &refresh_token,
-                resource,
-                account.oauth_token_endpoint.as_deref(),
-            )
-            .await?;
-
-        // 先把轮换出来的新刷新令牌存好，再把访问令牌交出去。
-        // 顺序反过来的话，一旦中途崩溃，手里就只剩一个可能已被作废的旧令牌。
-        if let Some(rotated) = tokens.refresh_token.as_deref()
-            && rotated != refresh_token
-        {
-            self.store
-                .put_secret(account_id, SecretKind::RefreshToken, rotated)
-                .map_err(internal)?;
+        let tokens = self.refresh_any(&account, refresh_token, resource).await?;
+        // forget 与发布缓存以相同顺序持锁；旧刷新不能重新填入刚失效的缓存。
+        let locks = self.locks.lock().unwrap();
+        if !locks.get(&account_id).is_some_and(|current|Arc::ptr_eq(current,&lock)) {
+            return Err(TokenFailure::new(TokenFailureKind::Other,"账号授权已变更，请重新操作"));
         }
-        if account.oauth_token_endpoint.as_deref() != Some(endpoint) {
-            self.store
-                .set_token_endpoint(account_id, endpoint)
-                .map_err(internal)?;
-        }
-
         self.cache.lock().unwrap().insert(
             (account_id, resource),
             Cached {
@@ -109,8 +89,9 @@ impl TokenManager {
 
     /// 账号被删除或重新登录后，清掉它的全部缓存。
     pub fn forget(&self, account_id: i64) {
+        let mut locks = self.locks.lock().unwrap();
+        locks.remove(&account_id);
         self.cache.lock().unwrap().retain(|(id, _), _| *id != account_id);
-        self.locks.lock().unwrap().remove(&account_id);
     }
 
     fn cached(&self, account_id: i64, resource: Resource) -> Option<String> {
@@ -131,27 +112,35 @@ impl TokenManager {
     /// 依次尝试各端点、各权限范围，返回第一个成功的结果和它所用的端点。
     async fn refresh_any(
         &self,
-        client_id: &str,
-        refresh_token: &str,
+        account: &Account,
+        mut refresh_token: String,
         resource: Resource,
-        remembered_endpoint: Option<&str>,
-    ) -> Result<(TokenSet, &'static str), TokenFailure> {
+    ) -> Result<TokenSet, TokenFailure> {
+        let client_id=account.oauth_client_id.as_deref().unwrap_or(BUILTIN_CLIENT_ID);
         let mut worst: Option<TokenFailure> = None;
 
-        for endpoint in endpoint_order(remembered_endpoint) {
+        for endpoint in endpoint_order(account.oauth_token_endpoint.as_deref()) {
             for scope in resource.scope_candidates() {
                 let attempt = microsoft::refresh(
                     self.http.as_ref(),
                     endpoint,
                     client_id,
-                    refresh_token,
+                    &refresh_token,
                     scope.as_deref(),
-                )
-                .await
-                .and_then(|tokens| ensure_granted(tokens, resource));
+                ).await;
+                // 即使授权不足，服务端成功刷新时仍可能轮换 refresh_token。
+                // 先持久化并携带新值进入下一次尝试，绝不覆盖途中人工更换的凭据。
+                let attempt = match attempt {
+                    Ok(tokens) => {
+                        self.store.commit_refresh(account, &refresh_token, tokens.refresh_token.as_deref(), endpoint).map_err(internal)?;
+                        if let Some(new) = &tokens.refresh_token { refresh_token.clone_from(new); }
+                        ensure_granted(tokens,resource)
+                    }
+                    Err(err) => Err(err),
+                };
 
                 let failure = match attempt {
-                    Ok(tokens) => return Ok((tokens, endpoint)),
+                    Ok(tokens) => return Ok(tokens),
                     Err(failure) => failure,
                 };
                 let kind = failure.kind;
@@ -167,7 +156,13 @@ impl TokenManager {
                 }
             }
         }
-        Err(worst.expect("至少尝试过一次"))
+        let mut failure = worst.expect("至少尝试过一次");
+        if resource == Resource::GraphWrite
+            && matches!(failure.kind, TokenFailureKind::Grant | TokenFailureKind::Scope)
+        {
+            failure.message = format!("{}；更改服务器上的邮件需要重新授权 Mail.ReadWrite", failure.message);
+        }
+        Err(failure)
     }
 }
 
@@ -319,6 +314,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 发信换令牌权限不足时仍保存轮换值用于下一次尝试() {
+        let (store,http,manager,id)=setup(None, |call| match &call.form["refresh_token"][..] {
+            "RT1" => json(200,r#"{"access_token":"read-only","refresh_token":"RT2","scope":"Mail.Read"}"#),
+            "RT2" => json(200,r#"{"access_token":"can-send","scope":"Mail.Send"}"#),
+            _=>unreachable!()
+        });
+        assert_eq!(manager.access_token(id,Resource::GraphSend).await.unwrap(),"can-send");
+        assert_eq!(store.get_secret(id,SecretKind::RefreshToken).unwrap().as_deref(),Some("RT2"));
+        assert_eq!(http.calls().len(),2);
+    }
+
+    #[tokio::test]
+    async fn 网络等待中重新授权不会被旧刷新覆盖也不产生缓存() {
+        let store=Arc::new(memory_store());
+        let id=store.insert_account(&NewAccount::microsoft("a@example.test",None),&[(SecretKind::RefreshToken,"old")]).unwrap();
+        let db=store.clone();
+        let http=Arc::new(FakeHttp::new(move|call| {
+            if call.form["refresh_token"]=="old" {
+                db.put_secret(id,SecretKind::RefreshToken,"manually-updated")?;
+                return json(200,OK_IMAP);
+            }
+            assert_eq!(call.form["refresh_token"],"manually-updated");
+            json(200,r#"{"access_token":"new","scope":"Mail.Send"}"#)
+        }));
+        let manager=TokenManager::new(store.clone(),http.clone());
+        assert!(manager.access_token(id,Resource::GraphSend).await.is_err());
+        assert_eq!(store.get_secret(id,SecretKind::RefreshToken).unwrap().as_deref(),Some("manually-updated"));
+        assert_eq!(manager.access_token(id,Resource::GraphSend).await.unwrap(),"new");
+        assert_eq!(http.calls().len(),2);
+    }
+
+    #[tokio::test]
     async fn 权限不足时换下一个权限范围() {
         let (_, http, manager, id) = setup(None, |call| {
             match call.form.get("scope").map(String::as_str) {
@@ -332,6 +359,19 @@ mod tests {
         });
         assert_eq!(manager.access_token(id, Resource::Graph).await.unwrap(), "GT");
         assert_eq!(http.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn 只读缓存不用于移动且读写授权失败有明确提示() {
+        let (_, http, manager, id) = setup(Some("test-client"), |_| {
+            json(200, r#"{"access_token":"read-only","scope":"Mail.Read"}"#)
+        });
+        assert_eq!(manager.access_token(id, Resource::Graph).await.unwrap(), "read-only");
+        let failure = manager.access_token(id, Resource::GraphWrite).await.unwrap_err();
+        assert_eq!(failure.kind, TokenFailureKind::Scope);
+        assert!(failure.message.contains("重新授权 Mail.ReadWrite"));
+        assert!(http.calls().len() > 1);
+        assert_eq!(manager.access_token(id, Resource::Graph).await.unwrap(), "read-only");
     }
 
     #[tokio::test]

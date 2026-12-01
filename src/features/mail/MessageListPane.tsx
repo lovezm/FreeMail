@@ -1,305 +1,260 @@
-import { useMemo, type ReactNode } from "react";
-import {
-  CircleDashed,
-  Inbox,
-  KeyRound,
-  Layers,
-  LogIn,
-  MailCheck,
-  Plus,
-  RefreshCw,
-  Trash2,
-  TriangleAlert,
-  Waypoints,
-} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronLeft, ChevronRight, Download, Forward, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { PaneHeader } from "@/components/app/PaneHeader";
 import { Button } from "@/components/ui/button";
-import { reloginAccount, reprobeAccounts, switchAccountToGraph } from "@/features/accounts/actions";
-import { securityLabel } from "@/features/accounts/describe";
+import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
+import { emptyMailSelection, mailMenuSnapshot, pickMail, pruneMailSelection } from "./mailSelection";
+import { PaneHeader } from "@/components/app/PaneHeader";
 import { StatusDot } from "@/features/accounts/StatusDot";
-import { useAccounts } from "@/hooks/useAccounts";
-import type { AccountDto } from "@/ipc";
-import { canRelogin, canSwitchToGraph, groupOf, statusOf } from "@/lib/account";
+import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
+import { useGroups } from "@/hooks/useGroups";
+import { api, type AccountDto, type MailFolder, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
+import { accountLabel, statusOf } from "@/lib/account";
+import { cn } from "@/lib/utils";
+import { errorMessage } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
+import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
+import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
+import { useJobStatus, useMailScope, useReader, useStartReceive } from "./useMailbox";
 
 const NO_ACCOUNTS: AccountDto[] = [];
+const NO_MAIL: MailRow[] = [];
+const PAGE_SIZE = 50;
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
 
-/**
- * 中栏：邮件列表。
- * 这一期只有空状态，但会根据侧栏的选择给出对应的说明和操作。
- * 下一期接入时：标题栏保留，下面标了“列表区”的容器换成虚拟滚动的邮件列表；
- * 显示范围看 useUi 的 scope（"all" 或账号 id）。
- */
+/** 标题按当前范围切换，但任务指示始终跟踪全局的后台任务。 */
 export function MessageListPane() {
   const { t } = useTranslation();
-  const { data, isPending } = useAccounts();
-  const accounts = data ?? NO_ACCOUNTS;
-  const scope = useUi((state) => state.scope);
-  const selectedIds = useUi((state) => state.selectedIds);
+  const accountQuery = useAccounts();
+  const groups = useGroups().data;
+  const scope = useMailScope();
+  const folder = useReader((s) => s.folder);
+  const setFolder = useReader((s) => s.setFolder);
+  const accounts = accountQuery.data ?? NO_ACCOUNTS;
+  const members = useMemo(() => {
+    if (scope.kind === "all") return accounts;
+    if (scope.kind === "group") return accounts.filter((a) => a.groupId === scope.groupId);
+    const ids = new Set(scope.ids);
+    return accounts.filter((a) => ids.has(a.id));
+  }, [accounts, scope]);
+  const single = scope.kind === "accounts" && members.length === 1 ? members[0] : null;
+  const title = scope.kind === "group" ? (groups?.find((g) => g.id === scope.groupId)?.name ?? t("groups.ungrouped"))
+    : scope.kind === "accounts" ? (single ? accountLabel(single) : t("list.multiTitle", { count: members.length })) : t("accounts.allInboxes");
 
-  const selected = useMemo(
-    () => (selectedIds.size > 1 ? accounts.filter((account) => selectedIds.has(account.id)) : NO_ACCOUNTS),
-    [accounts, selectedIds],
-  );
-  const multi = selected.length > 1;
-  const account = !multi && scope !== "all" ? (accounts.find((item) => item.id === scope) ?? null) : null;
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const status = useJobStatus();
+  const { pending, start } = useStartReceive();
+  const job = status.data;
+  const qc = useQueryClient();
+  const completedId = job && !job.running ? job.id : null;
+  // 大批次未结束时，已落盘的分页也可先读。不在每封邮件写入时反复查询数据库。
+  const lastPreview = useRef({ id: "", when: 0, messages: 0 });
+  useEffect(() => {
+    if (!job?.running || !job.messages) return;
+    const previous = lastPreview.current;
+    const now = Date.now();
+    if (previous.id === job.id && (previous.messages === job.messages || now - previous.when < 2000)) return;
+    lastPreview.current = { id: job.id, messages: job.messages, when: now };
+    void qc.invalidateQueries({ queryKey: ["mail-list"], refetchType: "active" });
+  }, [job, qc]);
+  useEffect(() => {
+    if (!completedId) return;
+    void qc.invalidateQueries({ queryKey: ["mail-list"] });
+    void qc.invalidateQueries({ queryKey: ["mail-content"] });
+    void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
+  }, [completedId, qc]);
 
-  let title: ReactNode;
-  let meta: ReactNode = null;
-  let body: ReactNode;
-
-  if (multi) {
-    title = t("list.multiTitle", { count: selected.length });
-    body = <MultiSelectionState accounts={selected} />;
-  } else if (account) {
-    title = <span className="font-mono text-[12.5px] font-medium tracking-[-0.01em]">{account.email}</span>;
-    meta = (
-      <span className="flex items-center gap-1.5">
-        <StatusDot kind={statusOf(account)} />
-        {t(`status.${statusOf(account)}`)}
+  return <div className="flex h-full min-h-0 flex-col">
+    <PaneHeader className="border-b px-3">
+      <h1 data-tauri-drag-region title={title} className="min-w-0 flex-1 truncate text-[13px] font-semibold">{title}</h1>
+      <Button ref={settingsButton} variant="ghost" size="icon-sm" aria-label={t("mail.settings")} title={t("mail.settings")} aria-haspopup="dialog"
+        onClick={() => setSettingsOpen(true)}><Settings2 /></Button>
+    </PaneHeader>
+    <div className="flex min-w-0 shrink-0 items-center justify-between gap-2 border-b px-3 py-2">
+      <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
+        {single ? <><StatusDot kind={statusOf(single)} />{t("status." + statusOf(single))}</> : t("list.accountCount", { count: members.length })}
       </span>
-    );
-    body = <AccountState key={`${account.id}-${statusOf(account)}`} account={account} />;
-  } else {
-    title = t("accounts.allInboxes");
-    meta = isPending ? null : t("list.accountCount", { count: accounts.length });
-    body = isPending ? null : <AllInboxesState hasAccounts={accounts.length > 0} />;
-  }
-
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      <PaneHeader className="border-b px-4">
-        <h1 data-tauri-drag-region className="min-w-0 flex-1 truncate text-[13px] font-semibold">
-          {title}
-        </h1>
-        {meta && (
-          <div data-tauri-drag-region className="shrink-0 text-[11.5px] text-muted-foreground">
-            {meta}
-          </div>
-        )}
-      </PaneHeader>
-
-      {/* 列表区 */}
-      <div className="min-h-0 flex-1">{body}</div>
+      <Button size="sm" variant="outline" disabled={!members.length || pending || !!job?.running || status.isPending} title={t(folder === "sent" ? "mail.fetchSent" : "mail.fetch." + scope.kind)}
+        onClick={() => start({ scope, folders: folder === "sent" ? "sent" : "incoming" })}>{pending || job?.running ? <LoaderCircle className="animate-spin" /> : <Download />}
+        {t(job?.running ? "mail.running" : folder === "sent" ? "mail.fetchSent" : "mail.fetchShort")}</Button>
     </div>
-  );
+    <div role="group" aria-label={t("mail.folders")} className="grid shrink-0 grid-cols-4 gap-0.5 border-b px-2 py-1.5">
+      {(["all", "inbox", "junk", "sent"] as const).map((f) => <button key={f} type="button" aria-pressed={folder === f}
+        onClick={() => setFolder(f)} title={t(f === "all" ? "mail.allHint" : "mail.folder." + f)}
+        className="rounded-md px-1 py-1 text-[11.5px] text-muted-foreground hover:bg-foreground/5 aria-pressed:bg-primary/10 aria-pressed:font-semibold aria-pressed:text-primary">{t("mail.folder." + f)}</button>)}
+    </div>
+    {job && <JobStrip key={job.id} job={job} />}
+    {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
+    <MailList key={JSON.stringify([scope, folder])} scope={scope} folder={folder} members={members} pending={accountQuery.isPending} />
+    {settingsOpen && <ReceiveSettingsDialog onClose={() => setSettingsOpen(false)} onReturnFocus={() => settingsButton.current?.focus()} />}
+  </div>;
 }
 
-function AllInboxesState({ hasAccounts }: { hasAccounts: boolean }) {
+function JobStrip({ job }: { job: ReceiveJob }) {
   const { t } = useTranslation();
-  const openAddDialog = useUi((state) => state.openAddDialog);
-
-  if (!hasAccounts) {
-    return (
-      <EmptyState
-        icon={<Inbox />}
-        title={t("list.noAccounts.title")}
-        description={t("list.noAccounts.description")}
-        actions={
-          <Button size="sm" onClick={() => openAddDialog()}>
-            <Plus data-icon="inline-start" />
-            {t("accounts.add")}
-          </Button>
-        }
-      />
-    );
-  }
-  return <EmptyState icon={<Inbox />} title={t("list.comingSoon.title")} description={t("list.comingSoon.all")} />;
+  const [show, setShow] = useState(false);
+  return <div className="shrink-0 border-b bg-primary/[0.035] px-3 py-2 text-[11px]">
+    <div className="flex items-center justify-between gap-2" role="status">
+      <span className="font-medium">{t(job.running ? "mail.globalRunning" : "mail.completed")}</span>
+      <span className="text-muted-foreground tabular-nums">{t("mail.progress", { done: job.done, total: job.total, messages: job.messages })}</span>
+    </div>
+    {job.running && <progress aria-label={t("mail.globalRunning")} value={job.done} max={Math.max(1, job.total)} className="mt-1 h-1 w-full accent-primary" />}
+    {job.failed > 0 && <div className="mt-1 text-destructive">
+      <button type="button" aria-expanded={show} onClick={() => setShow(!show)} className="flex items-center gap-1 underline underline-offset-2"><TriangleAlert className="size-3" />{t("mail.failed", { count: job.failed })}</button>
+      {show && <ul className="mt-1 max-h-28 space-y-1 overflow-auto select-text">{job.errors.map((e) => <li key={e.accountId} className="break-words"><bdi>{e.email}</bdi> · {e.message}</li>)}</ul>}
+    </div>}
+  </div>;
 }
 
-function AccountState({ account }: { account: AccountDto }) {
+function MailList({ scope, folder, members, pending }: { scope: MailScope; folder: MailFolder; members: AccountDto[]; pending: boolean }) {
   const { t } = useTranslation();
-  const kind = statusOf(account);
-
-  const reprobe = (label: string) => (
-    <Button variant="outline" size="sm" onClick={() => void reprobeAccounts([account.id])}>
-      <RefreshCw data-icon="inline-start" />
-      {label}
-    </Button>
-  );
-  const info = <AccountFacts account={account} />;
-
-  switch (kind) {
-    case "ok":
-      return (
-        <EmptyState
-          tone="ok"
-          icon={<MailCheck />}
-          title={t("list.ready.title")}
-          description={t("list.comingSoon.account")}
-        >
-          {info}
-        </EmptyState>
-      );
-    case "auth":
-      return (
-        <EmptyState
-          tone="warn"
-          icon={<KeyRound />}
-          title={t("list.auth.title")}
-          description={
-            <span className="select-text">{account.lastError ?? t("list.auth.description")}</span>
-          }
-          actions={
-            canRelogin(account) ? (
-              <Button size="sm" onClick={() => reloginAccount(account)}>
-                <LogIn data-icon="inline-start" />
-                {t("accounts.menu.relogin")}
-              </Button>
-            ) : (
-              reprobe(t("accounts.menu.reprobe"))
-            )
-          }
-        >
-          {account.provider === "imap" && (
-            <p className="mb-3 text-[11.5px] leading-relaxed text-faint">{t("list.auth.customHint")}</p>
-          )}
-          {info}
-        </EmptyState>
-      );
-    case "error":
-      return (
-        <EmptyState
-          tone="danger"
-          icon={<TriangleAlert />}
-          title={t("list.error.title")}
-          description={
-            <span className="select-text">{account.lastError ?? t("list.error.description")}</span>
-          }
-          actions={
-            <>
-              {reprobe(t("accounts.menu.reprobe"))}
-              {canSwitchToGraph(account) && (
-                <Button variant="outline" size="sm" onClick={() => switchAccountToGraph(account)}>
-                  <Waypoints data-icon="inline-start" />
-                  {t("accounts.menu.switchToGraph")}
-                </Button>
-              )}
-            </>
-          }
-        >
-          {info}
-        </EmptyState>
-      );
-    case "new":
-      return (
-        <EmptyState
-          icon={<CircleDashed />}
-          title={t("list.new.title")}
-          description={t("list.new.description")}
-          actions={reprobe(t("list.new.action"))}
-        >
-          {info}
-        </EmptyState>
-      );
-    case "probing":
-      return (
-        <EmptyState
-          tone="primary"
-          icon={
-            <span className="size-4 animate-spin rounded-full border-2 border-primary/25 border-t-primary" />
-          }
-          title={t("list.probing.title")}
-          description={t("list.probing.description")}
-        >
-          {info}
-        </EmptyState>
-      );
-  }
-}
-
-/** 账号的几项基本信息：类型、通道或服务器、备注、添加时间。 */
-function AccountFacts({ account }: { account: AccountDto }) {
-  const { t } = useTranslation();
-  const added = useMemo(
-    () => new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium" }).format(new Date(account.createdAt)),
-    [account.createdAt],
-  );
-
-  const rows: { label: string; value: string; mono?: boolean }[] = [];
-  if (account.provider === "microsoft") {
-    rows.push({ label: t("list.facts.type"), value: t("provider.microsoft") });
-    rows.push({
-      label: t("list.facts.channel"),
-      value:
-        account.channel === "imap"
-          ? t("channel.msImap")
-          : account.channel === "graph"
-            ? t("channel.msGraph")
-            : t("channel.msUnknown"),
-    });
-  } else {
-    rows.push({ label: t("list.facts.type"), value: t("provider.imap") });
-    if (account.imapHost) {
-      rows.push({
-        label: t("list.facts.server"),
-        value: account.imapPort ? `${account.imapHost}:${account.imapPort}` : account.imapHost,
-        mono: true,
-      });
+  const [page, setPage] = useState(0);
+  const [marked, setMarked] = useState(emptyMailSelection);
+  const [target, setTarget] = useState<ReturnType<typeof mailMenuSnapshot<MailRow>> | null>(null);
+  const [action, setAction] = useState<MailAction | null>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const movingFocusToDialog = useRef(false);
+  const returnFocus = () => {
+    if (trigger.current?.isConnected) trigger.current.focus();
+    else list.current?.focus();
+  };
+  const openAction = (next: MailAction) => { movingFocusToDialog.current = true; setAction(next); };
+  const key = JSON.stringify([scope, folder]);
+  const selected = useReader((s) => s.selected);
+  const select = useReader((s) => s.select);
+  const query = useQuery({ queryKey: ["mail-list", scope, folder, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE),
+    staleTime: 0, gcTime: 60000 });
+  const items = query.data?.items ?? NO_MAIL;
+  const pageIds = useMemo(() => items.map(row => row.id), [items]);
+  const visibleIds = useMemo(() => new Set(pageIds), [pageIds]);
+  const markedCount = pageIds.reduce((n, id) => n + Number(marked.ids.has(id)), 0);
+  const allMarked = !!items.length && markedCount === items.length;
+  const total = query.data?.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  useEffect(() => {
+    if (!query.data) return;
+    setMarked(prev => pruneMailSelection(prev, visibleIds));
+    if (page >= pageCount) {
+      setMarked(emptyMailSelection()); setTarget(null); setPage(pageCount - 1);
     }
-    if (account.imapSecurity) {
-      rows.push({ label: t("list.facts.security"), value: securityLabel(t, account.imapSecurity) });
+    if (selected?.scope === key && !query.data.items.some((r) => r.id === selected.row.id)) select(key, null);
+    else if (selected?.scope === key) {
+      const fresh = query.data.items.find((r) => r.id === selected.row.id);
+      if (fresh && fresh !== selected.row) select(key, fresh);
     }
+  }, [key, query.data, selected, select, page, pageCount, visibleIds]);
+  function go(next: number) {
+    select(key, null); setTarget(null); setMarked(emptyMailSelection()); setPage(next);
   }
-  if (account.displayName) rows.push({ label: t("list.facts.name"), value: account.displayName });
-  rows.push({ label: t("list.facts.added"), value: added });
-
-  return (
-    <dl className="divide-y rounded-lg border bg-background/60 text-left text-[12px]">
-      {rows.map((row) => (
-        <div key={row.label} className="flex items-baseline gap-3 px-3 py-1.5">
-          <dt className="shrink-0 text-faint">{row.label}</dt>
-          <dd
-            className={
-              row.mono
-                ? "min-w-0 flex-1 text-right font-mono text-[11.5px] break-all text-muted-foreground select-text"
-                : "min-w-0 flex-1 text-right text-muted-foreground select-text"
-            }
-          >
-            {row.value}
-          </dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-function MultiSelectionState({ accounts }: { accounts: AccountDto[] }) {
-  const { t } = useTranslation();
-  const requestRemove = useUi((state) => state.requestRemove);
-  const ids = accounts.map((account) => account.id);
-
-  const breakdown = useMemo(() => {
-    const result = { ok: 0, problem: 0, pending: 0 };
-    for (const account of accounts) result[groupOf(account)] += 1;
-    return result;
-  }, [accounts]);
-
-  return (
-    <EmptyState
-      tone="primary"
-      icon={<Layers />}
-      title={t("list.multiTitle", { count: accounts.length })}
-      description={(["ok", "problem", "pending"] as const)
-        .filter((group) => breakdown[group] > 0)
-        .map((group) => t(`list.multi.${group}`, { count: breakdown[group] }))
-        .join(" · ")}
-      actions={
-        <>
-          <Button variant="outline" size="sm" onClick={() => void reprobeAccounts(ids)}>
-            <RefreshCw data-icon="inline-start" />
-            {t("accounts.menu.reprobe")}
-          </Button>
-          <Button variant="destructive" size="sm" onClick={() => requestRemove(ids)}>
-            <Trash2 data-icon="inline-start" />
-            {t("accounts.menu.removeMany", { count: accounts.length })}
-          </Button>
-        </>
+  function markPage() { setMarked({ ids: new Set(pageIds), anchor: pageIds[0] ?? null }); }
+  function onRemoved(removed: number[]) {
+    const completed = new Set(removed);
+    setMarked(prev => ({
+      ids: new Set([...prev.ids].filter(id => !completed.has(id))),
+      anchor: prev.anchor !== null && completed.has(prev.anchor) ? null : prev.anchor,
+    }));
+  }
+  let body;
+  if (query.isError) body = <EmptyState tone="danger" icon={<TriangleAlert />} title={t("mail.listError")} description={errorMessage(query.error)}
+    actions={<Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("common.retry")}</Button>} />;
+  else if (query.isPending || pending) body = <EmptyState icon={<LoaderCircle className="animate-spin" />} title={t("mail.loading")} />;
+  else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length === 1) body = <AccountState account={members[0]} />;
+  else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length > 1) body = <MultiSelectionState accounts={members} />;
+  else if (total === 0) body = <EmptyState icon={<Inbox />} title={t(!members.length ? (scope.kind === "group" ? "mail.emptyGroup" : "list.noAccounts.title") : "mail.emptyTitle")}
+    description={t(!members.length ? (scope.kind === "group" ? "mail.emptyGroupHint" : "list.noAccounts.description") : (folder === "sent" ? "mail.emptySent" : "mail.emptyDescription"))}
+    actions={!members.length && scope.kind === "all" && <Button size="sm" onClick={() => useUi.getState().openAddDialog()}><Plus />{t("accounts.add")}</Button>} />;
+  else body = <ContextMenu onOpenChange={open => { if (!open) setTarget(null); }}><ContextMenuTrigger asChild><ul onContextMenu={(e) => {
+    if (!(e.target instanceof Element) || !e.target.closest("li[data-mail-row]")) e.preventDefault();
+  }} aria-label={t("mail.list")} className="divide-y select-none">
+    {items.map((row) => {
+      const reading = selected?.scope === key && selected.row.id === row.id;
+      const checked = marked.ids.has(row.id);
+      const subject = row.subject || t("mail.noSubject");
+      return <li key={row.id} data-mail-row={row.id} onContextMenu={(e) => {
+        const el = e.target instanceof Element ? e.target.closest<HTMLElement>("button, input") : null;
+        trigger.current = el ?? e.currentTarget.querySelector("button");
+        setTarget(mailMenuSnapshot(row, items, marked.ids));
+      }} onKeyDown={(e) => {
+        if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+        e.preventDefault(); const el = e.target as HTMLElement; const rect = el.getBoundingClientRect();
+        el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 12, clientY: rect.top + rect.height / 2 }));
+      }} className={cn("group flex min-w-0 items-stretch border-l-2 border-l-transparent hover:bg-foreground/[0.035]",
+        checked && "bg-primary/[0.07] hover:bg-primary/[0.09]", reading && "border-l-primary")}>
+        <label className="flex w-8 shrink-0 cursor-pointer items-center justify-center">
+          <input type="checkbox" checked={checked} aria-label={`选择邮件：${subject}（${row.email}）`}
+            onChange={(e) => {
+              const shift = "shiftKey" in e.nativeEvent && e.nativeEvent.shiftKey === true;
+              setMarked(prev => pickMail(prev, pageIds, row.id, true, shift));
+            }} className="size-3.5 cursor-pointer accent-primary" />
+        </label>
+        <button type="button" data-mail-id={row.id} aria-pressed={!!reading} aria-haspopup="menu" onClick={(e) => {
+          const modified = e.metaKey || e.ctrlKey;
+          setMarked(prev => pickMail(prev, pageIds, row.id, modified, e.shiftKey));
+          if (!modified && !e.shiftKey) select(key, row);
+        }} className="grid min-w-0 flex-1 grid-cols-[6px_minmax(0,1fr)] gap-2 py-2.5 pr-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset">
+        <span className={cn("mt-1.5 size-1.5 rounded-full", !row.seen && "bg-primary")} aria-label={t(row.seen ? "mail.seen" : "mail.unseen")} />
+        <span className="min-w-0 space-y-0.5"><span className="flex items-baseline justify-between gap-2">
+          <span className="truncate text-[12px] text-muted-foreground">{row.sender || t("mail.noSender")}</span>
+          <time className="shrink-0 text-[10.5px] text-faint tabular-nums">{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></span>
+          <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
+          <span title={row.folder} className="block truncate text-[11px] text-faint">{row.email} · {t("mail.folder." + row.kind)}</span>
+        </span>
+      </button></li>;
+    })}
+  </ul></ContextMenuTrigger>
+    <ContextMenuContent onCloseAutoFocus={(e) => {
+      e.preventDefault();
+      if (!movingFocusToDialog.current) returnFocus();
+      movingFocusToDialog.current = false;
+    }}>
+      <ContextMenuLabel className="max-w-64 truncate">{target?.row.subject || t("mail.noSubject")}</ContextMenuLabel>
+      <ContextMenuSeparator />
+      <ContextMenuItem disabled={!target} onSelect={() => { if (target) openAction({ kind: "forward", row: target.row }); }}><Forward />转发这封邮件</ContextMenuItem>
+      {(["local", "purge"] as const).map(kind => {
+        const permanent = kind === "purge";
+        const Icon = permanent ? ShieldAlert : Trash2;
+        return <ContextMenuGroup key={kind} aria-label={t(`mail.deleteModes.${kind}.name`)}>
+          <ContextMenuSeparator />
+          <ContextMenuLabel className="text-[11px]">{t(`mail.deleteModes.${kind}.label`)}</ContextMenuLabel>
+          <ContextMenuItem variant={permanent ? "destructive" : "default"} disabled={!target} onSelect={() => {
+            if (target) openAction({ kind, target: "clicked", rows: [target.row] });
+          }}><Icon />{t(`mail.deleteModes.${kind}.itemClicked`)}</ContextMenuItem>
+          <ContextMenuItem variant={permanent ? "destructive" : "default"} disabled={!target?.checked.length} onSelect={() => {
+            if (target?.checked.length) openAction({ kind, target: "selection", rows: target.checked });
+          }}><Icon />{t(`mail.deleteModes.${kind}.itemSelected`, { count: target?.checked.length ?? 0 })}</ContextMenuItem>
+        </ContextMenuGroup>;
+      })}
+    </ContextMenuContent>
+  </ContextMenu>;
+  return <>
+    {items.length > 0 && <div className="flex shrink-0 items-center gap-2 border-b px-2.5 py-1.5 text-[11px] text-muted-foreground">
+      <label className="flex cursor-pointer items-center gap-1.5" title="仅作用于当前页：Ctrl / ⌘ + A 全选，Shift 连选，Ctrl / ⌘ 点选不连续邮件。">
+        <input type="checkbox" checked={allMarked} ref={el => { if (el) el.indeterminate = markedCount > 0 && !allMarked; }}
+          onChange={() => { if (allMarked) setMarked(emptyMailSelection()); else markPage(); }}
+          className="size-3.5 cursor-pointer accent-primary" />全选本页
+      </label>
+      <span className="ml-auto tabular-nums" role="status" aria-live="polite">已选 {markedCount} 封</span>
+      {markedCount > 0 && <button className="text-primary underline-offset-2 hover:underline" onClick={() => setMarked(emptyMailSelection())}>清除选择</button>}
+    </div>}
+    <div ref={list} tabIndex={-1} key={page} onKeyDown={(e) => {
+      // Radix 菜单通过 portal 挂到外部，但 React 仍会把它的键盘事件向这里冒泡。
+      // Escape 仅用于关闭菜单或确认框；清除选区用可见的「清除选择」。
+      if (e.defaultPrevented || !e.currentTarget.contains(e.target as Node)) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault(); markPage();
       }
-    >
-      <p className="text-[11.5px] leading-relaxed text-faint">{t("list.multi.hint")}</p>
-    </EmptyState>
-  );
+    }} className="scroll-thin min-h-0 flex-1 overflow-auto">{body}</div>
+    <footer className="flex h-9 shrink-0 items-center justify-between gap-1 border-t px-3 text-[11.5px] text-muted-foreground">
+      <span>{query.data && t("mail.count", { count: total })}</span>
+      {pageCount > 1 && <div className="flex items-center gap-1"><Button variant="ghost" size="icon-xs" aria-label={t("mail.prev")} disabled={!page} onClick={() => go(page - 1)}><ChevronLeft /></Button>
+        <span className="tabular-nums">{page + 1} / {pageCount}</span><Button variant="ghost" size="icon-xs" aria-label={t("mail.next")} disabled={page + 1 >= pageCount} onClick={() => go(page + 1)}><ChevronRight /></Button></div>}
+    </footer>
+    {action?.kind === "forward" && <ForwardMail row={action.row} onClose={() => setAction(null)} returnFocus={returnFocus} />}
+    {action && action.kind !== "forward" && <TrashMail mode={action.kind} rows={action.rows} target={action.target} onRemoved={onRemoved} onClose={() => setAction(null)} returnFocus={returnFocus} />}
+  </>;
 }

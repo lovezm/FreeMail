@@ -88,7 +88,7 @@ pub struct ConnFailure {
 }
 
 impl ConnFailure {
-    fn new(stage: Stage, kind: ConnFailureKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(stage: Stage, kind: ConnFailureKind, message: impl Into<String>) -> Self {
         Self {
             stage,
             kind,
@@ -109,34 +109,65 @@ impl From<ConnFailure> for crate::Error {
     }
 }
 
+/// 仅允许向直接连接的环回 IP 明文登录。名字可能经 DNS 指向外部，代理表示另一个网络。
+pub(crate) fn direct_loopback(host: &str) -> bool {
+    !crate::netroute::proxy_enabled()
+        && host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// 连接并登录。每完成一个阶段调用一次 `on_stage`，参数是阶段和它的耗时。
 pub async fn connect(
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
     mut on_stage: impl FnMut(Stage, Duration),
 ) -> Result<ImapSession, ConnFailure> {
-    let address = format!("{}:{}", endpoint.host, endpoint.port);
+    if endpoint.security == ImapSecurity::None && !direct_loopback(&endpoint.host) {
+        return Err(ConnFailure::new(Stage::Tls, ConnFailureKind::Tls,
+            "IMAP 登录须使用 TLS 或 STARTTLS；只有直连本机环回地址允许明文测试"));
+    }
+    let client = open(endpoint, &mut on_stage).await?;
 
-    // 1. TCP
     let started = Instant::now();
-    let tcp = within(Stage::Connect, CONNECT_TIMEOUT, TcpStream::connect(&address))
+    let login = async {
+        match auth {
+            ImapAuth::Password { user, password } => client.login(user, password).await,
+            ImapAuth::XOAuth2 { user, access_token } => {
+                client
+                    .authenticate("XOAUTH2", XOAuth2::new(user, access_token))
+                    .await
+            }
+        }
+    };
+    let session = within(Stage::Login, COMMAND_TIMEOUT, login)
         .await?
-        .map_err(|e| {
-            ConnFailure::new(
-                Stage::Connect,
-                ConnFailureKind::Network,
-                format!("无法连接到 {address}：{}", describe_io(&e)),
-            )
-        })?;
-    // 关掉延迟合并，命令能立即发出；失败也不影响功能
-    let _ = tcp.set_nodelay(true);
+        .map_err(|(error, _client)| login_failure(&error, endpoint, auth))?;
+    on_stage(Stage::Login, started.elapsed());
+
+    Ok(session)
+}
+
+/// 只建立连接，到收到服务器问候为止，不登录。
+/// 用来在没有账号的情况下检查一份服务器配置是否可用。
+pub async fn open(
+    endpoint: &ImapEndpoint,
+    mut on_stage: impl FnMut(Stage, Duration),
+) -> Result<Client<BoxStream>, ConnFailure> {
+    let started = Instant::now();
+    let tcp = connect_tcp(&endpoint.host, endpoint.port).await?;
     on_stage(Stage::Connect, started.elapsed());
 
     // 2. 加密与问候。三种方式的先后顺序不同
     let client = match endpoint.security {
         ImapSecurity::Tls => {
             let started = Instant::now();
-            let tls = handshake(endpoint, tcp).await?;
+            let tls = handshake(&endpoint.host, endpoint.accept_invalid_certs, tcp)
+                .await
+                .map_err(|mut failure| {
+                    if endpoint.port == 143 {
+                        failure.message.push_str("。143 端口通常应选择 STARTTLS 或不加密");
+                    }
+                    failure
+                })?;
             on_stage(Stage::Tls, started.elapsed());
 
             let started = Instant::now();
@@ -165,7 +196,7 @@ pub async fn connect(
                     format!("服务器不接受 STARTTLS：{}", describe_imap(&e)),
                 )
             })?;
-            let tls = handshake(endpoint, plain.into_inner()).await?;
+            let tls = handshake(&endpoint.host, endpoint.accept_invalid_certs, plain.into_inner()).await?;
             on_stage(Stage::Tls, started.elapsed());
             Client::new(Box::new(tls) as BoxStream)
         }
@@ -177,24 +208,7 @@ pub async fn connect(
             client
         }
     };
-    // 3. 登录
-    let started = Instant::now();
-    let login = async {
-        match auth {
-            ImapAuth::Password { user, password } => client.login(user, password).await,
-            ImapAuth::XOAuth2 { user, access_token } => {
-                client
-                    .authenticate("XOAUTH2", XOAuth2::new(user, access_token))
-                    .await
-            }
-        }
-    };
-    let session = within(Stage::Login, COMMAND_TIMEOUT, login)
-        .await?
-        .map_err(|(error, _client)| login_failure(&error, endpoint, auth))?;
-    on_stage(Stage::Login, started.elapsed());
-
-    Ok(session)
+    Ok(client)
 }
 
 /// 登录后的例行检查：表明客户端身份、列出文件夹、确认收件箱可以打开。
@@ -204,18 +218,7 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<String>, Conn
         ConnFailure::new(Stage::List, ConnFailureKind::Protocol, describe_imap(e))
     };
 
-    // 网易系邮箱要求客户端先用 ID 命令表明身份，否则打开收件箱时会报 Unsafe Login
-    let capabilities = within(Stage::List, COMMAND_TIMEOUT, session.capabilities())
-        .await?
-        .map_err(|e| fail(&e))?;
-    if capabilities.has_str("ID") {
-        let identity = [
-            ("name", Some("FreeMail")),
-            ("version", Some(env!("CARGO_PKG_VERSION"))),
-        ];
-        // 表明身份失败不影响后续操作
-        let _ = within(Stage::List, COMMAND_TIMEOUT, session.id(identity)).await?;
-    }
+    identify(session).await?;
 
     let names: Vec<String> = within(Stage::List, COMMAND_TIMEOUT, async {
         let stream = session.list(Some(""), Some("*")).await?;
@@ -240,8 +243,37 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<String>, Conn
     Ok(names)
 }
 
-async fn handshake<S>(
-    endpoint: &ImapEndpoint,
+pub(super) async fn identify(session: &mut ImapSession) -> Result<async_imap::types::Capabilities, ConnFailure> {
+    // 网易系邮箱要求客户端先用 ID 命令表明身份，否则打开收件箱时会报 Unsafe Login
+    let capabilities = within(Stage::List, COMMAND_TIMEOUT, session.capabilities())
+        .await?
+        .map_err(|e| ConnFailure::new(Stage::List, ConnFailureKind::Protocol, describe_imap(&e)))?;
+    if capabilities.has_str("ID") {
+        let identity = [
+            ("name", Some("FreeMail")),
+            ("version", Some(env!("CARGO_PKG_VERSION"))),
+        ];
+        // 表明身份失败不影响后续操作
+        let _ = within(Stage::List, COMMAND_TIMEOUT, session.id(identity)).await?;
+    }
+    Ok(capabilities)
+}
+
+/// 邮局的收信与发信探测共用连接时限、系统信任链、自签名选项及错误说明。
+pub(crate) async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, ConnFailure> {
+    let tcp = within(Stage::Connect, CONNECT_TIMEOUT, crate::netroute::connect(host, port))
+        .await?
+        .map_err(|e| ConnFailure::new(
+            Stage::Connect, ConnFailureKind::Network,
+            format!("无法连接到 {host}:{port}：{}", describe_io(&e)),
+        ))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+pub(crate) async fn handshake<S>(
+    host: &str,
+    accept_invalid_certs: bool,
     stream: S,
 ) -> Result<tokio_rustls::client::TlsStream<S>, ConnFailure>
 where
@@ -249,10 +281,10 @@ where
 {
     let fail = |message: String| ConnFailure::new(Stage::Tls, ConnFailureKind::Tls, message);
 
-    let config = tls_config(endpoint.accept_invalid_certs)
+    let config = tls_config(accept_invalid_certs)
         .map_err(|e| fail(format!("无法初始化加密组件：{e}")))?;
-    let server_name = ServerName::try_from(endpoint.host.clone())
-        .map_err(|_| fail(format!("服务器地址 {} 不是合法的主机名", endpoint.host)))?;
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| fail(format!("服务器地址 {host} 不是合法的主机名")))?;
 
     within(
         Stage::Tls,
@@ -262,11 +294,9 @@ where
     .await?
     .map_err(|e| {
         let mut message = format!("加密握手失败：{}", describe_io(&e));
-        if !endpoint.accept_invalid_certs && e.to_string().to_ascii_lowercase().contains("certificate")
+        if !accept_invalid_certs && e.to_string().to_ascii_lowercase().contains("certificate")
         {
             message.push_str("。如果这是自建服务器的自签名证书，可以勾选\u{201c}接受自签名证书\u{201d}");
-        } else if endpoint.security == ImapSecurity::Tls && endpoint.port == 143 {
-            message.push_str("。143 端口通常应选择 STARTTLS 或不加密");
         }
         fail(message)
     })
@@ -341,8 +371,12 @@ where
     let fail =
         |detail: &str| ConnFailure::new(Stage::Greeting, ConnFailureKind::Protocol, format!("{detail}{hint}"));
 
+    use async_imap::imap_proto::{Response, Status};
     match tokio::time::timeout(GREETING_TIMEOUT, client.read_response()).await {
-        Ok(Ok(Some(_))) => Ok(()),
+        Ok(Ok(Some(response))) => match response.parsed() {
+            Response::Data { status: Status::Ok | Status::PreAuth, .. } => Ok(()),
+            _ => Err(fail("服务器没有返回可用的 IMAP 问候")),
+        },
         Ok(Ok(None)) => Err(fail("服务器没有返回 IMAP 问候就关闭了连接")),
         Ok(Err(_)) => Err(fail("服务器返回的不是 IMAP 问候")),
         // 用明文去连加密端口时，对方在等加密握手，双方都不说话，表现就是超时
@@ -383,31 +417,18 @@ fn login_failure(
 
     match error {
         // 服务器明确答复了 NO 或 BAD：凭据不被接受
-        ImapError::No(reply) | ImapError::Bad(reply) => {
-            let mut message = format!("登录被拒绝：{}", server_reply(reply));
-            match auth {
-                ImapAuth::Password { .. } => {
-                    if let Some(hint) = password_hint(&endpoint.host) {
-                        message.push('。');
-                        message.push_str(hint);
-                    }
-                }
-                ImapAuth::XOAuth2 { .. } => {
-                    message.push_str("。令牌有效但服务器不允许登录，通常是这个邮箱没有开启 IMAP");
-                }
-            }
+        ImapError::No(_) | ImapError::Bad(_) => {
+            let message = match auth {
+                ImapAuth::Password { .. } => format!("登录被拒绝：{}", password_hint(&endpoint.host)
+                    .unwrap_or("请检查登录名、密码或邮箱授权码")),
+                ImapAuth::XOAuth2 { .. } => "登录被拒绝：请检查邮箱是否开启 IMAP，并确认令牌具有相应权限".into(),
+            };
             ConnFailure::new(Stage::Login, ConnFailureKind::Auth, message)
         }
         ImapError::Io(_) | ImapError::ConnectionLost => ConnFailure::new(
-            Stage::Login,
-            ConnFailureKind::Network,
-            format!("登录过程中连接中断：{}", describe_imap(error)),
+            Stage::Login, ConnFailureKind::Network, "登录过程中连接中断或响应格式错误",
         ),
-        other => ConnFailure::new(
-            Stage::Login,
-            ConnFailureKind::Protocol,
-            format!("登录时服务器返回了意外的内容：{}", describe_imap(other)),
-        ),
+        _ => ConnFailure::new(Stage::Login, ConnFailureKind::Protocol, "登录时服务器返回了意外的响应"),
     }
 }
 
@@ -427,7 +448,7 @@ fn password_hint(host: &str) -> Option<&'static str> {
 }
 
 /// 给一步操作加上时限。超时算作网络问题。
-async fn within<T>(
+pub(crate) async fn within<T>(
     stage: Stage,
     limit: Duration,
     future: impl Future<Output = T>,
@@ -463,40 +484,14 @@ fn describe_io(error: &std::io::Error) -> String {
 fn describe_imap(error: &async_imap::error::Error) -> String {
     use async_imap::error::Error as ImapError;
     match error {
-        ImapError::No(reply) | ImapError::Bad(reply) => server_reply(reply),
-        ImapError::Io(io) => describe_io(io),
-        ImapError::ConnectionLost => "连接已断开".into(),
-        other => other.to_string(),
+        // 登录后的服务器自由文本也可能包含邮箱、密码甚至原始认证串。
+        // 保留可诊断的常见拒绝类别，但不展示对端任意文本或解析器上下文。
+        ImapError::No(reply) | ImapError::Bad(reply) if reply.to_ascii_lowercase().contains("unsafe login") =>
+            "服务器限制了客户端登录，请检查 IMAP 服务和客户端授权设置".into(),
+        ImapError::No(_) | ImapError::Bad(_) => "服务器拒绝了请求".into(),
+        ImapError::Io(_) | ImapError::ConnectionLost => "连接中断或响应格式错误".into(),
+        _ => "服务器返回了无效的响应".into(),
     }
-}
-
-/// 从 IMAP 库的错误文本里取出服务器的原话。
-///
-/// 库把服务器的拒绝答复拼成调试格式，常见的有两种：
-/// `code: None, info: Some("原话")` 和 `outcome: Outcome { code: None, information: Some("原话") }`。
-/// 这里只留下引号里的原话；格式对不上时原样返回。
-fn server_reply(raw: &str) -> String {
-    let raw = raw.trim();
-
-    for prefix in ["information: Some(\"", "info: Some(\""] {
-        if let Some(start) = raw.find(prefix) {
-            let rest = &raw[start + prefix.len()..];
-            if let Some(end) = rest.rfind("\")") {
-                return rest[..end]
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\")
-                    .trim()
-                    .to_string();
-            }
-        }
-    }
-    if raw.contains("info: None") || raw.contains("information: None") {
-        return match raw.split_once("code: Some(").and_then(|(_, rest)| rest.split_once("), info")) {
-            Some((code, _)) => code.to_string(),
-            None => "服务器拒绝了请求，没有说明原因".to_string(),
-        };
-    }
-    raw.to_string()
 }
 
 #[cfg(test)]
@@ -544,6 +539,17 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn 服务器拒绝服务或未发送问候时不报告握手成功() {
+        for greeting in ["* BYE maintenance\r\n", "* 1 EXISTS\r\n"] {
+            let (port, server) = scripted_server(greeting, |_, _| vec![]).await;
+            let failure = open(&endpoint(port), |_, _| {}).await.unwrap_err();
+            assert_eq!(failure.stage, Stage::Greeting);
+            assert_eq!(failure.kind, ConnFailureKind::Protocol);
+            assert!(server.await.unwrap().is_empty());
+        }
+    }
+
     fn password() -> ImapAuth {
         ImapAuth::Password {
             user: "alice".into(),
@@ -574,9 +580,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 密码错误归为认证失败并带上服务器原话() {
+    async fn 密码错误归为认证失败但不显示服务器回显() {
         let (port, _server) = scripted_server("* OK ready\r\n", |tag, _| {
-            vec![format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n")]
+            vec![format!("{tag} NO [AUTHENTICATIONFAILED] password=secret\r\n")]
         })
         .await;
 
@@ -585,7 +591,7 @@ mod tests {
         assert_eq!(failure.kind, ConnFailureKind::Auth);
         assert_eq!(
             failure.message,
-            "登录被拒绝：[AUTHENTICATIONFAILED] Invalid credentials"
+            "登录被拒绝：请检查登录名、密码或邮箱授权码"
         );
     }
 
@@ -636,7 +642,7 @@ mod tests {
                 // 收到认证串：先发一段错误说明，等客户端回空行
                 1 => vec!["+ eyJzdGF0dXMiOiI0MDAifQ==\r\n".into()],
                 // 收到空行：给出最终的拒绝
-                _ => vec![format!("{} NO AUTHENTICATE failed.\r\n", holder.lock().unwrap())],
+                _ => vec![format!("{} NO AUTHENTICATE failed. BAD\r\n", holder.lock().unwrap())],
             }
         })
         .await;
@@ -647,8 +653,8 @@ mod tests {
         };
         let failure = connect(&endpoint(port), &auth, |_, _| {}).await.unwrap_err();
         assert_eq!(failure.kind, ConnFailureKind::Auth);
-        assert!(failure.message.contains("AUTHENTICATE failed"));
-        assert!(failure.message.contains("没有开启 IMAP"));
+        assert!(!failure.message.contains("BAD"));
+        assert!(failure.message.contains("邮箱是否开启 IMAP"));
 
         let received = server.await.unwrap();
         assert_eq!(received[2], "", "被拒后应当回一个空行：{received:?}");
@@ -714,7 +720,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 收件箱打不开时给出服务器的原因() {
+    async fn 收件箱登录受限时给出中文提示但不回显原文() {
         let (port, _server) = scripted_server("* OK ready\r\n", |tag, command| {
             if command.starts_with("CAPABILITY") {
                 vec!["* CAPABILITY IMAP4rev1\r\n".into(), format!("{tag} OK\r\n")]
@@ -731,33 +737,22 @@ mod tests {
         assert_eq!(failure.stage, Stage::List);
         assert_eq!(
             failure.message,
-            "无法打开收件箱：Unsafe Login. Please contact kefu@188.com for help"
+            "无法打开收件箱：服务器限制了客户端登录，请检查 IMAP 服务和客户端授权设置"
         );
     }
 
-    #[test]
-    fn 从库的错误文本里取出服务器原话() {
-        assert_eq!(
-            server_reply(r#"code: None, info: Some("[AUTHENTICATIONFAILED] Authentication failed.")"#),
-            "[AUTHENTICATIONFAILED] Authentication failed."
-        );
-        assert_eq!(
-            server_reply(r#"code: Some(Alert), info: Some("say \"hi\" \\ bye")"#),
-            r#"say "hi" \ bye"#
-        );
-        assert_eq!(server_reply(r#"code: None, info: Some("密码错误")"#), "密码错误");
-        assert_eq!(server_reply("code: Some(TryCreate), info: None"), "TryCreate");
-        assert_eq!(server_reply("code: None, info: None"), "服务器拒绝了请求，没有说明原因");
-        assert_eq!(
-            server_reply(r#"outcome: Outcome { code: None, information: Some("Unsafe Login.") }"#),
-            "Unsafe Login."
-        );
-        assert_eq!(
-            server_reply("outcome: Outcome { code: None, information: None }"),
-            "服务器拒绝了请求，没有说明原因"
-        );
-        // 认不出的格式原样保留
-        assert_eq!(server_reply("something else"), "something else");
+    #[tokio::test]
+    async fn 远端及经过代理的明文登录在连接前拒绝() {
+        let mut ep = endpoint(143);
+        ep.host = "192.0.2.1".into();
+        let auth = password();
+        let err = connect(&ep, &auth, |_,_| panic!("不应发起连接")).await.unwrap_err();
+        assert_eq!(err.kind, ConnFailureKind::Tls);
+        ep.host = "127.0.0.1".into();
+        let result = crate::netroute::with_proxy(Some("http://127.0.0.1:1"), async {
+            connect(&ep, &auth, |_,_| panic!("不应访问代理")).await.map_err(crate::Error::from)
+        }).await;
+        assert!(result.unwrap_err().to_string().contains("直连本机"));
     }
 
     #[test]

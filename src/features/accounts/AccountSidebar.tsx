@@ -1,11 +1,12 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { Inbox, Plus, RotateCw, Search, SearchX, X } from "lucide-react";
+import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { FolderPlus, Inbox, Plus, RotateCw, Search, SearchX, Server, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
-import { LogoMark, Wordmark } from "@/components/brand/Logo";
+import { Logo } from "@/components/brand/Logo";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
-import type { AccountDto } from "@/ipc";
+import { useGroups } from "@/hooks/useGroups";
+import type { AccountDto, GroupDto } from "@/ipc";
 import { formatUnread, groupOf, matchesQuery, type StatusGroup } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
@@ -18,13 +19,20 @@ import { SidebarEmpty } from "./SidebarEmpty";
 
 type Filter = "all" | StatusGroup;
 
+const ServerManager = lazy(() => import("@/features/servers/ServerManager").then((m) => ({ default: m.ServerManager })));
+
 const NO_ACCOUNTS: AccountDto[] = [];
+const NO_GROUPS: GroupDto[] = [];
 
 /** 账号侧栏：顶部工具区（添加、搜索、全部收件箱、状态筛选）＋虚拟滚动的账号列表＋底部任务条。 */
 export function AccountSidebar() {
   const { t } = useTranslation();
   const { data, isPending, isError, error, refetch, isRefetching } = useAccounts();
   const accounts = data ?? NO_ACCOUNTS;
+  const groupQuery = useGroups();
+  const groups = groupQuery.data ?? NO_GROUPS;
+  const [serverManagerOpen, setServerManagerOpen] = useState(false);
+  const serverButtonRef = useRef<HTMLButtonElement>(null);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -32,6 +40,7 @@ export function AccountSidebar() {
   const searchRef = useRef<HTMLInputElement>(null);
 
   const scope = useUi((state) => state.scope);
+  const groupMailbox = useUi((state) => state.groupMailbox);
   const selectedCount = useUi((state) => state.selectedIds.size);
   const revealId = useUi((state) => state.revealId);
   const openAddDialog = useUi((state) => state.openAddDialog);
@@ -59,15 +68,14 @@ export function AccountSidebar() {
     if (data) useUi.getState().pruneSelection(new Set(data.map((account) => account.id)));
   }, [data]);
 
-  // 多选时，搜索或筛选把某些行藏起来后，它们也退出选择——
-  // 否则批量删除会波及看不见的账号
+  // 即使筛选结果为空、列表已经卸载，也要清除看不见的选择。
   useEffect(() => {
-    const { selectedIds, selectMany } = useUi.getState();
-    if (selectedIds.size <= 1) return;
+    const { selectedIds, selectMany, revealId } = useUi.getState();
+    if (!data || selectedIds.size === 0 || revealId !== null) return;
     const visibleIds = new Set(visible.map((account) => account.id));
     const kept = [...selectedIds].filter((id) => visibleIds.has(id));
     if (kept.length !== selectedIds.size) selectMany(kept);
-  }, [visible]);
+  }, [visible, data]);
 
   // 要定位的账号被当前的搜索或筛选挡住了：先把它们清掉
   useEffect(() => {
@@ -94,37 +102,63 @@ export function AccountSidebar() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const loadFailed = isError || groupQuery.isError;
+  const refreshing = isRefetching || groupQuery.isRefetching;
   const hasAccounts = accounts.length > 0;
-  const allActive = scope === "all" && selectedCount === 0;
+  const filtering = filter !== "all" || deferredQuery.trim() !== "";
+  const allActive = !groupMailbox && scope === "all" && selectedCount === 0;
+  useEffect(() => {
+    if (groupMailbox && groupMailbox.id !== null && groupQuery.data && !groups.some((g) => g.id === groupMailbox.id)) showAllInboxes();
+  }, [groupMailbox, groupQuery.data, groups, showAllInboxes]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <PaneHeader className="pr-2.5" style={{ paddingLeft: isMac ? TRAFFIC_LIGHT_WIDTH : 12 }}>
+    <div className="@container/accounts flex h-full min-h-0 flex-col">
+      <PaneHeader className="gap-1 pr-2.5 @min-[286px]/accounts:gap-2" style={{ paddingLeft: isMac ? TRAFFIC_LIGHT_WIDTH : 12 }}>
         {!isMac && (
           <div data-tauri-drag-region className="flex items-center gap-1.5">
-            <LogoMark className="pointer-events-none" />
-            <Wordmark className="pointer-events-none" />
+            <Logo className="pointer-events-none" />
           </div>
         )}
         <div data-tauri-drag-region className="h-full flex-1" />
-        <Button size="sm" onClick={() => openAddDialog()}>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t("groups.createTitle")}
+          title={t("groups.createTitle")}
+          onClick={() => useUi.getState().openGroupCreate()}
+        >
+          <FolderPlus />
+        </Button>
+        <Button
+          ref={serverButtonRef}
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t("serverManager.title")}
+          title={t("serverManager.title")}
+          aria-haspopup="dialog"
+          aria-expanded={serverManagerOpen}
+          onClick={() => setServerManagerOpen(true)}
+        >
+          <Server />
+        </Button>
+        <Button size="sm" aria-label={t("accounts.add")} title={t("accounts.add")} onClick={() => openAddDialog()}>
           <Plus data-icon="inline-start" />
-          {t("accounts.add")}
+          <span className="hidden @min-[286px]/accounts:inline">{t("accounts.add")}</span>
         </Button>
       </PaneHeader>
 
-      {isPending ? (
+      {(isPending || groupQuery.isPending) && !loadFailed ? (
         <SidebarSkeleton />
-      ) : isError ? (
+      ) : loadFailed ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-          <p className="text-[13px] font-medium">{t("accounts.loadFailed")}</p>
-          <p className="text-[12px] leading-relaxed text-muted-foreground select-text">{errorMessage(error)}</p>
-          <Button variant="outline" size="sm" disabled={isRefetching} onClick={() => void refetch()}>
-            <RotateCw className={cn(isRefetching && "animate-spin")} />
+          <p className="text-[13px] font-medium">{t(isError ? "accounts.loadFailed" : "groups.loadFailed")}</p>
+          <p className="text-[12px] leading-relaxed text-muted-foreground select-text">{errorMessage(error ?? groupQuery.error)}</p>
+          <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void Promise.all([refetch(), groupQuery.refetch()])}>
+            <RotateCw className={cn(refreshing && "animate-spin")} />
             {t("common.retry")}
           </Button>
         </div>
-      ) : !hasAccounts ? (
+      ) : !hasAccounts && groups.length === 0 ? (
         <SidebarEmpty />
       ) : (
         <>
@@ -182,8 +216,14 @@ export function AccountSidebar() {
 
           <StatusFilter filter={filter} onChange={setFilter} counts={counts} />
 
-          {visible.length > 0 ? (
-            <AccountList accounts={visible} allAccounts={accounts} />
+          {visible.length > 0 || (!filtering && groups.length > 0) ? (
+            <AccountList
+              key={JSON.stringify([filter, deferredQuery.trim()])}
+              accounts={visible}
+              allAccounts={accounts}
+              groups={groups}
+              filtering={filtering}
+            />
           ) : (
             <div className="flex flex-1 flex-col items-center gap-2 px-6 pt-10 text-center">
               <SearchX className="size-5 text-faint" />
@@ -204,6 +244,9 @@ export function AccountSidebar() {
       )}
 
       <ProbeIndicator />
+      {serverManagerOpen && <Suspense fallback={null}>
+        <ServerManager onClose={() => setServerManagerOpen(false)} onReturnFocus={() => serverButtonRef.current?.focus()} />
+      </Suspense>}
     </div>
   );
 }
@@ -240,7 +283,8 @@ function StatusFilter({ filter, onChange, counts }: StatusFilterProps) {
             aria-selected={active}
             onClick={() => onChange(active && item.key !== "all" ? "all" : item.key)}
             className={cn(
-              "flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-[5px] px-1 text-[11.5px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+              // 宽度按内容分配：数字到了三位数也不会把文字挤成省略号
+              "flex h-6 min-w-0 flex-auto items-center justify-center gap-1 rounded-[5px] px-1 text-[11.5px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
               active
                 ? "bg-foreground/[0.08] font-medium text-foreground"
                 : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",

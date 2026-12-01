@@ -10,6 +10,7 @@ import { StatusDot } from "./StatusDot";
 
 /** 每一行占用的高度（像素），虚拟滚动按这个值排布 */
 export const ACCOUNT_ROW_HEIGHT = 30;
+export const accountRowHeight = (account: AccountDto) => account.note ? 44 : ACCOUNT_ROW_HEIGHT;
 
 interface AccountRowProps {
   account: AccountDto;
@@ -34,7 +35,7 @@ export const AccountRow = memo(function AccountRow({
   return (
     <div
       className="absolute inset-x-0 top-0 py-px"
-      style={{ height: ACCOUNT_ROW_HEIGHT, transform: `translateY(${start}px)` }}
+      style={{ height: accountRowHeight(account), transform: `translateY(${start}px)` }}
     >
       <TooltipPrimitive.Root>
         <TooltipPrimitive.Trigger asChild>
@@ -46,15 +47,18 @@ export const AccountRow = memo(function AccountRow({
             onClick={(event) => onClick(event, account)}
             onContextMenu={() => onContextMenu(account)}
             className={cn(
-              "flex h-7 items-center gap-2 rounded-md px-2 transition-colors duration-100",
+              "flex h-full items-center gap-2 rounded-md px-2 transition-colors duration-100",
               "hover:bg-sidebar-accent",
               "data-[selected=true]:bg-primary/[0.11] dark:data-[selected=true]:bg-primary/[0.17]",
             )}
           >
             <StatusDot kind={kind} />
-            <span className="min-w-0 flex-1 truncate font-mono text-[12px] tracking-[-0.01em]">
-              <span className={dimmed ? "text-foreground/65" : "text-foreground"}>{local}</span>
-              {domain && <span className="text-faint">@{domain}</span>}
+            <span className="min-w-0 flex-1">
+              {account.note && <span className="block truncate text-[12.5px] leading-4 font-medium">{account.note}</span>}
+              <span className={cn("block truncate font-mono tracking-[-0.01em]", account.note ? "text-[10.5px] leading-4 text-muted-foreground" : "text-[12px]")}>
+                <span className={dimmed ? "opacity-70" : undefined}>{local}</span>
+                {domain && <span className={account.note ? undefined : "text-faint"}>@{domain}</span>}
+              </span>
             </span>
             {account.unread > 0 && (
               <span className="shrink-0 font-mono text-[11px] font-medium text-primary tabular-nums">
@@ -86,6 +90,7 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
           "data-[state=closed]:animate-out data-[state=closed]:fade-out-0",
         )}
       >
+        {account.note && <div className="mb-1 text-[12.5px] font-medium break-all">{account.note}</div>}
         <div className="font-mono text-[12px] leading-snug break-all">{account.email}</div>
         {account.displayName && (
           <div className="mt-0.5 text-[12px] text-muted-foreground">{account.displayName}</div>

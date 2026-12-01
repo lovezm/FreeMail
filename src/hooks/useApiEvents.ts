@@ -8,12 +8,14 @@ import { showError } from "@/lib/errors";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
 import { ACCOUNTS_KEY } from "./useAccounts";
+import { GROUPS_KEY } from "./useGroups";
+import { SERVERS_KEY } from "./useServers";
 
 /**
- * 批量探测时 accounts://changed 会连续到达。这里把刷新串行化：
+ * 批量探测时 accounts://changed 会连续到达。这里把每一类数据的刷新串行化：
  * 拉取进行中又收到事件，就在这一次结束后再拉一次，既不漏掉最后的变化，也不会互相打断。
  */
-function createAccountsRefresher(queryClient: QueryClient): () => void {
+function createRefresher(queryClient: QueryClient, queryKey: readonly unknown[]): () => void {
   let running = false;
   let dirty = false;
   return () => {
@@ -26,7 +28,7 @@ function createAccountsRefresher(queryClient: QueryClient): () => void {
       try {
         do {
           dirty = false;
-          await queryClient.refetchQueries({ queryKey: ACCOUNTS_KEY });
+          await queryClient.refetchQueries({ queryKey });
         } while (dirty);
       } finally {
         running = false;
@@ -52,7 +54,14 @@ export function useApiEvents(): void {
         .catch((error: unknown) => showError(error));
     };
 
-    subscribe("accounts://changed", createAccountsRefresher(queryClient));
+    const refreshAccounts = createRefresher(queryClient, ACCOUNTS_KEY);
+    subscribe("accounts://changed", () => {
+      refreshAccounts();
+      void queryClient.invalidateQueries({ queryKey: ["apple-aliases"] });
+      void queryClient.invalidateQueries({ queryKey: ["mail-list"] });
+    });
+    subscribe("groups://changed", createRefresher(queryClient, GROUPS_KEY));
+    subscribe("servers://changed", createRefresher(queryClient, SERVERS_KEY));
     subscribe("probe://progress", (event) => useTasks.getState().handleProgress(event));
     subscribe("probe://finished", (event) => useTasks.getState().handleFinished(event));
     subscribe("auth://ms-finished", (event) => useMsLogin.getState().handleFinished(event));

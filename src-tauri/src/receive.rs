@@ -1,0 +1,247 @@
+//! 手动收信作业的应用级进度。重新打开窗口仍能查看；重复点击不会启动第二批网络任务。
+use crate::{
+    dto::AppError,
+    state::{AppState, EVENT_ACCOUNTS_CHANGED},
+};
+use freemail_core::receive::{
+    self, FolderView, MailContent, MailPage, MailScope, ReceiveFolders, ReceiveSettings,
+};
+use serde::Serialize;
+use std::sync::{Arc, MutexGuard};
+use tauri::{AppHandle, Emitter, State};
+
+type Shared<'a> = State<'a, Arc<AppState>>;
+type CommandResult<T> = Result<T, AppError>;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiveFailure {
+    account_id: i64,
+    email: String,
+    message: String,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiveJob {
+    id: String,
+    total: usize,
+    done: usize,
+    failed: usize,
+    messages: usize,
+    running: bool,
+    errors: Vec<ReceiveFailure>,
+}
+fn job(state: &AppState) -> MutexGuard<'_, Option<ReceiveJob>> {
+    state.receive_job.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[tauri::command]
+pub async fn receive_start(
+    app: AppHandle,
+    state: Shared<'_>,
+    scope: MailScope,
+    folders: ReceiveFolders,
+) -> CommandResult<ReceiveJob> {
+    let targets = state.core.receive_targets(&scope)?;
+    let settings = state.core.receive_settings()?;
+    let snapshot = ReceiveJob {
+        id: state.next_id("receive"),
+        total: targets.len(),
+        done: 0,
+        failed: 0,
+        messages: 0,
+        running: true,
+        errors: Vec::new(),
+    };
+    {
+        let mut current = job(&state);
+        if current.as_ref().is_some_and(|j| j.running) {
+            return Err(AppError::new("busy", "已有收取任务正在运行"));
+        }
+        *current = Some(snapshot.clone());
+    }
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn(async move {
+        receive::run_accounts(
+            targets,
+            settings.concurrency,
+            |target| {
+                let state = state.clone();
+                let proxy = settings.proxy_url.clone();
+                async move {
+                    state
+                        .core
+                        .receive_account(&target, folders, proxy.as_deref(), |n| {
+                            if let Some(j) = job(&state).as_mut() {
+                                j.messages += n;
+                            }
+                        })
+                        .await
+                }
+            },
+            |account, result| {
+                if let Some(j) = job(&state).as_mut() {
+                    j.done += 1;
+                    if let Err(error) = result {
+                        j.failed += 1;
+                        j.errors.push(ReceiveFailure {
+                            account_id: account.id,
+                            email: account.email,
+                            message: error.to_string(),
+                        });
+                    }
+                }
+            },
+        )
+        .await;
+        if let Some(j) = job(&state).as_mut() {
+            j.running = false;
+        }
+        let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    });
+    Ok(snapshot)
+}
+#[tauri::command]
+pub async fn receive_status(state: Shared<'_>) -> CommandResult<Option<ReceiveJob>> {
+    Ok(job(&state).clone())
+}
+#[tauri::command]
+pub async fn receive_settings(state: Shared<'_>) -> CommandResult<ReceiveSettings> {
+    Ok(state.core.receive_settings()?)
+}
+#[tauri::command]
+pub async fn receive_settings_save(
+    state: Shared<'_>,
+    settings: ReceiveSettings,
+) -> CommandResult<ReceiveSettings> {
+    Ok(state.core.save_receive_settings(settings)?)
+}
+#[tauri::command]
+pub async fn mail_list(
+    state: Shared<'_>,
+    scope: MailScope,
+    folder: FolderView,
+    offset: usize,
+    limit: usize,
+) -> CommandResult<MailPage> {
+    Ok(state.core.mail_list(&scope, folder, offset, limit)?)
+}
+#[tauri::command]
+pub async fn mail_body(state: Shared<'_>, id: i64) -> CommandResult<String> {
+    Ok(state.core.mail_body(id)?)
+}
+#[tauri::command]
+pub async fn mail_content(state: Shared<'_>, id: i64) -> CommandResult<MailContent> {
+    Ok(state.core.mail_content(id)?)
+}
+#[tauri::command]
+pub async fn mail_delete_local(app: AppHandle, state: Shared<'_>, id: i64) -> CommandResult<()> {
+    state.core.delete_mail_local(id).await?;
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(())
+}
+#[tauri::command]
+pub async fn mail_purge(app: AppHandle, state: Shared<'_>, id: i64) -> CommandResult<()> {
+    state.core.purge_mail(id).await?;
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(())
+}
+#[tauri::command]
+pub async fn mail_send(
+    state: Shared<'_>,
+    account_id: i64,
+    expected_from: String,
+    to: String,
+    subject: String,
+    body: String,
+) -> CommandResult<()> {
+    Ok(state
+        .core
+        .send_mail(account_id, &expected_from, &to, &subject, &body)
+        .await?)
+}
+
+// 邮件内的链接不直接交给网页视图；只接受工具栏中经用户点选的 HTTP(S) 目标。
+pub(crate) fn external_mail_url(raw: &str) -> CommandResult<tauri::Url> {
+    let invalid = || AppError::new("invalid", "只支持不含登录信息的完整网页地址");
+    let (scheme, rest) = raw.split_once("://").ok_or_else(invalid)?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.is_empty()
+        || rest.starts_with('/')
+        || rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+        || raw.len() > 8192
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || c == '\\'
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(invalid());
+    }
+    let url = tauri::Url::parse(raw).map_err(|_| invalid())?;
+    if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+pub async fn mail_open_link(app: AppHandle, url: String) -> CommandResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let target = external_mail_url(&url)?;
+    app.opener()
+        .open_url(target.as_str(), None::<&str>)
+        .map_err(|_| AppError::new("open_url", "系统浏览器未能打开这个地址"))
+}
+
+#[tauri::command]
+pub async fn mail_image(state: Shared<'_>, url: String, public_dns: Option<bool>) -> CommandResult<String> {
+    if state.core.receive_settings()?.proxy_url.is_some() {
+        return Err(AppError::new(
+            "image_proxy",
+            "当前已启用邮件代理，本次不会绕过代理直连图片服务器。内嵌图片不受影响。",
+        ));
+    }
+    let image_url = external_mail_url(&url)?;
+    Ok(freemail_core::mail_images::load(image_url, public_dns.unwrap_or(false)).await?)
+}
+
+#[tauri::command]
+pub async fn mail_translate_local(state: Shared<'_>, id: i64) -> CommandResult<String> {
+    let body = state.core.mail_body(id)?;
+    Ok(freemail_core::local_translate::english_to_chinese(&body).await?)
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn 仅将有明确主机且不含凭据的网页地址交给浏览器() {
+        assert_eq!(
+            external_mail_url("HTTPS://EXAMPLE.invalid/demo?a=1#b")
+                .unwrap()
+                .as_str(),
+            "https://example.invalid/demo?a=1#b"
+        );
+        for raw in [
+            "file:///tmp/test",
+            "data:text/plain,example",
+            "mailto:example@example.invalid",
+            "//example.invalid",
+            "https:example.invalid",
+            "http:///wrong",
+            "https://user@example.invalid",
+            "https://@example.invalid",
+            "https://example.invalid/\n",
+            "https://example.invalid\\test",
+            "https://example.invalid/\u{202e}text",
+        ] {
+            assert!(external_mail_url(raw).is_err(), "{raw:?}");
+        }
+    }
+}

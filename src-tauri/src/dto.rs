@@ -1,11 +1,19 @@
 //! 与前端之间传递的数据结构。字段名与 `src/ipc/types.ts` 一一对应。
 
+use std::collections::HashMap;
+
+use freemail_core::export::Exported;
 use freemail_core::imap::check::{ConnTestReport, ConnTestStep};
 use freemail_core::imap::conn::Stage;
 use freemail_core::imap::presets::ImapPreset;
 use freemail_core::import::InvalidLine;
-use freemail_core::model::{Account, AccountState, Channel, ImapSecurity, Provider};
-use freemail_core::service::{ImapConfigInput, ImportPreview};
+use freemail_core::model::{
+    Account, AccountState, Channel, Group, ImapSecurity, MailServer, MailServerInput, Provider, SmtpEndpoint,
+};
+use freemail_core::service::{
+    AccountEdit, AccountSecrets, DomainCount, ImapConfigInput, ImportOptions, ImportPreview,
+    ServerCount,
+};
 use serde::{Deserialize, Serialize};
 
 /// 命令失败时返回给前端的错误。
@@ -30,6 +38,8 @@ impl From<freemail_core::Error> for AppError {
     }
 }
 
+// ---------- 账号 ----------
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountDto {
@@ -41,6 +51,11 @@ pub struct AccountDto {
     pub state: AccountState,
     pub probing: bool,
     pub last_error: Option<String>,
+    pub group_id: Option<i64>,
+    pub note: Option<String>,
+    pub login_name: Option<String>,
+    pub server_id: Option<i64>,
+    pub server_name: Option<String>,
     pub imap_host: Option<String>,
     pub imap_port: Option<u16>,
     pub imap_security: Option<ImapSecurity>,
@@ -50,7 +65,9 @@ pub struct AccountDto {
 }
 
 impl AccountDto {
-    pub fn new(account: Account, probing: bool) -> Self {
+    /// `servers` 用来把账号引用的邮局展开成名称和地址。
+    pub fn new(account: Account, probing: bool, servers: &HashMap<i64, MailServer>, unread:u32) -> Self {
+        let server = account.server_id.and_then(|id| servers.get(&id));
         Self {
             id: account.id,
             email: account.email,
@@ -60,18 +77,237 @@ impl AccountDto {
             state: account.state,
             probing,
             last_error: account.last_error,
-            imap_host: account.imap_host,
-            imap_port: account.imap_port,
-            imap_security: account.imap_security,
+            group_id: account.group_id,
+            note: account.note,
+            login_name: account.login_name,
+            server_id: account.server_id,
+            server_name: server.map(|s| s.name.clone()),
+            imap_host: server.map(|s| s.host.clone()),
+            imap_port: server.map(|s| s.port),
+            imap_security: server.map(|s| s.security),
             client_id: account.oauth_client_id,
-            // 收信功能完成前没有未读数
-            unread: 0,
+            unread,
             created_at: account.created_at,
         }
     }
 }
 
-// ---------- 四段式导入 ----------
+/// 编辑账号时前端提交的内容。密码和刷新令牌不传（或传 null）表示不改。
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountEditDto {
+    pub group_id: Option<i64>,
+    pub note: Option<String>,
+    pub login_name: Option<String>,
+    pub server_id: Option<i64>,
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+impl From<AccountEditDto> for AccountEdit {
+    fn from(edit: AccountEditDto) -> Self {
+        Self {
+            group_id: edit.group_id,
+            note: edit.note,
+            login_name: edit.login_name,
+            server_id: edit.server_id,
+            client_id: edit.client_id,
+            password: edit.password,
+            refresh_token: edit.refresh_token,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUpdateResult {
+    pub account: AccountDto,
+    /// 改动需要重新验证登录时，随即启动的探测任务
+    pub job_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSecretsDto {
+    pub password: Option<String>,
+    pub refresh_token: Option<String>,
+    pub client_id: Option<String>,
+}
+
+impl From<AccountSecrets> for AccountSecretsDto {
+    fn from(secrets: AccountSecrets) -> Self {
+        Self {
+            password: secrets.password,
+            refresh_token: secrets.refresh_token,
+            client_id: secrets.client_id,
+        }
+    }
+}
+
+// ---------- 导出 ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSkippedDto {
+    pub email: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTextDto {
+    pub text: String,
+    pub exported: usize,
+    pub skipped: Vec<ExportSkippedDto>,
+}
+
+impl From<Exported> for ExportTextDto {
+    fn from(exported: Exported) -> Self {
+        Self {
+            text: exported.text,
+            exported: exported.exported,
+            skipped: skipped(exported.skipped),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSaveDto {
+    /// 用户在保存对话框里点了取消时为 false
+    pub saved: bool,
+    pub path: Option<String>,
+    pub exported: usize,
+    pub skipped: Vec<ExportSkippedDto>,
+}
+
+pub fn skipped(list: Vec<freemail_core::export::Skipped>) -> Vec<ExportSkippedDto> {
+    list.into_iter()
+        .map(|item| ExportSkippedDto {
+            email: item.email,
+            reason: item.reason,
+        })
+        .collect()
+}
+
+// ---------- 分组 ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDto {
+    pub id: i64,
+    pub name: String,
+}
+
+impl From<Group> for GroupDto {
+    fn from(group: Group) -> Self {
+        Self {
+            id: group.id,
+            name: group.name,
+        }
+    }
+}
+
+// ---------- 邮局 ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDto {
+    pub id: i64,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub security: ImapSecurity,
+    pub accept_invalid_certs: bool,
+    pub smtp: Option<SmtpEndpoint>,
+    pub domains: Vec<String>,
+    /// 有多少个账号在使用这个邮局
+    pub account_count: usize,
+}
+
+impl ServerDto {
+    pub fn new(server: MailServer, account_count: usize) -> Self {
+        Self {
+            id: server.id,
+            name: server.name,
+            host: server.host,
+            port: server.port,
+            security: server.security,
+            accept_invalid_certs: server.accept_invalid_certs,
+            domains: server.domains,
+            smtp: server.smtp,
+            account_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInputDto {
+    /// 不传或为 null 表示新建
+    #[serde(default)]
+    pub id: Option<i64>,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub security: ImapSecurity,
+    pub accept_invalid_certs: bool,
+    pub smtp: Option<SmtpEndpoint>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+impl From<ServerInputDto> for MailServerInput {
+    fn from(input: ServerInputDto) -> Self {
+        Self {
+            id: input.id,
+            name: input.name,
+            host: input.host,
+            port: input.port,
+            security: input.security,
+            accept_invalid_certs: input.accept_invalid_certs,
+            domains: input.domains,
+            smtp: input.smtp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSaveResult {
+    pub server: ServerDto,
+    /// 连接参数变了、需要重新验证使用它的账号时，随即启动的探测任务
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailProtocol {
+    #[default]
+    Imap,
+    Smtp,
+}
+
+// ---------- 导入 ----------
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImportOptionsDto {
+    pub server_id: Option<i64>,
+    pub group_id: Option<i64>,
+}
+
+impl From<ImportOptionsDto> for ImportOptions {
+    fn from(options: ImportOptionsDto) -> Self {
+        Self {
+            server_id: options.server_id,
+            group_id: options.group_id,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,9 +329,47 @@ impl From<InvalidLine> for ImportInvalidLineDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImportServerCountDto {
+    /// 为 null 表示内置预设，导入时会自动保存成邮局
+    pub server_id: Option<i64>,
+    pub name: String,
+    pub count: usize,
+}
+
+impl From<ServerCount> for ImportServerCountDto {
+    fn from(item: ServerCount) -> Self {
+        Self {
+            server_id: item.server_id,
+            name: item.name,
+            count: item.count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDomainCountDto {
+    pub domain: String,
+    pub count: usize,
+}
+
+impl From<DomainCount> for ImportDomainCountDto {
+    fn from(item: DomainCount) -> Self {
+        Self {
+            domain: item.domain,
+            count: item.count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportPreviewDto {
     pub total: usize,
     pub valid: usize,
+    pub microsoft: usize,
+    pub servers: Vec<ImportServerCountDto>,
+    pub unmatched: Vec<ImportDomainCountDto>,
     pub invalid: Vec<ImportInvalidLineDto>,
     pub duplicates: usize,
     pub existing: usize,
@@ -107,6 +381,9 @@ impl From<ImportPreview> for ImportPreviewDto {
         Self {
             total: preview.total,
             valid: preview.valid,
+            microsoft: preview.microsoft,
+            servers: preview.servers.into_iter().map(Into::into).collect(),
+            unmatched: preview.unmatched.into_iter().map(Into::into).collect(),
             invalid: preview.invalid.into_iter().map(Into::into).collect(),
             duplicates: preview.duplicates,
             existing: preview.existing,
@@ -121,6 +398,8 @@ pub struct ImportRunResultDto {
     pub added: Vec<i64>,
     pub skipped_existing: usize,
     pub invalid: usize,
+    /// 因为找不到邮局而没有导入的账号数
+    pub unmatched: usize,
     pub job_id: Option<String>,
 }
 
@@ -187,7 +466,7 @@ pub struct MsLoginFinishedEvent {
     pub error: Option<String>,
 }
 
-// ---------- 自定义 IMAP ----------
+// ---------- 单个自定义账号 ----------
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,11 +494,24 @@ pub struct ImapConfigDto {
     pub email: String,
     pub login_name: Option<String>,
     pub password: String,
+    /// 选了已保存的邮局时传它；传了就忽略下面四项
+    #[serde(default)]
+    pub server_id: Option<i64>,
+    /// 只填邮箱密码时由核心库按已登记域名找邮局；空主机不表示推测服务器。
+    #[serde(default)]
     pub host: String,
+    #[serde(default = "default_imap_port")]
     pub port: u16,
+    #[serde(default = "default_imap_security")]
     pub security: ImapSecurity,
+    #[serde(default)]
     pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub group_id: Option<i64>,
 }
+
+fn default_imap_port() -> u16 { 993 }
+fn default_imap_security() -> ImapSecurity { ImapSecurity::Tls }
 
 impl From<ImapConfigDto> for ImapConfigInput {
     fn from(config: ImapConfigDto) -> Self {
@@ -227,10 +519,12 @@ impl From<ImapConfigDto> for ImapConfigInput {
             email: config.email,
             login_name: config.login_name,
             password: config.password,
+            server_id: config.server_id,
             host: config.host,
             port: config.port,
             security: config.security,
             accept_invalid_certs: config.accept_invalid_certs,
+            group_id: config.group_id,
         }
     }
 }
@@ -287,6 +581,19 @@ mod tests {
 
     use super::*;
 
+    fn server() -> MailServer {
+        MailServer {
+            id: 3,
+            name: "公司邮局".into(),
+            host: "mail.corp.com".into(),
+            port: 993,
+            security: ImapSecurity::Tls,
+            accept_invalid_certs: true,
+            domains: vec!["corp.com".into()],
+            smtp: Some(SmtpEndpoint { host: "smtp.corp.com".into(), port: 587, security: ImapSecurity::StartTls }),
+        }
+    }
+
     /// 序列化结果必须和 `src/ipc/types.ts` 里的字段名、取值一致。
     #[test]
     fn 账号的字段名和取值与前端约定一致() {
@@ -298,17 +605,16 @@ mod tests {
             channel: Some(Channel::Graph),
             auth_kind: AuthKind::OAuth2,
             login_name: None,
-            imap_host: None,
-            imap_port: None,
-            imap_security: None,
-            tls_accept_invalid: false,
+            server_id: None,
+            group_id: Some(2),
+            note: Some("备用".into()),
             oauth_client_id: Some("cid".into()),
             oauth_token_endpoint: None,
             state: AccountState::AuthRequired,
             last_error: Some("令牌失效".into()),
             created_at: 1700000000000,
         };
-        let json = serde_json::to_value(AccountDto::new(account, true)).unwrap();
+        let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 0)).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -320,6 +626,11 @@ mod tests {
                 "state": "auth_required",
                 "probing": true,
                 "lastError": "令牌失效",
+                "groupId": 2,
+                "note": "备用",
+                "loginName": null,
+                "serverId": null,
+                "serverName": null,
                 "imapHost": null,
                 "imapPort": null,
                 "imapSecurity": null,
@@ -328,6 +639,47 @@ mod tests {
                 "createdAt": 1700000000000i64,
             })
         );
+    }
+
+    #[test]
+    fn 自定义账号带出所属邮局的名称和地址() {
+        let account = Account {
+            id: 8,
+            email: "me@corp.com".into(),
+            display_name: None,
+            provider: Provider::Imap,
+            channel: Some(Channel::Imap),
+            auth_kind: AuthKind::Password,
+            login_name: Some("me".into()),
+            server_id: Some(3),
+            group_id: None,
+            note: None,
+            oauth_client_id: None,
+            oauth_token_endpoint: None,
+            state: AccountState::Ok,
+            last_error: None,
+            created_at: 1,
+        };
+        let servers = HashMap::from([(3, server())]);
+        let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0)).unwrap();
+        assert_eq!(json["serverId"], 3);
+        assert_eq!(json["serverName"], "公司邮局");
+        assert_eq!(json["imapHost"], "mail.corp.com");
+        assert_eq!(json["imapPort"], 993);
+        assert_eq!(json["imapSecurity"], "tls");
+        assert_eq!(json["loginName"], "me");
+    }
+
+    #[test]
+    fn 账号密码输入不依赖手填服务器参数() {
+        for server in [None, Some(9_i64)] {
+            let mut payload = serde_json::json!({"email":"alias@example.test","password":"fixture"});
+            if let Some(id) = server { payload["serverId"] = id.into(); }
+            let config: ImapConfigInput = serde_json::from_value::<ImapConfigDto>(payload).unwrap().into();
+            assert_eq!(config.server_id, server);
+            assert!(config.host.is_empty());
+            assert!(config.login_name.is_none());
+        }
     }
 
     #[test]
@@ -344,6 +696,8 @@ mod tests {
         .unwrap();
         assert_eq!(config.security, ImapSecurity::StartTls);
         assert!(config.accept_invalid_certs);
+        // 不传邮局和分组时就是没有
+        assert_eq!((config.server_id, config.group_id), (None, None));
 
         let options: MsLoginOptions =
             serde_json::from_value(serde_json::json!({ "mode": "graph", "loginHint": "a@b.c" }))
@@ -354,6 +708,71 @@ mod tests {
         // 前端不传任何选项时是一个空对象
         let empty: MsLoginOptions = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(empty.mode.is_none() && empty.login_hint.is_none());
+        let empty: ImportOptionsDto = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!((empty.server_id, empty.group_id), (None, None));
+        let chosen: ImportOptionsDto =
+            serde_json::from_value(serde_json::json!({ "serverId": 3, "groupId": null })).unwrap();
+        assert_eq!((chosen.server_id, chosen.group_id), (Some(3), None));
+    }
+
+    #[test]
+    fn 编辑账号时不传的凭据表示不改() {
+        let edit: AccountEditDto = serde_json::from_value(serde_json::json!({
+            "groupId": 2,
+            "note": "备注",
+            "loginName": null,
+            "serverId": null,
+            "clientId": "cid",
+        }))
+        .unwrap();
+        let edit = AccountEdit::from(edit);
+        assert_eq!(edit.password, None);
+        assert_eq!(edit.refresh_token, None);
+        assert_eq!(edit.group_id, Some(2));
+
+        let edit: AccountEditDto = serde_json::from_value(serde_json::json!({
+            "groupId": null, "note": null, "loginName": null, "serverId": 1, "clientId": null,
+            "password": "", "refreshToken": "T",
+        }))
+        .unwrap();
+        // 空串和"不传"是两回事：空串表示清空
+        assert_eq!(edit.password.as_deref(), Some(""));
+        assert_eq!(edit.refresh_token.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn 邮局的字段名() {
+        assert_eq!(
+            serde_json::to_value(ServerDto::new(server(), 5)).unwrap(),
+            serde_json::json!({
+                "id": 3,
+                "name": "公司邮局",
+                "host": "mail.corp.com",
+                "port": 993,
+                "security": "tls",
+                "acceptInvalidCerts": true,
+                "domains": ["corp.com"],
+                "smtp": { "host": "smtp.corp.com", "port": 587, "security": "starttls" },
+                "accountCount": 5,
+            })
+        );
+
+        let input: ServerInputDto = serde_json::from_value(serde_json::json!({
+            "name": "新邮局", "host": "mx.example.com", "port": 993,
+            "security": "tls", "acceptInvalidCerts": false,
+        }))
+        .unwrap();
+        let input = MailServerInput::from(input);
+        assert_eq!(input.id, None);
+        assert!(input.domains.is_empty());
+        assert_eq!(input.smtp, None);
+        let with_smtp: ServerInputDto = serde_json::from_value(serde_json::json!({
+            "name": "自建邮局", "host": "imap.example.test", "port": 993,
+            "security": "tls", "acceptInvalidCerts": false,
+            "smtp": {"host": "smtp.example.test", "port": 587, "security": "starttls"}
+        })).unwrap();
+        let smtp = MailServerInput::from(with_smtp).smtp.unwrap();
+        assert_eq!((smtp.host.as_str(), smtp.port, smtp.security), ("smtp.example.test", 587, ImapSecurity::StartTls));
     }
 
     #[test]

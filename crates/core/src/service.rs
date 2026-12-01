@@ -1,8 +1,11 @@
 //! 面向界面层的操作入口。把存储、授权、探测这些部件组装起来，
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
+mod receiving;
+
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -11,15 +14,17 @@ use crate::auth::login::PendingLogin;
 use crate::auth::microsoft::{self, BUILTIN_CLIENT_ID, LoginMode};
 use crate::auth::token::TokenManager;
 use crate::error::{Error, Result};
+use crate::export::{self, Exported};
 use crate::http::{HttpClient, ReqwestClient};
 use crate::imap::check::{self, ConnTestReport};
 use crate::imap::conn::{ConnFailureKind, ImapAuth, ImapEndpoint};
 use crate::imap::presets;
-use crate::import::{self, InvalidLine};
+use crate::import::{self, InvalidLine, MicrosoftEntry, Parsed, PasswordEntry};
 use crate::model::{
-    Account, AccountState, AuthKind, Channel, ImapSecurity, NewAccount, Provider, SecretKind,
+    Account, AccountState, AccountUpdate, Group, ImapSecurity, MailServer, MailServerInput,
+    NewAccount, Provider, SecretKind, clean_server_host, domain_of,
 };
-use crate::probe::{self, ChannelTester, LiveTester, ProbeOutcome};
+use crate::probe::{self, ChannelTester, LiveTester, ProbeOutcome, server_endpoint};
 use crate::secrets::{Cipher, KeyStore};
 use crate::store::Store;
 
@@ -28,12 +33,41 @@ const PREVIEW_SAMPLE: usize = 5;
 /// 浏览器登录最长等待时间。
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// 导入时的选项。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// 手动指定的邮局：二段式的行全部使用它。为空则按域名自动匹配
+    pub server_id: Option<i64>,
+    /// 导入到哪个分组，为空表示不分组
+    pub group_id: Option<i64>,
+}
+
+/// 预览里"某个邮局将导入多少个账号"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCount {
+    /// 为空表示这是内置预设，还没有保存成邮局，导入时会自动创建
+    pub server_id: Option<i64>,
+    pub name: String,
+    pub count: usize,
+}
+
+/// 预览里"某个域名有多少个账号找不到邮局"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainCount {
+    pub domain: String,
+    pub count: usize,
+}
+
 /// 导入前的预览。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportPreview {
     pub total: usize,
-    /// 可以导入的账号数（已去掉格式错误、文本内重复和库里已有的）
+    /// 将被导入的账号数：微软账号加上匹配到邮局的密码账号
     pub valid: usize,
+    pub microsoft: usize,
+    pub servers: Vec<ServerCount>,
+    /// 找不到邮局、不会被导入的域名
+    pub unmatched: Vec<DomainCount>,
     pub invalid: Vec<InvalidLine>,
     pub duplicates: usize,
     pub existing: usize,
@@ -46,18 +80,49 @@ pub struct ImportInserted {
     pub added: Vec<i64>,
     pub skipped_existing: usize,
     pub invalid: usize,
+    /// 因为找不到邮局而没有导入的账号数
+    pub unmatched: usize,
 }
 
-/// 添加自定义 IMAP 账号时用户填写的内容。
+/// 添加单个自定义账号时用户填写的内容。
 #[derive(Debug, Clone)]
 pub struct ImapConfigInput {
     pub email: String,
     pub login_name: Option<String>,
     pub password: String,
+    /// 选择已有邮局时填它，优先于域名和手填设置；未选择且 host 留空时只匹配已登记域名。
+    pub server_id: Option<i64>,
     pub host: String,
     pub port: u16,
     pub security: ImapSecurity,
     pub accept_invalid_certs: bool,
+    pub group_id: Option<i64>,
+}
+
+/// 编辑账号时提交的内容。分组、备注等字段是整体替换；
+/// 密码和刷新令牌为 `None` 表示不改动。
+#[derive(Debug, Clone, Default)]
+pub struct AccountEdit {
+    pub group_id: Option<i64>,
+    pub note: Option<String>,
+    /// 仅自定义账号
+    pub login_name: Option<String>,
+    /// 仅自定义账号，必填
+    pub server_id: Option<i64>,
+    /// 仅微软账号；为空或等于内置应用的标识表示使用内置应用
+    pub client_id: Option<String>,
+    pub password: Option<String>,
+    /// 仅微软账号
+    pub refresh_token: Option<String>,
+}
+
+/// 账号的凭据明文，供用户在编辑窗口里查看和复制。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSecrets {
+    pub password: Option<String>,
+    pub refresh_token: Option<String>,
+    /// 微软账号实际使用的应用标识；自定义账号为空
+    pub client_id: Option<String>,
 }
 
 /// 批量探测时每完成一个账号汇报一次。
@@ -71,6 +136,7 @@ pub struct ProbeReport {
 pub struct Core {
     store: Arc<Store>,
     tokens: TokenManager,
+    mailbox_locks: Mutex<HashMap<i64, Weak<tokio::sync::Mutex<()>>>>,
     tester: Arc<dyn ChannelTester>,
     http: Arc<dyn HttpClient>,
 }
@@ -93,10 +159,24 @@ impl Core {
     ) -> Self {
         Self {
             tokens: TokenManager::new(store.clone(), http.clone()),
+            mailbox_locks: Mutex::new(HashMap::new()),
             store,
             tester,
             http,
         }
+    }
+
+    // ---------- Apple 隐藏邮件地址（仅本机关联） ----------
+    pub fn apple_alias_list(&self) -> Result<Vec<crate::model::AppleMailAlias>> {
+        self.store.list_apple_aliases()
+    }
+
+    pub fn apple_alias_save(&self, address: &str, account_id: i64) -> Result<()> {
+        self.store.save_apple_alias(address, account_id)
+    }
+
+    pub fn apple_alias_remove(&self, address: &str) -> Result<()> {
+        self.store.remove_apple_alias(address)
     }
 
     // ---------- 账号 ----------
@@ -109,6 +189,10 @@ impl Core {
         self.store.get_account(id)
     }
 
+    pub fn set_accounts_note(&self, ids: &[i64], note: Option<&str>) -> Result<usize> {
+        self.store.set_accounts_note(ids, note)
+    }
+
     pub fn remove_accounts(&self, ids: &[i64]) -> Result<usize> {
         let removed = self.store.delete_accounts(ids)?;
         for id in ids {
@@ -117,59 +201,442 @@ impl Core {
         Ok(removed)
     }
 
-    // ---------- 四段式导入 ----------
+    /// 编辑账号。返回更新后的账号，以及是否需要重新验证登录
+    /// （改了凭据、应用标识、登录名或邮局时需要）。
+    pub fn edit_account(&self, id: i64, edit: &AccountEdit) -> Result<(Account, bool)> {
+        let account = self.store.get_account(id)?;
+        let note = non_empty(edit.note.as_deref());
 
-    pub fn import_preview(&self, text: &str) -> Result<ImportPreview> {
-        let parsed = import::parse(text);
-        let existing = self.store.existing_emails()?;
-        let (known, fresh): (Vec<_>, Vec<_>) = parsed
-            .entries
+        let (update, mut needs_probe) = match account.provider {
+            Provider::Microsoft => {
+                let client_id = normalize_client_id(edit.client_id.as_deref())?;
+                let changed = client_id != account.oauth_client_id;
+                let update = AccountUpdate {
+                    login_name: None,
+                    server_id: None,
+                    group_id: edit.group_id,
+                    note,
+                    oauth_client_id: client_id,
+                };
+                (update, changed)
+            }
+            Provider::Imap => {
+                let server_id = edit
+                    .server_id
+                    .ok_or_else(|| Error::Invalid("请为这个账号选择一个邮局".into()))?;
+                let login_name = non_empty(edit.login_name.as_deref())
+                    .filter(|name| !name.eq_ignore_ascii_case(&account.email));
+                let changed =
+                    Some(server_id) != account.server_id || login_name != account.login_name;
+                let update = AccountUpdate {
+                    login_name,
+                    server_id: Some(server_id),
+                    group_id: edit.group_id,
+                    note,
+                    oauth_client_id: None,
+                };
+                (update, changed)
+            }
+        };
+
+        // 先检查凭据是否合规，再动数据库，避免只改了一半
+        let new_password = match (&edit.password, account.provider) {
+            (None, _) => None,
+            (Some(password), Provider::Imap) if password.is_empty() => {
+                return Err(Error::Invalid("密码不能为空".into()));
+            }
+            (Some(password), _) => Some(password.as_str()),
+        };
+        let new_token = match (&edit.refresh_token, account.provider) {
+            (None, _) | (Some(_), Provider::Imap) => None,
+            (Some(token), Provider::Microsoft) => {
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(Error::Invalid("刷新令牌不能为空".into()));
+                }
+                if token.contains(char::is_whitespace) {
+                    return Err(Error::Invalid(
+                        "刷新令牌中间有空白字符，可能是复制时被截断或换行".into(),
+                    ));
+                }
+                Some(token)
+            }
+        };
+
+        self.store.update_account(id, &update)?;
+        if let Some(password) = new_password {
+            if password.is_empty() {
+                self.store.delete_secret(id, SecretKind::Password)?;
+            } else {
+                self.store.put_secret(id, SecretKind::Password, password)?;
+            }
+            // 微软账号的密码不参与登录，改它不需要重新验证
+            needs_probe |= account.provider == Provider::Imap;
+        }
+        if let Some(token) = new_token {
+            self.store.put_secret(id, SecretKind::RefreshToken, token)?;
+            needs_probe = true;
+        }
+        if needs_probe {
+            // 旧凭据换出来的访问令牌不能再用
+            self.tokens.forget(id);
+        }
+        Ok((self.store.get_account(id)?, needs_probe))
+    }
+
+    /// 取出账号的凭据明文。只在用户点击查看时调用。
+    pub fn account_secrets(&self, id: i64) -> Result<AccountSecrets> {
+        let account = self.store.get_account(id)?;
+        Ok(AccountSecrets {
+            password: self.store.get_secret(id, SecretKind::Password)?,
+            refresh_token: self.store.get_secret(id, SecretKind::RefreshToken)?,
+            client_id: (account.provider == Provider::Microsoft).then(|| {
+                account
+                    .oauth_client_id
+                    .unwrap_or_else(|| BUILTIN_CLIENT_ID.to_string())
+            }),
+        })
+    }
+
+    /// 导出账号文本。`ids` 为空表示导出全部。
+    pub fn export(&self, ids: Option<&[i64]>) -> Result<Exported> {
+        match ids {
+            Some(ids) => export::export(&self.store, ids),
+            None => {
+                let all: Vec<i64> = self.store.list_accounts()?.iter().map(|a| a.id).collect();
+                export::export(&self.store, &all)
+            }
+        }
+    }
+
+    // ---------- 分组 ----------
+
+    pub fn list_groups(&self) -> Result<Vec<Group>> {
+        self.store.list_groups()
+    }
+
+    pub fn create_group(&self, name: &str) -> Result<Group> {
+        self.store.create_group(name)
+    }
+
+    pub fn rename_group(&self, id: i64, name: &str) -> Result<Group> {
+        self.store.rename_group(id, name)
+    }
+
+    pub fn delete_group(&self, id: i64) -> Result<()> {
+        self.store.delete_group(id)
+    }
+
+    pub fn set_accounts_group(&self, ids: &[i64], group_id: Option<i64>) -> Result<usize> {
+        self.store.set_accounts_group(ids, group_id)
+    }
+
+    // ---------- 邮局 ----------
+
+    /// 全部邮局，以及各自被多少个账号使用。
+    pub fn list_servers(&self) -> Result<Vec<(MailServer, usize)>> {
+        let usage = self.store.server_usage()?;
+        Ok(self
+            .store
+            .list_servers()?
+            .into_iter()
+            .map(|server| {
+                let count = usage.get(&server.id).copied().unwrap_or(0);
+                (server, count)
+            })
+            .collect())
+    }
+
+    /// 新建或修改邮局。修改了连接参数时，返回使用它的账号编号，调用方应当重新验证这些账号。
+    pub fn save_server(&self, input: &MailServerInput) -> Result<(MailServer, Vec<i64>)> {
+        let before = match input.id {
+            Some(id) => Some(server_endpoint(&self.store.get_server(id)?)),
+            None => None,
+        };
+        let saved = self.store.save_server(input)?;
+        let affected = match before {
+            Some(before) if before != server_endpoint(&saved) => {
+                self.store.accounts_by_server(saved.id)?
+            }
+            _ => Vec::new(),
+        };
+        Ok((saved, affected))
+    }
+
+    pub fn delete_server(&self, id: i64) -> Result<()> {
+        self.store.delete_server(id)
+    }
+
+    /// 检查一份邮局配置能否连通：只测连接、加密和问候，不需要账号。
+    pub async fn test_server(&self, input: &MailServerInput) -> Result<ConnTestReport> {
+        let endpoint = validate_endpoint(
+            &input.host,
+            input.port,
+            input.security,
+            input.accept_invalid_certs,
+        )?;
+        Ok(check::run_handshake(&endpoint).await)
+    }
+
+    // ---------- 导入 ----------
+
+    fn parse_import(&self, text: &str) -> Result<Parsed> {
+        let aliases = self.store.list_apple_aliases()?.into_iter().map(|alias|alias.address).collect();
+        Ok(import::parse_with_aliases(text, &aliases))
+    }
+
+    pub fn import_preview(&self, text: &str, options: &ImportOptions) -> Result<ImportPreview> {
+        let parsed = self.parse_import(text)?;
+        let plan = self.plan_import(&parsed, options)?;
+        if let Some(group_id) = options.group_id
+            && !self.store.list_groups()?.iter().any(|g| g.id == group_id)
+        {
+            return Err(Error::Invalid("所选的分组不存在，可能已被删除".into()));
+        }
+
+        // 按出现的先后汇总：每个邮局几个、每个未匹配的域名几个
+        let mut servers: Vec<ServerCount> = Vec::new();
+        let mut unmatched: Vec<DomainCount> = Vec::new();
+        for (_, target) in &plan.password {
+            match target {
+                Target::Saved(server) => {
+                    match servers.iter_mut().find(|s| s.server_id == Some(server.id)) {
+                        Some(entry) => entry.count += 1,
+                        None => servers.push(ServerCount {
+                            server_id: Some(server.id),
+                            name: server.name.clone(),
+                            count: 1,
+                        }),
+                    }
+                }
+                Target::Preset { host } => {
+                    match servers.iter_mut().find(|s| s.server_id.is_none() && s.name == *host) {
+                        Some(entry) => entry.count += 1,
+                        None => servers.push(ServerCount {
+                            server_id: None,
+                            name: host.clone(),
+                            count: 1,
+                        }),
+                    }
+                }
+                Target::Unmatched { domain } => match unmatched.iter_mut().find(|d| d.domain == *domain) {
+                    Some(entry) => entry.count += 1,
+                    None => unmatched.push(DomainCount {
+                        domain: domain.clone(),
+                        count: 1,
+                    }),
+                },
+            }
+        }
+
+        let matched: Vec<&str> = plan
+            .password
             .iter()
-            .partition(|entry| existing.contains(&entry.email.to_lowercase()));
-
+            .filter(|(_, target)| !matches!(target, Target::Unmatched { .. }))
+            .map(|(entry, _)| entry.email.as_str())
+            .collect();
         Ok(ImportPreview {
             total: parsed.total,
-            valid: fresh.len(),
+            valid: plan.microsoft.len() + matched.len(),
+            microsoft: plan.microsoft.len(),
+            servers,
+            unmatched,
             duplicates: parsed.duplicates,
-            existing: known.len(),
-            sample: fresh
+            existing: plan.existing,
+            sample: plan
+                .microsoft
                 .iter()
+                .map(|entry| entry.email.as_str())
+                .chain(matched)
                 .take(PREVIEW_SAMPLE)
-                .map(|entry| entry.email.clone())
+                .map(str::to_string)
                 .collect(),
             invalid: parsed.invalid,
         })
     }
 
-    /// 把文本里的新账号写入数据库。已存在的邮箱跳过，不覆盖。
+    /// 把文本里的新账号写入数据库。已存在的邮箱跳过，不覆盖；找不到邮局的行不导入。
     /// 新账号的状态是"未探测"，调用方随后应当对返回的编号做通道探测。
-    pub fn import_insert(&self, text: &str) -> Result<ImportInserted> {
-        let parsed = import::parse(text);
-        let existing = self.store.existing_emails()?;
-        let (known, fresh): (Vec<_>, Vec<_>) = parsed
-            .entries
-            .iter()
-            .partition(|entry| existing.contains(&entry.email.to_lowercase()));
+    pub fn import_insert(&self, text: &str, options: &ImportOptions) -> Result<ImportInserted> {
+        let parsed = self.parse_import(text)?;
+        let plan = self.plan_import(&parsed, options)?;
 
-        let items: Vec<_> = fresh
-            .iter()
-            .map(|entry| {
-                let mut secrets = vec![(SecretKind::RefreshToken, entry.refresh_token.as_str())];
-                // 密码不参与登录，只为将来导出时原样带回
-                if !entry.password.is_empty() {
-                    secrets.push((SecretKind::Password, entry.password.as_str()));
+        let mut items: Vec<(NewAccount, Vec<(SecretKind, &str)>)> = Vec::new();
+        for entry in &plan.microsoft {
+            let mut secrets = vec![(SecretKind::RefreshToken, entry.refresh_token.as_str())];
+            // 密码不参与登录，只为导出时原样带回
+            if !entry.password.is_empty() {
+                secrets.push((SecretKind::Password, entry.password.as_str()));
+            }
+            items.push((
+                NewAccount::microsoft(entry.email.clone(), Some(entry.client_id.clone()))
+                    .in_group(options.group_id),
+                secrets,
+            ));
+        }
+
+        let mut unmatched = 0;
+        // 同一个内置预设在一次导入里只创建一次邮局
+        let mut created: HashMap<String, i64> = HashMap::new();
+        for (entry, target) in &plan.password {
+            let server_id = match target {
+                Target::Saved(server) => server.id,
+                Target::Preset { host } => match created.get(host) {
+                    Some(id) => *id,
+                    None => {
+                        let server = self.ensure_server(host, 993, ImapSecurity::Tls, false)?;
+                        created.insert(host.clone(), server.id);
+                        server.id
+                    }
+                },
+                Target::Unmatched { .. } => {
+                    unmatched += 1;
+                    continue;
                 }
-                (
-                    NewAccount::microsoft(entry.email.clone(), Some(entry.client_id.clone())),
-                    secrets,
-                )
-            })
-            .collect();
+            };
+            // 内置预设对应的域名顺带归到这个邮局名下，以后同域名直接命中
+            if matches!(target, Target::Preset { .. })
+                && let Some(domain) = domain_of(&entry.email)
+            {
+                self.store.bind_domain_if_free(server_id, &domain)?;
+            }
+            items.push((
+                NewAccount::password(entry.email.clone(), server_id, AccountState::New)
+                    .in_group(options.group_id),
+                vec![(SecretKind::Password, entry.password.as_str())],
+            ));
+        }
 
         Ok(ImportInserted {
             added: self.store.insert_accounts(&items)?,
-            skipped_existing: known.len(),
+            skipped_existing: plan.existing,
             invalid: parsed.invalid.len(),
+            unmatched,
+        })
+    }
+
+    /// 决定每一行怎么处理：跳过已存在的，给二段式的行找邮局。
+    fn plan_import<'a>(
+        &self,
+        parsed: &'a Parsed,
+        options: &ImportOptions,
+    ) -> Result<ImportPlan<'a>> {
+        let existing: HashSet<String> = self.store.existing_emails()?;
+        let manual = match options.server_id {
+            Some(id) => Some(self.store.get_server(id).map_err(|error| match error {
+                Error::NotFound => Error::Invalid("所选的邮局不存在，可能已被删除".into()),
+                other => other,
+            })?),
+            None => None,
+        };
+
+        let mut plan = ImportPlan::default();
+        for entry in &parsed.microsoft {
+            if existing.contains(&entry.email.to_lowercase()) {
+                plan.existing += 1;
+            } else {
+                plan.microsoft.push(entry);
+            }
+        }
+
+        // 同一个域名只查一次
+        let mut by_domain: HashMap<String, Target> = HashMap::new();
+        for entry in &parsed.password {
+            if existing.contains(&entry.email.to_lowercase()) {
+                plan.existing += 1;
+                continue;
+            }
+            let target = match &manual {
+                Some(server) => Target::Saved(server.clone()),
+                None => {
+                    // 解析阶段已经确认过地址里有合法的域名
+                    let domain = domain_of(&entry.email).unwrap_or_default();
+                    match by_domain.get(&domain) {
+                        Some(target) => target.clone(),
+                        None => {
+                            let target = self.match_server(&domain)?;
+                            by_domain.insert(domain, target.clone());
+                            target
+                        }
+                    }
+                }
+            };
+            if let Target::Saved(server) = &target {
+                check_password_imap_host(&server.host)?;
+            }
+            plan.password.push((entry, target));
+        }
+        Ok(plan)
+    }
+
+    /// 按域名找邮局：先找用户保存的，再找内置预设。
+    fn match_server(&self, domain: &str) -> Result<Target> {
+        if let Some(server) = self.store.find_server_by_domain(domain)? {
+            return Ok(Target::Saved(server));
+        }
+        // 已进邮局管理清单的域名以用户当前保存的归属为准，删除或解绑后不回落到旧预设。
+        let legacy_preset = if crate::store::is_catalog_domain(domain)? { None } else { presets::known(domain) };
+        let Some(preset) = legacy_preset else {
+            return Ok(Target::Unmatched {
+                domain: domain.to_string(),
+            });
+        };
+        // 预设对应的服务器可能已经保存过，只是这个域名还没挂上去
+        Ok(
+            match self.store.find_server_by_endpoint(
+                &preset.host,
+                preset.port,
+                preset.security,
+                false,
+            )? {
+                Some(server) => Target::Saved(server),
+                None => Target::Preset { host: preset.host },
+            },
+        )
+    }
+
+    /// 找到连接参数相同的邮局；没有就新建一个，名称取服务器地址。
+    fn ensure_server(
+        &self,
+        host: &str,
+        port: u16,
+        security: ImapSecurity,
+        accept_invalid_certs: bool,
+    ) -> Result<MailServer> {
+        if let Some(server) =
+            self.store
+                .find_server_by_endpoint(host, port, security, accept_invalid_certs)?
+        {
+            return Ok(server);
+        }
+
+        let host = host.trim().to_ascii_lowercase();
+        let base = if port == 993 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        // 同名的邮局已经存在（参数不同）时，在名称后面加序号
+        let taken: HashSet<String> = self
+            .store
+            .list_servers()?
+            .into_iter()
+            .map(|server| server.name.to_lowercase())
+            .collect();
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base} ({n})")))
+            .find(|candidate| !taken.contains(&candidate.to_lowercase()))
+            .expect("序号可以一直加下去，总能找到没用过的名称");
+
+        self.store.save_server(&MailServerInput {
+            smtp: None,
+            id: None,
+            name,
+            host,
+            port,
+            security,
+            accept_invalid_certs,
+            domains: Vec::new(),
         })
     }
 
@@ -223,16 +690,26 @@ impl Core {
         }
     }
 
-    // ---------- 自定义 IMAP ----------
+    // ---------- 单个自定义账号 ----------
+
+    pub fn imap_preset(&self, email: &str) -> Result<Option<presets::ImapPreset>> {
+        if self.store.is_saved_apple_alias(email)? {
+            return Ok(None);
+        }
+        Ok(presets::lookup(email))
+    }
 
     pub async fn test_imap(&self, input: &ImapConfigInput) -> Result<ConnTestReport> {
-        let (endpoint, auth) = validate_imap(input)?;
+        let (_, endpoint, auth) = self.validate_imap(input)?;
         Ok(check::run(&endpoint, &auth).await)
     }
 
-    /// 添加自定义 IMAP 账号。保存前先完整连一次，连不通就不保存。
+    /// 添加自定义账号。保存前先完整连一次，连不通就不保存。
+    ///
+    /// 手选或自动匹配到的邮局只作为账号引用，不改域名归属。显式手填端点时才复用或
+    /// 创建该端点对应的邮局，并尝试绑定尚无归属的域名。
     pub async fn add_imap(&self, input: &ImapConfigInput) -> Result<Account> {
-        let (endpoint, auth) = validate_imap(input)?;
+        let (saved_id, endpoint, auth) = self.validate_imap(input)?;
         let email = input.email.trim();
         if self.store.find_account_by_email(email)?.is_some() {
             return Err(Error::Invalid(format!("账号 {email} 已存在")));
@@ -248,29 +725,87 @@ impl Core {
             });
         }
 
-        let login_name = input
-            .login_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && *name != email)
-            .map(str::to_string);
-        let id = self.store.insert_account(
-            &NewAccount {
-                email: email.to_string(),
-                provider: Provider::Imap,
-                channel: Some(Channel::Imap),
-                auth_kind: AuthKind::Password,
-                login_name,
-                imap_host: Some(endpoint.host),
-                imap_port: Some(endpoint.port),
-                imap_security: Some(endpoint.security),
-                tls_accept_invalid: endpoint.accept_invalid_certs,
-                oauth_client_id: None,
-                state: AccountState::Ok,
-            },
-            &[(SecretKind::Password, input.password.as_str())],
+        let (server_id, domain_to_bind) = match saved_id {
+            Some(id) => (id, None),
+            None => {
+                let server = self.ensure_server(
+                    &endpoint.host,
+                    endpoint.port,
+                    endpoint.security,
+                    endpoint.accept_invalid_certs,
+                )?;
+                (server.id, domain_of(email))
+            }
+        };
+
+        let mut account =
+            NewAccount::password(email, server_id, AccountState::Ok).in_group(input.group_id);
+        account.login_name = non_empty(input.login_name.as_deref())
+            .filter(|name| !name.eq_ignore_ascii_case(email));
+        let id = self.store.insert_verified_imap(
+            &account, &input.password, &endpoint, domain_to_bind.as_deref(),
         )?;
         self.store.get_account(id)
+    }
+
+    /// 检查用户填写的内容，整理成连接参数。
+    fn validate_imap(&self, input: &ImapConfigInput) -> Result<(Option<i64>, ImapEndpoint, ImapAuth)> {
+        let email = input.email.trim();
+        let domain = domain_of(email)
+            .filter(|_| import::looks_like_email(email))
+            .ok_or_else(|| Error::Invalid("请填写完整的邮箱地址".into()))?;
+        self.check_login_address(email, &domain)?;
+        if presets::is_microsoft(email) {
+            return Err(Error::Invalid(
+                "微软邮箱不支持密码登录，请改用\u{201c}微软登录\u{201d}或\u{201c}批量导入\u{201d}".into(),
+            ));
+        }
+        if input.password.is_empty() {
+            return Err(Error::Invalid("请填写密码或授权码".into()));
+        }
+
+        let saved = match input.server_id {
+            Some(id) => Some(self.store.get_server(id).map_err(|error| match error {
+                Error::NotFound => Error::Invalid("所选的邮局不存在，可能已被删除".into()),
+                other => other,
+            })?),
+            None if input.host.trim().is_empty() => Some(
+                self.store.find_server_by_domain(&domain)?.ok_or_else(||
+                    Error::Invalid("没有匹配此域名的邮局，请选择已有邮局或手动填写服务器地址".into())
+                )?
+            ),
+            None => None,
+        };
+        let endpoint = match &saved {
+            Some(server) => server_endpoint(server),
+            None => validate_endpoint(
+                &input.host,
+                input.port,
+                input.security,
+                input.accept_invalid_certs,
+            )?,
+        };
+
+        check_password_imap_host(&endpoint.host)?;
+        let user = non_empty(input.login_name.as_deref()).unwrap_or_else(|| email.to_string());
+        Ok((
+            saved.map(|server| server.id),
+            endpoint,
+            ImapAuth::Password {
+                user,
+                password: input.password.clone(),
+            },
+        ))
+    }
+
+    /// 已登记的隐藏地址不能充当密码或微软授权的登录账号。
+    fn check_login_address(&self, email: &str, domain: &str) -> Result<()> {
+        if presets::apple_relay_hint(domain).is_some()
+            || (domain == "icloud.com" && self.store.is_saved_apple_alias(email)?)
+        {
+            return Err(Error::Invalid(presets::apple_hidden_hint().into()));
+        }
+        Ok(())
     }
 
     // ---------- 微软登录 ----------
@@ -281,6 +816,9 @@ impl Core {
         mode: LoginMode,
         login_hint: Option<&str>,
     ) -> Result<PendingLogin> {
+        if let Some(email) = login_hint && let Some(domain) = domain_of(email) {
+            self.check_login_address(email, &domain)?;
+        }
         PendingLogin::begin(BUILTIN_CLIENT_ID, mode, login_hint).await
     }
 
@@ -298,6 +836,10 @@ impl Core {
             .as_deref()
             .and_then(microsoft::email_from_id_token)
             .ok_or_else(|| Error::Auth("无法从登录结果里确定邮箱地址".into()))?;
+
+        if let Some(domain) = domain_of(&email) {
+            self.check_login_address(&email, &domain)?;
+        }
 
         let id = match self.store.find_account_by_email(&email)? {
             // 已有的账号重新登录：换成内置应用和新令牌
@@ -324,48 +866,73 @@ impl Core {
     }
 }
 
-/// 检查用户填写的 IMAP 配置，整理成连接参数。
-fn validate_imap(input: &ImapConfigInput) -> Result<(ImapEndpoint, ImapAuth)> {
-    let email = input.email.trim();
-    let host = input.host.trim();
+/// 二段式的一行将使用哪个邮局。
+#[derive(Debug, Clone)]
+enum Target {
+    /// 已保存的邮局
+    Saved(MailServer),
+    /// 内置预设，导入时才保存成邮局
+    Preset { host: String },
+    /// 找不到，不导入
+    Unmatched { domain: String },
+}
 
-    if !email.contains('@') || email.contains(char::is_whitespace) {
-        return Err(Error::Invalid("请填写完整的邮箱地址".into()));
+#[derive(Default)]
+struct ImportPlan<'a> {
+    microsoft: Vec<&'a MicrosoftEntry>,
+    password: Vec<(&'a PasswordEntry, Target)>,
+    /// 库里已经存在、将被跳过的账号数
+    existing: usize,
+}
+
+/// 去掉首尾空白；空串视为没有填。
+/// 即使邮箱地址是自有域名，也不要对微软收信端点发起普通密码登录。
+fn check_password_imap_host(host: &str) -> Result<()> {
+    if host.trim_end_matches('.').eq_ignore_ascii_case(microsoft::IMAP_HOST) {
+        return Err(Error::Invalid("微软收信服务器需要微软授权，请使用微软登录或四段式导入".into()));
     }
-    if presets::is_microsoft(email) {
+    Ok(())
+}
+
+fn non_empty(text: Option<&str>) -> Option<String> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// 整理用户填写的应用标识：空或等于内置应用的标识都表示使用内置应用。
+fn normalize_client_id(client_id: Option<&str>) -> Result<Option<String>> {
+    let Some(client_id) = non_empty(client_id).map(|id| id.to_ascii_lowercase()) else {
+        return Ok(None);
+    };
+    if client_id == BUILTIN_CLIENT_ID {
+        return Ok(None);
+    }
+    if !import::is_guid(&client_id) {
         return Err(Error::Invalid(
-            "微软邮箱不支持密码登录，请改用\u{201c}微软登录\u{201d}或\u{201c}批量导入\u{201d}".into(),
+            "client_id 格式不对，应形如 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx".into(),
         ));
     }
-    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
-        return Err(Error::Invalid("请填写服务器地址，例如 imap.example.com".into()));
-    }
-    if input.port == 0 {
+    Ok(Some(client_id))
+}
+
+/// 检查服务器地址和端口。
+fn validate_endpoint(
+    host: &str,
+    port: u16,
+    security: ImapSecurity,
+    accept_invalid_certs: bool,
+) -> Result<ImapEndpoint> {
+    let host = clean_server_host(host)?;
+    if port == 0 {
         return Err(Error::Invalid("端口号应在 1 到 65535 之间".into()));
     }
-    if input.password.is_empty() {
-        return Err(Error::Invalid("请填写密码或授权码".into()));
-    }
-
-    let user = input
-        .login_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(email);
-
-    Ok((
-        ImapEndpoint {
-            host: host.to_string(),
-            port: input.port,
-            security: input.security,
-            accept_invalid_certs: input.accept_invalid_certs,
-        },
-        ImapAuth::Password {
-            user: user.to_string(),
-            password: input.password.clone(),
-        },
-    ))
+    Ok(ImapEndpoint {
+        host,
+        port,
+        security,
+        accept_invalid_certs,
+    })
 }
 
 #[cfg(test)]
@@ -375,10 +942,15 @@ mod tests {
 
     use super::*;
     use crate::http::fake::{FakeHttp, json};
+    use crate::model::Channel;
     use crate::probe::tests::FakeTester;
-    use crate::store::tests::memory_store;
+    use crate::store::tests::{memory_store, server_input};
 
     const CID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+    const AUTO: ImportOptions = ImportOptions {
+        server_id: None,
+        group_id: None,
+    };
 
     fn core_with(tester: FakeTester) -> (Core, Arc<Store>, Arc<FakeHttp>) {
         let store = Arc::new(memory_store());
@@ -393,6 +965,8 @@ mod tests {
     fn four_part(email: &str, password: &str) -> String {
         format!("{email}----{password}----{CID}----TOKEN-{email}")
     }
+
+    // ---------- 四段式导入 ----------
 
     #[tokio::test]
     async fn 预览时区分新账号重复和已存在() {
@@ -409,14 +983,15 @@ mod tests {
             "坏掉的一行".to_string(),
         ]
         .join("\n");
-        let preview = core.import_preview(&text).unwrap();
+        let preview = core.import_preview(&text, &AUTO).unwrap();
 
         assert_eq!(preview.total, 5);
-        assert_eq!(preview.valid, 2);
+        assert_eq!((preview.valid, preview.microsoft), (2, 2));
         assert_eq!(preview.existing, 1);
         assert_eq!(preview.duplicates, 1);
         assert_eq!(preview.invalid.len(), 1);
         assert_eq!(preview.sample, vec!["new1@outlook.com", "new2@outlook.com"]);
+        assert!(preview.servers.is_empty() && preview.unmatched.is_empty());
         // 预览不写库
         assert_eq!(store.list_accounts().unwrap().len(), 1);
     }
@@ -429,9 +1004,9 @@ mod tests {
             four_part("a@outlook.com", "pw-a"),
             four_part("b@hotmail.com", "")
         );
-        let inserted = core.import_insert(&text).unwrap();
+        let inserted = core.import_insert(&text, &AUTO).unwrap();
         assert_eq!(inserted.added.len(), 2);
-        assert_eq!((inserted.skipped_existing, inserted.invalid), (0, 0));
+        assert_eq!((inserted.skipped_existing, inserted.invalid, inserted.unmatched), (0, 0, 0));
 
         let a = store.get_account(inserted.added[0]).unwrap();
         assert_eq!(a.provider, Provider::Microsoft);
@@ -446,16 +1021,181 @@ mod tests {
         assert_eq!(store.get_secret(inserted.added[1], SecretKind::Password).unwrap(), None);
 
         // 再导入一次：全部跳过，不覆盖
-        let again = core.import_insert(&text).unwrap();
+        let again = core.import_insert(&text, &AUTO).unwrap();
         assert!(again.added.is_empty());
         assert_eq!(again.skipped_existing, 2);
     }
+
+    // ---------- 二段式导入与邮局匹配 ----------
+
+    const MIXED: &str = "u1@corp.com----p1\n\
+                         u2@corp.com----p2\n\
+                         u3@qq.com----code\n\
+                         u4@foxmail.com----code\n\
+                         u5@unknown.net----p5\n\
+                         u6@unknown.net----p6\n\
+                         u7@partner.org----p7";
+
+    #[tokio::test]
+    async fn 按域名自动匹配已保存的邮局和内置预设() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let initial = store.list_servers().unwrap();
+        let qq = store.find_server_by_domain("qq.com").unwrap().unwrap();
+        let corp = store.save_server(&server_input("公司邮局", "mail.corp.com", &["corp.com"])).unwrap();
+        let text = format!("{MIXED}\n{}", four_part("ms@outlook.com", "p"));
+
+        let preview = core.import_preview(&text, &AUTO).unwrap();
+        assert_eq!(preview.total, 8);
+        assert_eq!(preview.microsoft, 1);
+        // 5 个能导入：1 个微软、2 个公司邮局、2 个共用 QQ 的预设
+        assert_eq!(preview.valid, 5);
+        assert_eq!(
+            preview.servers,
+            vec![
+                ServerCount { server_id: Some(corp.id), name: "公司邮局".into(), count: 2 },
+                ServerCount { server_id: Some(qq.id), name: qq.name.clone(), count: 2 },
+            ]
+        );
+        assert_eq!(
+            preview.unmatched,
+            vec![
+                DomainCount { domain: "unknown.net".into(), count: 2 },
+                DomainCount { domain: "partner.org".into(), count: 1 },
+            ]
+        );
+        // 预览不会创建邮局
+        assert_eq!(store.list_servers().unwrap().len(), initial.len() + 1);
+
+        let inserted = core.import_insert(&text, &AUTO).unwrap();
+        assert_eq!(inserted.added.len(), 5);
+        assert_eq!(inserted.unmatched, 3);
+
+        // 两个域名使用同一份初始配置；预览和导入都不会复制邮局。
+        assert_eq!(store.list_servers().unwrap().len(), initial.len() + 1);
+        assert!(qq.smtp.is_some());
+
+        let by_email = |email: &str| store.find_account_by_email(email).unwrap().unwrap();
+        let u1 = by_email("u1@corp.com");
+        assert_eq!((u1.provider, u1.server_id), (Provider::Imap, Some(corp.id)));
+        assert_eq!((u1.channel, u1.state), (Some(Channel::Imap), AccountState::New));
+        assert_eq!(store.get_secret(u1.id, SecretKind::Password).unwrap().as_deref(), Some("p1"));
+        assert_eq!(by_email("u3@qq.com").server_id, Some(qq.id));
+        assert_eq!(by_email("u4@foxmail.com").server_id, Some(qq.id));
+        assert!(store.find_account_by_email("u5@unknown.net").unwrap().is_none());
+
+        // 下次再导入 QQ 邮箱，直接命中刚才保存的邮局
+        let next = core.import_preview("u9@qq.com----code", &AUTO).unwrap();
+        assert_eq!(next.servers, vec![ServerCount { server_id: Some(qq.id), name: qq.name, count: 1 }]);
+    }
+
+    #[tokio::test]
+    async fn 默认邮局解绑或删除后不会通过旧预设重新匹配() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let qq = store.find_server_by_domain("qq.com").unwrap().unwrap();
+        let mut edit = server_input(&qq.name, &qq.host, &["qq.com"]);
+        edit.id = Some(qq.id);
+        edit.smtp = qq.smtp;
+        core.save_server(&edit).unwrap();
+        assert_eq!(core.import_preview("u@foxmail.com----test", &AUTO).unwrap().valid, 0);
+        core.delete_server(qq.id).unwrap();
+        let result = core.import_insert("u@qq.com----test", &AUTO).unwrap();
+        assert_eq!(result.unmatched, 1);
+        assert!(result.added.is_empty());
+        assert!(store.find_server_by_domain("qq.com").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn 微软预设只做端点配置而不接收密码登录() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let ms = store.find_server_by_domain("hotmail.com").unwrap().unwrap();
+        for domain in &ms.domains {
+            assert!(presets::is_microsoft(&format!("user@{domain}")));
+        }
+        let options = ImportOptions { server_id: Some(ms.id), group_id: None };
+        let mut input = imap_input(993);
+        input.email = "user@another.example".into();
+        input.server_id = Some(ms.id);
+        assert!(matches!(core.validate_imap(&input), Err(Error::Invalid(m)) if m.contains("微软授权")));
+        assert!(matches!(core.import_insert("user@another.example----test", &options),
+            Err(Error::Invalid(m)) if m.contains("微软授权")));
+        assert!(store.list_accounts().unwrap().is_empty());
+        let preview = core.import_preview(&four_part("user@hotmail.com", ""), &options).unwrap();
+        assert_eq!((preview.microsoft, preview.valid), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn 手动指定邮局时所有二段式的行都用它() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let initial = store.list_servers().unwrap();
+        store.save_server(&server_input("公司邮局", "mail.corp.com", &["corp.com"])).unwrap();
+        let shared = store.save_server(&server_input("共用邮局", "mx.shared.com", &[])).unwrap();
+        let manual = ImportOptions { server_id: Some(shared.id), group_id: None };
+
+        let preview = core.import_preview(MIXED, &manual).unwrap();
+        assert_eq!(preview.valid, 7);
+        assert_eq!(
+            preview.servers,
+            vec![ServerCount { server_id: Some(shared.id), name: "共用邮局".into(), count: 7 }]
+        );
+        assert!(preview.unmatched.is_empty());
+
+        let inserted = core.import_insert(MIXED, &manual).unwrap();
+        assert_eq!((inserted.added.len(), inserted.unmatched), (7, 0));
+        assert!(store.list_accounts().unwrap().iter().all(|a| a.server_id == Some(shared.id)));
+        // 手动指定不会改变域名的归属，也不会凭空多出邮局
+        assert_eq!(store.list_servers().unwrap().len(), initial.len() + 2);
+        assert_eq!(store.find_server_by_domain("unknown.net").unwrap(), None);
+        assert_eq!(store.find_server_by_domain("corp.com").unwrap().unwrap().name, "公司邮局");
+    }
+
+    #[tokio::test]
+    async fn 导入到指定分组() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let server = store.save_server(&server_input("公司邮局", "mail.corp.com", &["corp.com"])).unwrap();
+        let group = core.create_group("新号").unwrap();
+        let options = ImportOptions { server_id: None, group_id: Some(group.id) };
+
+        let text = format!("u1@corp.com----p1\n{}", four_part("ms@outlook.com", "p"));
+        let inserted = core.import_insert(&text, &options).unwrap();
+        assert_eq!(inserted.added.len(), 2);
+        assert!(store.list_accounts().unwrap().iter().all(|a| a.group_id == Some(group.id)));
+        assert_eq!(store.find_account_by_email("u1@corp.com").unwrap().unwrap().server_id, Some(server.id));
+    }
+
+    #[tokio::test]
+    async fn 指定的邮局或分组不存在时拒绝导入() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let bad_server = ImportOptions { server_id: Some(999), group_id: None };
+        let error = core.import_preview("u@corp.com----p", &bad_server).unwrap_err();
+        assert!(matches!(&error, Error::Invalid(m) if m.contains("邮局不存在")), "{error}");
+        assert!(core.import_insert("u@corp.com----p", &bad_server).is_err());
+
+        let bad_group = ImportOptions { server_id: None, group_id: Some(999) };
+        let error = core.import_preview(&four_part("a@outlook.com", "p"), &bad_group).unwrap_err();
+        assert!(matches!(&error, Error::Invalid(m) if m.contains("分组不存在")), "{error}");
+        assert!(core.import_insert(&four_part("a@outlook.com", "p"), &bad_group).is_err());
+        assert!(store.list_accounts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn 预设的服务器已保存但域名没挂上时复用它() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let initial = store.list_servers().unwrap();
+        let existing = store.save_server(&server_input("我的新浪邮局", "imap.sina.com", &[])).unwrap();
+
+        let preview = core.import_preview("u@sina.com----code", &AUTO).unwrap();
+        assert_eq!(preview.servers[0].server_id, Some(existing.id));
+        core.import_insert("u@sina.com----code", &AUTO).unwrap();
+        assert_eq!(store.list_servers().unwrap().len(), initial.len() + 1);
+    }
+
+    // ---------- 探测 ----------
 
     #[tokio::test]
     async fn 批量探测逐个汇报并写回结果() {
         let (core, store, _) = core_with(FakeTester::default());
         let text: Vec<_> = (0..7).map(|i| four_part(&format!("u{i}@outlook.com"), "p")).collect();
-        let ids = core.import_insert(&text.join("\n")).unwrap().added;
+        let ids = core.import_insert(&text.join("\n"), &AUTO).unwrap().added;
 
         let mut reports = Vec::new();
         // 混入一个不存在的编号，应当被跳过
@@ -482,7 +1222,7 @@ mod tests {
     #[tokio::test]
     async fn 删除账号后不再保留它的令牌缓存() {
         let (core, _, http) = core_with(FakeTester::default());
-        let id = core.import_insert(&four_part("a@outlook.com", "p")).unwrap().added[0];
+        let id = core.import_insert(&four_part("a@outlook.com", "p"), &AUTO).unwrap().added[0];
         core.probe_account(id).await.unwrap();
         let before = http.calls().len();
 
@@ -491,6 +1231,188 @@ mod tests {
         assert!(matches!(core.probe_account(id).await, Err(Error::NotFound)));
         assert_eq!(http.calls().len(), before);
     }
+
+    // ---------- 编辑、查看凭据、导出 ----------
+
+    #[tokio::test]
+    async fn 编辑微软账号的凭据后需要重新验证() {
+        let (core, store, http) = core_with(FakeTester::default());
+        let id = core.import_insert(&four_part("a@outlook.com", "old-pw"), &AUTO).unwrap().added[0];
+        core.probe_account(id).await.unwrap();
+        let group = core.create_group("主力").unwrap();
+
+        // 只改分组和备注：不需要重新验证
+        let unchanged = AccountEdit {
+            group_id: Some(group.id),
+            note: Some("  常用  ".into()),
+            client_id: Some(CID.to_uppercase()),
+            ..Default::default()
+        };
+        let (account, needs_probe) = core.edit_account(id, &unchanged).unwrap();
+        assert!(!needs_probe);
+        assert_eq!((account.group_id, account.note.as_deref()), (Some(group.id), Some("常用")));
+        assert_eq!(account.oauth_client_id.as_deref(), Some(CID));
+
+        // 换了令牌：需要重新验证，而且之前缓存的访问令牌作废
+        let calls_before = http.calls().len();
+        let new_token = AccountEdit {
+            group_id: Some(group.id),
+            client_id: Some(CID.into()),
+            refresh_token: Some(" NEW-TOKEN ".into()),
+            password: Some("new-pw".into()),
+            ..Default::default()
+        };
+        let (_, needs_probe) = core.edit_account(id, &new_token).unwrap();
+        assert!(needs_probe);
+        assert_eq!(store.get_secret(id, SecretKind::Password).unwrap().as_deref(), Some("new-pw"));
+        core.probe_account(id).await.unwrap();
+        let refresh = &http.calls()[calls_before];
+        assert_eq!(refresh.form["refresh_token"], "NEW-TOKEN");
+
+        // 把应用标识清空：改用内置应用
+        let builtin = AccountEdit { client_id: Some("  ".into()), ..Default::default() };
+        let (account, needs_probe) = core.edit_account(id, &builtin).unwrap();
+        assert!(needs_probe);
+        assert_eq!(account.oauth_client_id, None);
+        // 备注没有再传，就是清空
+        assert_eq!((account.note, account.group_id), (None, None));
+    }
+
+    #[tokio::test]
+    async fn 编辑时拒绝不合规的内容且不留下改了一半的数据() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let id = core.import_insert(&four_part("a@outlook.com", "pw"), &AUTO).unwrap().added[0];
+        let before = store.get_account(id).unwrap();
+
+        let cases = [
+            ("client_id 格式", AccountEdit { client_id: Some("not-a-guid".into()), ..Default::default() }),
+            ("刷新令牌不能为空", AccountEdit { client_id: Some(CID.into()), refresh_token: Some("  ".into()), ..Default::default() }),
+            ("空白字符", AccountEdit { client_id: Some(CID.into()), refresh_token: Some("TO KEN".into()), note: Some("x".into()), ..Default::default() }),
+        ];
+        for (expected, edit) in cases {
+            let error = core.edit_account(id, &edit).unwrap_err();
+            assert!(matches!(&error, Error::Invalid(m) if m.contains(expected)), "{error}");
+        }
+        assert_eq!(store.get_account(id).unwrap(), before);
+        assert_eq!(
+            store.get_secret(id, SecretKind::RefreshToken).unwrap().as_deref(),
+            Some("TOKEN-a@outlook.com")
+        );
+        assert!(matches!(core.edit_account(999, &AccountEdit::default()), Err(Error::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn 编辑自定义账号的邮局登录名和密码() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let a = store.save_server(&server_input("甲", "a.corp.com", &["corp.com"])).unwrap();
+        let b = store.save_server(&server_input("乙", "b.corp.com", &[])).unwrap();
+        let id = core.import_insert("me@corp.com----pw", &AUTO).unwrap().added[0];
+
+        // 什么都没变
+        let same = AccountEdit { server_id: Some(a.id), ..Default::default() };
+        assert!(!core.edit_account(id, &same).unwrap().1);
+        // 登录名填成邮箱本身等于没填
+        let same_login = AccountEdit { server_id: Some(a.id), login_name: Some("ME@corp.com".into()), ..Default::default() };
+        let (account, needs_probe) = core.edit_account(id, &same_login).unwrap();
+        assert!(!needs_probe);
+        assert_eq!(account.login_name, None);
+
+        let moved = AccountEdit {
+            server_id: Some(b.id),
+            login_name: Some("me".into()),
+            password: Some("new-pw".into()),
+            ..Default::default()
+        };
+        let (account, needs_probe) = core.edit_account(id, &moved).unwrap();
+        assert!(needs_probe);
+        assert_eq!((account.server_id, account.login_name.as_deref()), (Some(b.id), Some("me")));
+        assert_eq!(store.get_secret(id, SecretKind::Password).unwrap().as_deref(), Some("new-pw"));
+
+        let no_server = AccountEdit::default();
+        assert!(matches!(core.edit_account(id, &no_server), Err(Error::Invalid(m)) if m.contains("邮局")));
+        let empty_password = AccountEdit { server_id: Some(b.id), password: Some("".into()), ..Default::default() };
+        assert!(matches!(core.edit_account(id, &empty_password), Err(Error::Invalid(m)) if m.contains("密码")));
+        assert_eq!(store.get_secret(id, SecretKind::Password).unwrap().as_deref(), Some("new-pw"));
+    }
+
+    #[tokio::test]
+    async fn 查看凭据与导出() {
+        let (core, store, _) = core_with(FakeTester::default());
+        store.save_server(&server_input("公司邮局", "mail.corp.com", &["corp.com"])).unwrap();
+        let text = format!("{}\nme@corp.com----pw-me", four_part("a@outlook.com", "pw-a"));
+        let ids = core.import_insert(&text, &AUTO).unwrap().added;
+
+        assert_eq!(
+            core.account_secrets(ids[0]).unwrap(),
+            AccountSecrets {
+                password: Some("pw-a".into()),
+                refresh_token: Some("TOKEN-a@outlook.com".into()),
+                client_id: Some(CID.into()),
+            }
+        );
+        assert_eq!(
+            core.account_secrets(ids[1]).unwrap(),
+            AccountSecrets { password: Some("pw-me".into()), refresh_token: None, client_id: None }
+        );
+        assert!(matches!(core.account_secrets(999), Err(Error::NotFound)));
+
+        // 探测后令牌轮换了，导出的是新的
+        core.probe_account(ids[0]).await.unwrap();
+        let all = core.export(None).unwrap();
+        assert_eq!(all.exported, 2);
+        assert_eq!(
+            all.text,
+            format!("a@outlook.com----pw-a----{CID}----ROTATED\nme@corp.com----pw-me\n")
+        );
+        let one = core.export(Some(&ids[1..])).unwrap();
+        assert_eq!(one.text, "me@corp.com----pw-me\n");
+    }
+
+    // ---------- 邮局 ----------
+
+    #[tokio::test]
+    async fn 修改邮局的连接参数后返回需要重新验证的账号() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let initial = store.list_servers().unwrap();
+        let (server, affected) = core.save_server(&server_input("公司邮局", "mail.corp.com", &["corp.com"])).unwrap();
+        assert!(affected.is_empty());
+        let ids = core.import_insert("a@corp.com----p\nb@corp.com----p", &AUTO).unwrap().added;
+        assert!(core.list_servers().unwrap().contains(&(server.clone(), 2)));
+
+        // 只改名称和域名：账号不受影响
+        let mut rename = server_input("总部邮局", "mail.corp.com", &["corp.com", "corp.cn"]);
+        rename.id = Some(server.id);
+        assert!(core.save_server(&rename).unwrap().1.is_empty());
+
+        // 仅添加或修改发信参数，不应重测收信账号。
+        rename.smtp = Some(crate::model::SmtpEndpoint { host: "smtp.corp.com".into(), port: 465, security: ImapSecurity::Tls });
+        assert!(core.save_server(&rename).unwrap().1.is_empty());
+
+        // 改了地址：两个账号都要重新验证
+        let mut moved = server_input("总部邮局", "mail2.corp.com", &["corp.com", "corp.cn"]);
+        moved.id = Some(server.id);
+        assert_eq!(core.save_server(&moved).unwrap().1, ids);
+
+        assert!(core.delete_server(server.id).is_err());
+        core.remove_accounts(&ids).unwrap();
+        core.delete_server(server.id).unwrap();
+        assert_eq!(store.list_servers().unwrap(), initial);
+    }
+
+    #[tokio::test]
+    async fn 测试邮局连通性不需要账号() {
+        let (core, _, _) = core_with(FakeTester::default());
+        let port = imap_server(true).await;
+        let mut input = server_input("本机", "127.0.0.1", &[]);
+        input.port = port;
+        input.security = ImapSecurity::None;
+        assert!(core.test_server(&input).await.unwrap().ok);
+
+        input.host = " ".into();
+        assert!(matches!(core.test_server(&input).await, Err(Error::Invalid(_))));
+    }
+
+    // ---------- 微软登录 ----------
 
     /// 令牌端点的假应答：身份令牌里带着登录的邮箱。
     fn login_http(email: &str) -> Arc<FakeHttp> {
@@ -556,7 +1478,7 @@ mod tests {
         let store = Arc::new(memory_store());
         let http = login_http("a@outlook.com");
         let core = Core::with_parts(store.clone(), http.clone(), Arc::new(FakeTester::default()));
-        let id = core.import_insert(&four_part("a@outlook.com", "p")).unwrap().added[0];
+        let id = core.import_insert(&four_part("a@outlook.com", "p"), &AUTO).unwrap().added[0];
         store
             .set_probe_result(id, None, AccountState::AuthRequired, Some("令牌失效"))
             .unwrap();
@@ -601,30 +1523,43 @@ mod tests {
         assert_eq!(store.get_account(existing.id).unwrap(), existing);
     }
 
+    // ---------- 单个自定义账号 ----------
+
     fn imap_input(port: u16) -> ImapConfigInput {
         ImapConfigInput {
             email: " me@example.com ".into(),
             login_name: Some("me@example.com".into()),
             password: "pw".into(),
+            server_id: None,
             host: " 127.0.0.1 ".into(),
             port,
             security: ImapSecurity::None,
             accept_invalid_certs: false,
+            group_id: None,
         }
     }
 
-    /// 接受任何登录的最小 IMAP 服务器，可以服务多个连接。
+    /// 最小的 IMAP 服务器，可以服务多个连接。
     async fn imap_server(accept_login: bool) -> u16 {
+        imap_server_observing(accept_login, |_| {}).await
+    }
+
+    async fn imap_server_observing(accept_login: bool, on_login: impl Fn(&str) + Send + Sync + 'static) -> u16 {
+        let on_login = Arc::new(on_login);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                let on_login = on_login.clone();
                 tokio::spawn(async move {
                     let (read, mut write) = socket.into_split();
                     let mut lines = BufReader::new(read).lines();
                     write.write_all(b"* OK ready\r\n").await.ok();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let (tag, command) = line.split_once(' ').unwrap();
+                        if command.starts_with("LOGIN ") {
+                            on_login(command);
+                        }
                         let reply = if command.starts_with("LOGIN") && !accept_login {
                             format!("{tag} NO wrong password\r\n")
                         } else if command.starts_with("CAPABILITY") {
@@ -645,21 +1580,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 连接通过后保存自定义账号() {
+    async fn 连接通过后保存账号并把服务器存成邮局() {
         let (core, store, _) = core_with(FakeTester::default());
+        let initial = store.list_servers().unwrap();
         let port = imap_server(true).await;
 
         let report = core.test_imap(&imap_input(port)).await.unwrap();
         assert!(report.ok, "{report:?}");
-        // 只是测试，不保存
+        // 只是测试，不保存任何东西
         assert!(store.list_accounts().unwrap().is_empty());
+        assert_eq!(store.list_servers().unwrap(), initial);
 
         let account = core.add_imap(&imap_input(port)).await.unwrap();
         assert_eq!(account.email, "me@example.com");
         assert_eq!(account.provider, Provider::Imap);
         assert_eq!((account.channel, account.state), (Some(Channel::Imap), AccountState::Ok));
-        assert_eq!(account.imap_host.as_deref(), Some("127.0.0.1"));
-        assert_eq!(account.imap_port, Some(port));
         // 登录名和邮箱相同时不单独保存
         assert_eq!(account.login_name, None);
         assert_eq!(
@@ -667,18 +1602,170 @@ mod tests {
             Some("pw")
         );
 
+        // 填写的服务器被存成了邮局，这个邮箱的域名归到它名下
+        let server = store.get_server(account.server_id.unwrap()).unwrap();
+        assert_eq!(server.name, format!("127.0.0.1:{port}"));
+        assert_eq!((server.host.as_str(), server.port, server.security), ("127.0.0.1", port, ImapSecurity::None));
+        assert_eq!(server.domains, vec!["example.com"]);
+
         let error = core.add_imap(&imap_input(port)).await.unwrap_err();
         assert!(matches!(error, Error::Invalid(m) if m.contains("已存在")));
+
+        // 同一台服务器再加一个账号：复用邮局，不重复保存
+        let mut second = imap_input(port);
+        second.email = "you@example.com".into();
+        second.login_name = Some("you".into());
+        let second = core.add_imap(&second).await.unwrap();
+        assert_eq!(second.server_id, account.server_id);
+        assert_eq!(second.login_name.as_deref(), Some("you"));
+        assert_eq!(store.list_servers().unwrap().len(), initial.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn 已登记的苹果隐藏地址不会作为登录账号而普通主邮箱仍匹配() {
+        let (core, store, _)=core_with(FakeTester::default());
+        let target=store.insert_account(&NewAccount::microsoft("inbox@example.test",None),&[]).unwrap();
+        core.apple_alias_save("hidden@icloud.com",target).unwrap();
+        let mut input=imap_input(1);
+        input.email="Hidden@iCloud.com".into();
+        assert!(core.imap_preset(&input.email).unwrap().is_none());
+        assert!(matches!(core.begin_ms_login(LoginMode::Imap,Some(&input.email)).await,Err(Error::Invalid(s)) if s.contains("转发")));
+        assert_eq!(core.imap_preset("primary@icloud.com").unwrap().unwrap().host,"imap.mail.me.com");
+        assert!(matches!(core.test_imap(&input).await,Err(Error::Invalid(s)) if s.contains("转发")));
+        assert!(matches!(core.add_imap(&input).await,Err(Error::Invalid(s)) if s.contains("转发")));
+        for text in ["Hidden@iCloud.com----test".to_string(),four_part("Hidden@iCloud.com","test")] {
+            let p=core.import_preview(&text,&AUTO).unwrap();
+            assert_eq!(p.valid,0); assert_eq!(p.invalid.len(),1);
+            let r=core.import_insert(&text,&AUTO).unwrap();
+            assert!(r.added.is_empty()); assert_eq!(r.invalid,1);
+        }
+        let mixed=core.import_preview("Hidden@iCloud.com----test\nprimary@icloud.com----test",&AUTO).unwrap();
+        assert_eq!((mixed.valid,mixed.invalid.len()),(1,1));
+        assert_eq!(core.list_accounts().unwrap().len(),1);
+        core.apple_alias_remove("hidden@icloud.com").unwrap();
+        assert!(core.imap_preset("hidden@icloud.com").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn 苹果转发地址即使指定邮局也不会登录或入库() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let icloud = store.find_server_by_domain("icloud.com").unwrap().unwrap();
+        let mut input = imap_input(1);
+        for domain in ["private.icloud.com", "privaterelay.appleid.com"] {
+            input.email = format!("alias@{domain}");
+            for id in [None, Some(icloud.id)] {
+                input.server_id = id;
+                assert!(matches!(core.test_imap(&input).await, Err(Error::Invalid(s)) if s.contains("转发")));
+                assert!(matches!(core.add_imap(&input).await, Err(Error::Invalid(s)) if s.contains("转发")));
+            }
+        }
+        assert!(store.list_accounts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn 仅填账号密码时按域名选邮局且可手选跨域复用收发配置() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wire = seen.clone();
+        let port = imap_server_observing(true, move |login| {
+            wire.lock().unwrap().push(login.to_owned());
+        }).await;
+        let mut settings = server_input("共用邮局", "127.0.0.1", &["company.test", "partner.test"]);
+        settings.port = port;
+        settings.security = ImapSecurity::None;
+        settings.smtp = Some(crate::model::SmtpEndpoint {
+            host: "smtp.company.test".into(), port: 587, security: ImapSecurity::StartTls,
+        });
+        let office = store.save_server(&settings).unwrap();
+        let other = store.save_server(&server_input("另一邮局", "imap.other.test", &["other.test"])).unwrap();
+
+        let mut input = imap_input(0);
+        input.login_name = None;
+        input.host.clear();
+        for addr in ["first@Company.TEST", "second@partner.test", "third@alias.test", "fourth@other.test"] {
+            input.email = addr.into();
+            // 第三个地址的域名未登记；第四个虽然有匹配，也允许用户显式改选。
+            input.server_id = (addr.starts_with("third") || addr.starts_with("fourth")).then_some(office.id);
+            let account = core.add_imap(&input).await.unwrap();
+            assert_eq!(account.imap_user(), addr);
+            assert_eq!(account.login_name, None);
+            assert_eq!(account.server_id, Some(office.id));
+            assert_eq!(store.get_server(account.server_id.unwrap()).unwrap().smtp, settings.smtp);
+            assert!(seen.lock().unwrap().last().is_some_and(|line|line.contains(addr)));
+        }
+        assert!(store.find_server_by_domain("alias.test").unwrap().is_none());
+        assert_eq!(store.find_server_by_domain("other.test").unwrap(), Some(other));
+        assert_eq!(store.get_server(office.id).unwrap(), office);
+        let count = seen.lock().unwrap().len();
+        input.server_id = None;
+        input.email = "x@wrong.test@company.test".into();
+        assert!(matches!(core.add_imap(&input).await, Err(Error::Invalid(m)) if m.contains("邮箱地址")));
+
+        input.email = "other@unregistered.test".into();
+        assert!(matches!(core.add_imap(&input).await, Err(Error::Invalid(m)) if m.contains("选择已有邮局")));
+        assert_eq!(seen.lock().unwrap().len(), count);
+        assert_eq!(store.list_accounts().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn 验证中邮局改了连接地址则不把账号存到新地址() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let changing = store.clone();
+        let port = imap_server_observing(true, move |_| {
+            let server = changing.find_server_by_domain("company.test").unwrap().unwrap();
+            let mut moved = server_input(&server.name, "new.invalid", &["company.test"]);
+            moved.id = Some(server.id);
+            changing.save_server(&moved).unwrap();
+        }).await;
+        let mut settings = server_input("本机邮局", "127.0.0.1", &["company.test"]);
+        settings.port = port;
+        settings.security = ImapSecurity::None;
+        let office = store.save_server(&settings).unwrap();
+        let mut input = imap_input(1);
+        input.server_id = Some(office.id);
+        input.email = "user@another.test".into();
+        assert!(matches!(core.add_imap(&input).await, Err(Error::Invalid(m)) if m.contains("配置已变更")));
+        assert!(store.list_accounts().unwrap().is_empty());
+        assert!(store.find_server_by_domain("another.test").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn 选择已保存的邮局添加账号() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let port = imap_server(true).await;
+        let mut server = server_input("本机邮局", "127.0.0.1", &[]);
+        server.port = port;
+        server.security = ImapSecurity::None;
+        let server = store.save_server(&server).unwrap();
+        let group = core.create_group("测试").unwrap();
+
+        // 选了邮局之后，表单里填的服务器地址被忽略
+        let mut input = imap_input(1);
+        input.host = "ignored.invalid".into();
+        input.server_id = Some(server.id);
+        input.group_id = Some(group.id);
+        let account = core.add_imap(&input).await.unwrap();
+        assert_eq!((account.server_id, account.group_id), (Some(server.id), Some(group.id)));
+        // 手动选的邮局不会自动认领这个域名
+        assert_eq!(store.get_server(server.id).unwrap().domains, Vec::<String>::new());
+
+        input.email = "x@example.com".into();
+        input.server_id = Some(999);
+        let error = core.add_imap(&input).await.unwrap_err();
+        assert!(matches!(&error, Error::Invalid(m) if m.contains("邮局不存在")), "{error}");
     }
 
     #[tokio::test]
     async fn 连接不通时不保存并说明原因() {
         let (core, store, _) = core_with(FakeTester::default());
+        let initial = store.list_servers().unwrap();
         let port = imap_server(false).await;
 
         let error = core.add_imap(&imap_input(port)).await.unwrap_err();
-        assert!(matches!(&error, Error::Auth(m) if m.contains("wrong password")), "{error}");
+        assert!(matches!(&error, Error::Auth(m) if m.contains("登录被拒绝") && !m.contains("wrong password")), "{error}");
         assert!(store.list_accounts().unwrap().is_empty());
+        // 连不通的服务器也不会被存成邮局
+        assert_eq!(store.list_servers().unwrap(), initial);
     }
 
     #[tokio::test]
@@ -701,5 +1788,18 @@ mod tests {
                 "期望提到“{expected}”，实际：{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn 同名邮局已存在时新邮局自动加序号() {
+        let (core, store, _) = core_with(FakeTester::default());
+        // 名称撞了内置预设将要使用的名称，但连接参数不同
+        let mut clash = server_input("imap.sina.com", "other.example.com", &[]);
+        clash.port = 143;
+        store.save_server(&clash).unwrap();
+
+        core.import_insert("u@sina.com----code", &AUTO).unwrap();
+        let names: Vec<_> = store.list_servers().unwrap().into_iter().filter(|s| s.name.starts_with("imap.sina.com")).map(|s| s.name).collect();
+        assert_eq!(names, vec!["imap.sina.com", "imap.sina.com (2)"]);
     }
 }

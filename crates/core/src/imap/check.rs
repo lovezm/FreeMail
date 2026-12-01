@@ -59,7 +59,31 @@ pub async fn run(endpoint: &ImapEndpoint, auth: &ImapAuth) -> ConnTestReport {
     }
 }
 
-fn passed(stage: Stage, elapsed: Duration) -> ConnTestStep {
+/// 只测连接、加密和问候，不登录。保存邮局配置前用它确认服务器地址填对了。
+pub async fn run_handshake(endpoint: &ImapEndpoint) -> ConnTestReport {
+    let mut steps = Vec::new();
+    let mut last_step_end = Instant::now();
+
+    let opened = conn::open(endpoint, |stage, elapsed| {
+        steps.push(passed(stage, elapsed));
+        last_step_end = Instant::now();
+    })
+    .await;
+
+    match opened {
+        // 连接随 client 一起关闭；没有登录，不需要登出
+        Ok(_client) => ConnTestReport {
+            ok: true,
+            steps,
+            failure: None,
+            error: None,
+            folders: Vec::new(),
+        },
+        Err(failure) => failed(steps, failure, last_step_end.elapsed()),
+    }
+}
+
+pub(crate) fn passed(stage: Stage, elapsed: Duration) -> ConnTestStep {
     ConnTestStep {
         stage,
         ok: true,
@@ -68,7 +92,7 @@ fn passed(stage: Stage, elapsed: Duration) -> ConnTestStep {
     }
 }
 
-fn failed(mut steps: Vec<ConnTestStep>, failure: ConnFailure, elapsed: Duration) -> ConnTestReport {
+pub(crate) fn failed(mut steps: Vec<ConnTestStep>, failure: ConnFailure, elapsed: Duration) -> ConnTestReport {
     steps.push(ConnTestStep {
         stage: failure.stage,
         ok: false,
@@ -154,6 +178,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 握手测试不需要账号也不会登录() {
+        let (endpoint, _) = target(server(false).await);
+        let report = run_handshake(&endpoint).await;
+
+        assert!(report.ok, "{report:?}");
+        let stages: Vec<_> = report.steps.iter().map(|s| s.stage).collect();
+        assert_eq!(stages, vec![Stage::Connect, Stage::Greeting]);
+    }
+
+    #[tokio::test]
+    async fn 握手测试连不上时报告失败的那一步() {
+        let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let (endpoint, _) = target(port);
+        let report = run_handshake(&endpoint).await;
+
+        assert!(!report.ok);
+        assert_eq!(report.failure, Some(ConnFailureKind::Network));
+        assert_eq!(report.steps.last().unwrap().stage, Stage::Connect);
+    }
+
+    #[tokio::test]
     async fn 失败时最后一步标为未通过并给出原因() {
         let (endpoint, auth) = target(server(false).await);
         let report = run(&endpoint, &auth).await;
@@ -162,7 +207,8 @@ mod tests {
         assert_eq!(report.failure, Some(ConnFailureKind::Auth));
         let last = report.steps.last().unwrap();
         assert_eq!((last.stage, last.ok), (Stage::Login, false));
-        assert!(last.detail.as_deref().unwrap().contains("bad password"));
+        assert!(last.detail.as_deref().unwrap().contains("登录被拒绝"));
+        assert!(!last.detail.as_deref().unwrap().contains("bad password"));
         // 之前的步骤仍然显示为通过
         assert!(report.steps[..report.steps.len() - 1].iter().all(|s| s.ok));
         assert!(report.folders.is_empty());

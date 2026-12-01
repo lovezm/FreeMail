@@ -1,38 +1,90 @@
-import { LockKeyhole } from "lucide-react";
+import { lazy, Suspense, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { LockKeyhole, PenLine } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { Postmark } from "@/components/brand/Postmark";
+import { Button } from "@/components/ui/button";
+import { useAccounts } from "@/hooks/useAccounts";
+import { errorMessage } from "@/lib/errors";
+import { api, type MailRow } from "@/ipc";
+import { PlainLetter } from "./MailLinks";
+import { MailTranslation } from "./MailTranslation";
+import { ComposeDialog } from "./ComposeDialog";
+import { useJobStatus, useMailScope, useReader, useStartReceive } from "./useMailbox";
 
-/**
- * 右栏：阅读窗格。
- * 这一期只有空状态。下一期接入时：PaneHeader 里放回复、归档等操作，
- * 下面标了“正文区”的容器换成邮件头与正文（HTML 正文先经过 dompurify 清洗）。
- */
+// 只有实际阅读 HTML 正文才加载净化器。
+const HtmlLetter = lazy(() => import("./HtmlLetter"));
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+
+type Mode = "html" | "text" | "source";
+
 export function ReadingPane() {
   const { t } = useTranslation();
-
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      <PaneHeader className="px-4" />
-
-      {/* 正文区 */}
+  const scope = useMailScope();
+  const folder = useReader((s) => s.folder);
+  const selected = useReader((s) => s.selected);
+  const row = selected?.scope === JSON.stringify([scope, folder]) ? selected.row : null;
+  const composeButton = useRef<HTMLButtonElement>(null);
+  const [compose, setCompose] = useState(false);
+  const accounts = useAccounts().data;
+  const [mode, setMode] = useState<Mode>("html");
+  return <div className="flex h-full min-h-0 flex-col">
+    <PaneHeader className="justify-between border-b px-4">
+      <span data-tauri-drag-region className="text-[11.5px] font-medium text-muted-foreground">{t("mail.reader")}</span>
+      <div className="flex shrink-0 items-center gap-1">{row && <MailTranslation key={row.id} row={row} />}
+      <Button ref={composeButton} size="sm" variant="outline" disabled={!accounts?.length} onClick={() => setCompose(true)}><PenLine />{t("mail.compose")}</Button></div>
+    </PaneHeader>
+    {row ? <MessageBody key={row.id} row={row} preferred={mode} setMode={setMode} /> :
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
         <div className="paper-rules pointer-events-none absolute inset-0" aria-hidden="true" />
         <div className="relative -mt-6 flex flex-col items-center px-8 text-center">
           <Postmark caption={t("reading.postmarkCaption")} className="animate-rise" />
-          <h2 className="mt-7 animate-rise text-[14px] font-semibold [animation-delay:80ms]">
-            {t("reading.emptyTitle")}
-          </h2>
-          <p className="mt-1.5 max-w-[300px] animate-rise text-[12.5px] leading-relaxed text-muted-foreground [animation-delay:130ms]">
-            {t("reading.emptyDescription")}
-          </p>
+          <h2 className="mt-7 text-[14px] font-semibold">{t("reading.emptyTitle")}</h2>
+          <p className="mt-1.5 max-w-[300px] text-[12.5px] leading-relaxed text-muted-foreground">{t("reading.emptyDescription")}</p>
         </div>
-      </div>
+      </div>}
+    {row && <footer className="flex h-8 shrink-0 items-center justify-center gap-1.5 border-t text-[11px] text-faint"><LockKeyhole className="size-3" />{t("mail.readerPrivacy")}</footer>}
+    {compose && <ComposeDialog onClose={() => setCompose(false)} onReturnFocus={() => composeButton.current?.focus()} />}
+  </div>;
+}
 
-      <footer className="flex h-9 shrink-0 items-center justify-center gap-1.5 text-[11px] text-faint">
-        <LockKeyhole className="size-3" />
-        {t("reading.localOnly")}
-      </footer>
+function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mode; setMode(mode: Mode): void }) {
+  const { t } = useTranslation();
+  const body = useQuery({ queryKey: ["mail-content", row.id], queryFn: () => api.mailContent(row.id), gcTime: 0, staleTime: 0 });
+  const job = useJobStatus();
+  const receive = useStartReceive();
+  const data = body.data;
+  const mode = data?.html == null ? "text" : preferred;
+  return <article className="flex min-h-0 flex-1 flex-col select-text">
+    <header className="scroll-thin max-h-[37%] shrink-0 space-y-2 overflow-auto px-5 pt-4 pb-3 md:px-7">
+      <p className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span className="rounded border px-1.5 py-0.5 font-medium">{t("mail.folder." + row.kind)}</span>
+        <time>{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></p>
+      <h2 className="text-[19px] leading-snug font-semibold tracking-tight [overflow-wrap:anywhere]">{row.subject || t("mail.noSubject")}</h2>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
+        <dt className="text-faint">{t("mail.sender")}</dt><dd className="break-all">{row.sender || t("mail.noSender")}</dd>
+        <dt className="text-faint">{t("mail.owner")}</dt><dd className="break-all">{row.email}</dd>
+      </dl>
+    </header>
+    <div role="group" aria-label={t("mail.readMode")} className="flex shrink-0 items-center gap-1 border-y bg-muted/25 px-4 py-1.5 md:px-6">
+      {(["html", "text", "source"] as const).map((m) => <button type="button" key={m} aria-pressed={!!data && m === mode}
+        disabled={!data || (m !== "text" && data.html == null)} onClick={() => setMode(m)}
+        className="rounded-md px-2 py-1 text-[11.5px] font-medium text-muted-foreground hover:bg-foreground/5 disabled:opacity-45 aria-pressed:bg-primary/10 aria-pressed:text-primary">{t("mail.mode." + m)}</button>)}
     </div>
-  );
+    {body.isError ? <div role="alert" className="m-5 text-sm text-destructive">{errorMessage(body.error)} <button className="underline" onClick={() => void body.refetch()}>{t("common.retry")}</button></div> :
+      !data ? <p role="status" className="m-5 text-xs text-muted-foreground">{t("mail.loading")}</p> : <>
+        {(data.legacy || !data.complete || data.html == null) &&
+          <p role="status" className="shrink-0 border-b bg-muted/20 px-5 py-1.5 text-[11.5px] text-muted-foreground md:px-7">
+            {t(data.legacy ? "mail.legacyBody" : !data.complete ? "mail.partialBody" : "mail.noHtml")}
+            {data.legacy && <button type="button" disabled={receive.pending || job.isPending || !!job.data?.running}
+              className="ms-2 font-medium text-primary underline underline-offset-2 disabled:opacity-50"
+              onClick={() => receive.start({ scope: { kind: "accounts", ids: [row.accountId] }, folders: row.kind === "sent" ? "sent" : "incoming" })}>{t("mail.refetchOwner")}</button>}
+          </p>}
+        {mode === "html" && data.html != null ?
+          <Suspense fallback={<p role="status" className="m-5 text-xs text-muted-foreground">{t("mail.loading")}</p>}>
+            <HtmlLetter raw={data.html} text={data.text} inlineImages={data.inlineImages} />
+          </Suspense> : mode === "source" ? <pre dir="auto" className="scroll-thin m-0 min-h-0 flex-1 overflow-auto bg-muted/20 px-5 py-4 font-mono text-[12px] leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]">{data.html}</pre>
+          : <PlainLetter text={data.text || t("mail.noBody")} />}
+      </>}
+  </article>;
 }

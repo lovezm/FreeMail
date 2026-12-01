@@ -38,7 +38,8 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-22.04, platform: linux_x64, target: x86_64-unknown-linux-gnu, bundles: 'deb,appimage' }
-          - { runner: macos-26, platform: macos_arm64, target: aarch64-apple-darwin, bundles: dmg }
+          # Intel 构建机可交叉编译 Apple 芯片版，不再等待单独的 ARM 托管队列。
+          - { runner: macos-15-intel, platform: macos_arm64, target: aarch64-apple-darwin, bundles: dmg }
           - { runner: macos-15-intel, platform: macos_x64, target: x86_64-apple-darwin, bundles: dmg }
           - { runner: windows-2022, platform: windows_x64, target: x86_64-pc-windows-msvc, bundles: nsis }
     runs-on: ${{ matrix.runner }}
@@ -71,6 +72,21 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
           }
+      - name: Select macOS 26+ SDK for Apple Silicon and system translation
+        if: matrix.platform == 'macos_arm64'
+        run: |
+          for xcode in /Applications/Xcode_26.3.app /Applications/Xcode.app /Applications/Xcode_*.app; do
+            export DEVELOPER_DIR="$xcode/Contents/Developer"
+            [[ -d "$DEVELOPER_DIR" ]] || continue
+            sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null) || continue
+            if [[ "${sdk%%.*}" =~ ^[0-9]+$ ]] && (( ${sdk%%.*} >= 26 )); then
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              echo "Building Apple Silicon with $xcode (macOS SDK $sdk)"
+              exit 0
+            fi
+          done
+          echo "::error::Apple 芯片版需要包含 macOS 26 或更高版本 SDK 的 Xcode 以构建系统翻译功能。" >&2
+          exit 1
       - name: Install toolchain and locked frontend dependencies
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -84,6 +100,9 @@ jobs:
         run: pnpm exec tauri build --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
       - name: Stage only expected installer files
         run: node scripts/package-release.mjs stage "$VERSION" "$PLATFORM" "target/$TARGET/release/bundle" packages
+      - name: Verify executable architecture, version, and signature inside the staged DMG
+        if: runner.os == 'macOS'
+        run: bash scripts/verify-macos-bundle.sh "packages/FreeMail_${VERSION}_${PLATFORM}.dmg" "$TARGET" "$VERSION"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: installer-${{ matrix.platform }}

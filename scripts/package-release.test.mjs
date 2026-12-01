@@ -39,6 +39,16 @@ test('仅在手动运行时构建；所有平台通过后才串行发布', async
   assert.match(workflow, /run: bash scripts\/publish-release.sh/);
 });
 
+test('两种 Mac 安装包均在 Intel 构建机上构建，并在上传前验证磁盘映像中的应用', async () => {
+  const workflow = await readFile(new URL('../.github/workflows/package.yml', import.meta.url), 'utf8');
+  for (const [platform, target] of [['macos_arm64', 'aarch64'], ['macos_x64', 'x86_64']]) {
+    assert.ok(workflow.includes(`runner: macos-15-intel, platform: ${platform}, target: ${target}-apple-darwin, bundles: dmg`));
+  }
+  const stage = workflow.indexOf('node scripts/package-release.mjs stage');
+  const verify = workflow.indexOf('bash scripts/verify-macos-bundle.sh');
+  assert.ok(stage >= 0 && stage < verify && verify < workflow.indexOf('uses: actions/upload-artifact'));
+});
+
 test('发布脚本：下载指南直链与上传文件逐一对应，保留更新日志、预发布标记和失败保护', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'freemail-publish-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

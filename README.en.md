@@ -129,3 +129,7 @@ Release builds use the system keychain when available. They fall back to a local
 The [frontend](src/), [desktop interface](src-tauri/), and [Rust mail, authorization, and storage core](crates/core/) are in separate directories. See [project status](docs/progress.en.md) for the roadmap and features that exist in the backend but do not yet have a complete UI.
 
 FreeMail is **source-available for noncommercial use** under the [PolyForm Noncommercial License 1.0.0](LICENSE). It is an independent project and is not affiliated with the listed mail providers.
+
+## Community links
+
+- [LINUX DO Community](https://linux.do/)

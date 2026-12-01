@@ -46,7 +46,8 @@ fn is_trash(info: &MailboxListData<'_>) -> Option<bool> {
     .then_some(false)
 }
 
-fn remote_uid(remote: &str) -> Result<(u32, u32)> {
+/// 把缓存里的邮件标识拆回 (UIDVALIDITY, UID)。
+pub(super) fn remote_uid(remote: &str) -> Result<(u32, u32)> {
     let invalid = || Error::Invalid("邮件编号无效，请重新收取".into());
     let (v, u) = remote
         .strip_prefix("imap:")

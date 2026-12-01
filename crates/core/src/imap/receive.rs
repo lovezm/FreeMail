@@ -1,9 +1,11 @@
 //! 按 UID 分页同步，分别保存 MIME 的 HTML 原文和纯文本；大邮件按正文部件读取。
 mod cid;
 mod sections;
+mod seen;
 mod trash;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+pub(crate) use seen::{SeenRequest, store_seen};
 pub use trash::{permanent_delete, trash};
 
 use async_imap::imap_proto::{
@@ -19,7 +21,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    receive::{FetchedMail, FolderKind, ReceiveFolders},
+    receive::{FetchedMail, FolderKind, FolderListing, ReceiveFolders, RemoteState},
 };
 
 const PAGE: usize = 32;
@@ -168,13 +170,96 @@ fn list_command(caps: &async_imap::types::Capabilities) -> &'static str {
     }
 }
 
+/// 全量：把范围内每个文件夹的邮件全部下载一遍。
 /// 常规收信只同步收件箱与垃圾箱；已发送是独立的一次获取。
 pub async fn fetch(
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
     scope: ReceiveFolders,
-    mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
+    save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<()> {
+    walk(endpoint, auth, scope, None, save).await.map(|_| ())
+}
+
+/// 增量：每个文件夹先取一份不含正文的清单交给 `choose`，只下载它点名的邮件。
+///
+/// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。
+/// 返回值是这次在服务器上看到的文件夹名，调用方据此清掉已经不存在的文件夹的缓存。
+pub(crate) async fn sync(
+    endpoint: &ImapEndpoint,
+    auth: &ImapAuth,
+    scope: ReceiveFolders,
+    mut choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
+    save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
+) -> Result<Vec<String>> {
+    walk(endpoint, auth, scope, Some(&mut choose), save).await
+}
+
+type Chooser<'a> = &'a mut (dyn FnMut(&FolderListing) -> Result<Vec<String>> + Send);
+
+/// 取文件夹里全部邮件的编号和已读状态，不取正文。`ids` 是刚查到的全部编号（已排序）。
+async fn listing(
+    session: &mut ImapSession,
+    validity: u32,
+    ids: &[u32],
+) -> Result<Vec<RemoteState>> {
+    let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
+        return Ok(Vec::new());
+    };
+    let mut flags = BTreeMap::new();
+    command(
+        session,
+        &format!("UID FETCH {first}:{last} (UID FLAGS)"),
+        "核对邮件状态",
+        |r| {
+            if let Response::Fetch(_, attrs) = r {
+                let uid = attrs
+                    .iter()
+                    .find_map(|a| if let Attr::Uid(v) = a { Some(*v) } else { None });
+                let seen = attrs.iter().find_map(|a| match a {
+                    Attr::Flags(flags) => {
+                        Some(flags.iter().any(|f| f.eq_ignore_ascii_case(r"\Seen")))
+                    }
+                    _ => None,
+                });
+                if let (Some(uid), Some(seen)) = (uid, seen) {
+                    flags.insert(uid, seen);
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    // 清单会被用来删除本地缓存，所以必须确认它是完整的：
+    // 查到了编号却没有返回状态的邮件，要么刚被别的客户端删掉，要么是服务器漏回。
+    let missing: Vec<u32> = ids.iter().copied().filter(|uid| !flags.contains_key(uid)).collect();
+    for chunk in missing.chunks(256) {
+        if !search(session, &format!("UID {}", id_set(chunk.iter().copied())))
+            .await?
+            .is_empty()
+        {
+            return Err(Error::Protocol(
+                "服务器没有完整返回邮件状态，本地缓存未改动，请重试".into(),
+            ));
+        }
+    }
+    Ok(flags
+        .into_iter()
+        .map(|(uid, seen)| RemoteState {
+            remote_id: format!("imap:{validity}:{uid}"),
+            seen,
+        })
+        .collect())
+}
+
+async fn walk(
+    endpoint: &ImapEndpoint,
+    auth: &ImapAuth,
+    scope: ReceiveFolders,
+    mut choose: Option<Chooser<'_>>,
+    mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
+) -> Result<Vec<String>> {
+    let mut present = Vec::new();
     let mut session = conn::connect(endpoint, auth, |_, _| {}).await?;
     let caps = conn::identify(&mut session).await?;
     let list = list_command(&caps);
@@ -237,7 +322,25 @@ pub async fn fetch(
         let validity = validity
             .filter(|v| *v != 0)
             .ok_or_else(|| Error::Protocol(format!("文件夹「{folder}」缺少有效的 UIDVALIDITY")))?;
-        let ids = search(&mut session, "ALL").await?;
+        let mut ids = search(&mut session, "ALL").await?;
+        if let Some(choose) = choose.as_mut() {
+            let mails = listing(&mut session, validity, &ids).await?;
+            let wanted = choose(&FolderListing {
+                folder: folder.clone(),
+                kind,
+                mails,
+            })?;
+            // 只接受属于当前文件夹当前编号空间的标识
+            ids = wanted
+                .iter()
+                .filter_map(|id| trash::remote_uid(id).ok())
+                .filter(|(v, _)| *v == validity)
+                .map(|(_, uid)| uid)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        present.push(folder.clone());
         for page in ids.chunks(PAGE) {
             let mut pending: BTreeSet<u32> = page.iter().copied().collect();
             let request = format!(
@@ -350,7 +453,7 @@ pub async fn fetch(
     }
     // logout 不影响已获得确认的只读快照，不等待故障服务器。
     let _ = timeout(Duration::from_secs(2), session.logout()).await;
-    Ok(())
+    Ok(present)
 }
 
 fn parse_message(

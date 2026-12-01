@@ -2,16 +2,14 @@
 // 不直接引用 @tauri-apps/*，这样在普通浏览器里可以换成模拟实现。
 
 import type {
-  AppleMailAlias,
   AccountDto,
   AccountEdit,
   AccountSecrets,
-  TokenStatus,
-  UpdateCheckResult,
   AccountUpdateResult,
+  AppleMailAlias,
   ConnTestReport,
-  ExportSaveResult,
   ExportCopyResult,
+  ExportSaveResult,
   ExportText,
   GroupDto,
   ImapConfigInput,
@@ -19,14 +17,25 @@ import type {
   ImportOptions,
   ImportPreview,
   ImportRunResult,
-  MailScope, MailFolder, ReceiveFolders, OutgoingMail, MailContent, MailPage, ReceiveJob, ReceiveSettings,
+  MailContent,
+  MailFolder,
+  MailPage,
+  MailScope,
   MsLoginFinishedEvent,
   MsLoginStartOptions,
+  OutgoingMail,
   ProbeFinishedEvent,
   ProbeProgressEvent,
+  ReceiveFolders,
+  ReceiveJob,
+  ReceiveMode,
+  ReceiveSettings,
+  SeenOutcome,
   ServerDto,
   ServerInput,
   ServerSaveResult,
+  TokenStatus,
+  UpdateCheckResult,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -53,7 +62,8 @@ export interface Api {
   appleAliasSave(address: string, accountId: number): Promise<void>;
   appleAliasRemove(address: string): Promise<void>;
 
-  receiveStart(scope: MailScope, folders: ReceiveFolders): Promise<ReceiveJob>;
+  /** mode 不传时为全量 */
+  receiveStart(scope: MailScope, folders: ReceiveFolders, mode?: ReceiveMode): Promise<ReceiveJob>;
   receiveStatus(): Promise<ReceiveJob | null>;
   receiveSettings(): Promise<ReceiveSettings>;
   receiveSettingsSave(settings: ReceiveSettings): Promise<ReceiveSettings>;
@@ -66,6 +76,8 @@ export interface Api {
   mailTranslationSettings(): Promise<void>;
   mailCopyLink(url: string): Promise<void>;
   mailOpenLink(url: string): Promise<void>;
+  /** 把一批邮件标为已读或未读：本机立即生效，随后写回各自的邮箱服务器 */
+  mailSetSeen(ids: number[], seen: boolean): Promise<SeenOutcome>;
   mailDeleteLocal(id: number): Promise<void>;
   mailPurge(id: number): Promise<void>;
   mailBody(id: number): Promise<string>;

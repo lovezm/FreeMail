@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, RefreshCcw, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
 import { emptyMailSelection, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
@@ -19,7 +20,7 @@ import { useUi } from "@/stores/ui";
 import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
-import { useJobStatus, useMailScope, useReader, useStartReceive } from "./useMailbox";
+import { useJobStatus, useMailScope, useMarkSeen, useReader, useStartReceive } from "./useMailbox";
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_MAIL: MailRow[] = [];
@@ -50,6 +51,8 @@ export function MessageListPane() {
   const status = useJobStatus();
   const { pending, start } = useStartReceive();
   const job = status.data;
+  const receiveDisabled = !members.length || pending || !!job?.running || status.isPending;
+  const receiveFolders = folder === "sent" ? "sent" : "incoming";
   const qc = useQueryClient();
   const completedId = job && !job.running ? job.id : null;
   // 大批次未结束时，已落盘的分页也可先读。不在每封邮件写入时反复查询数据库。
@@ -79,9 +82,26 @@ export function MessageListPane() {
       <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
         {single ? <><StatusDot kind={statusOf(single)} />{t("status." + statusOf(single))}</> : t("list.accountCount", { count: members.length })}
       </span>
-      <Button size="sm" variant="outline" disabled={!members.length || pending || !!job?.running || status.isPending} title={t(folder === "sent" ? "mail.fetchSent" : "mail.fetch." + scope.kind)}
-        onClick={() => start({ scope, folders: folder === "sent" ? "sent" : "incoming" })}>{pending || job?.running ? <LoaderCircle className="animate-spin" /> : <Download />}
-        {t(job?.running ? "mail.running" : folder === "sent" ? "mail.fetchSent" : "mail.fetchShort")}</Button>
+      {/* 主按钮是增量：只下载新邮件。全量重新收取收在旁边的小菜单里。 */}
+      <div className="flex shrink-0 items-center">
+        <Button size="sm" variant="outline" className="rounded-r-none" disabled={receiveDisabled}
+          title={`${t(folder === "sent" ? "mail.fetchSent" : "mail.fetch." + scope.kind)}：${t("mail.fetchSyncHint")}`}
+          onClick={() => start({ scope, folders: receiveFolders, mode: "sync" })}>{pending || job?.running ? <LoaderCircle className="animate-spin" /> : <Download />}
+          {t(job?.running ? "mail.running" : folder === "sent" ? "mail.fetchSent" : "mail.fetchShort")}</Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="outline" className="-ml-px rounded-l-none px-1.5" disabled={receiveDisabled}
+              aria-label={t("mail.fetchMore")} title={t("mail.fetchMore")}><ChevronDown /></Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-64">
+            <DropdownMenuItem className="items-start" onSelect={() => start({ scope, folders: receiveFolders, mode: "full" })}>
+              <RefreshCcw className="mt-0.5" />
+              <span className="grid gap-0.5"><span>{t("mail.fetchFull")}</span>
+                <span className="text-[11px] leading-snug text-muted-foreground">{t("mail.fetchFullHint")}</span></span>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
     </div>
     <div role="group" aria-label={t("mail.folders")} className="grid shrink-0 grid-cols-4 gap-0.5 border-b px-2 py-1.5">
       {(["all", "inbox", "junk", "sent"] as const).map((f) => <button key={f} type="button" aria-pressed={folder === f}
@@ -100,7 +120,9 @@ function JobStrip({ job }: { job: ReceiveJob }) {
   const [show, setShow] = useState(false);
   return <div className="shrink-0 border-b bg-primary/[0.035] px-3 py-2 text-[11px]">
     <div className="flex items-center justify-between gap-2" role="status">
-      <span className="font-medium">{t(job.running ? "mail.globalRunning" : "mail.completed")}</span>
+      {/* 状态文字单独成一个元素：现有的验收脚本按"收信结束"整段匹配 */}
+      <span className="flex items-center gap-1.5 font-medium"><span>{t(job.running ? "mail.globalRunning" : "mail.completed")}</span>
+        <span className="rounded border px-1 py-px text-[10px] font-normal text-muted-foreground">{t("mail.modeLabel." + job.mode)}</span></span>
       <span className="text-muted-foreground tabular-nums">{t("mail.progress", { done: job.done, total: job.total, messages: job.messages })}</span>
     </div>
     {job.running && <progress aria-label={t("mail.globalRunning")} value={job.done} max={Math.max(1, job.total)} className="mt-1 h-1 w-full accent-primary" />}
@@ -128,6 +150,7 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
   const key = JSON.stringify([scope, folder]);
   const selected = useReader((s) => s.selected);
   const select = useReader((s) => s.select);
+  const markSeen = useMarkSeen();
   const query = useQuery({ queryKey: ["mail-list", scope, folder, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE),
     staleTime: 0, gcTime: 60000 });
   const items = query.data?.items ?? NO_MAIL;
@@ -237,6 +260,20 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
       <ContextMenuItem disabled={!target?.checked.length} onSelect={() => {
         openOwnerAction("export", menuOwners?.checked ?? null, true);
       }}><FileOutput />导出选中邮件所属邮箱凭据</ContextMenuItem>
+      <ContextMenuGroup aria-label={t("mail.seenMenu.label")}>
+        <ContextMenuSeparator />
+        <ContextMenuLabel className="text-[11px]">{t("mail.seenMenu.label")}</ContextMenuLabel>
+        <ContextMenuItem disabled={!target} onSelect={() => {
+          if (target) markSeen({ ids: [target.row.id], seen: !target.row.seen });
+        }}>{target?.row.seen ? <Mail /> : <MailOpen />}{t(target?.row.seen ? "mail.seenMenu.unreadClicked" : "mail.seenMenu.readClicked")}</ContextMenuItem>
+        {(["read", "unread"] as const).map(to => {
+          const seen = to === "read";
+          // 只列出状态确实会变的邮件；一封都不会变时这一项不可点
+          const ids = target?.checked.filter(row => row.seen !== seen).map(row => row.id) ?? [];
+          return <ContextMenuItem key={to} disabled={!ids.length} onSelect={() => markSeen({ ids, seen })}>
+            {seen ? <MailOpen /> : <Mail />}{t(`mail.seenMenu.${to}Selected`, { count: ids.length })}</ContextMenuItem>;
+        })}
+      </ContextMenuGroup>
       {(["local", "purge"] as const).map(kind => {
         const permanent = kind === "purge";
         const Icon = permanent ? ShieldAlert : Trash2;

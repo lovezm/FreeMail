@@ -338,12 +338,26 @@ export type MailKind = "inbox" | "junk" | "sent";
 export type MailFolder = "all" | MailKind;
 export type ReceiveFolders = "incoming" | "sent";
 export interface OutgoingMail { accountId: number; expectedFrom: string; to: string; subject: string; body: string }
+/** sync：增量，只下载新邮件并同步已读与删除；full：全量，把范围内的邮件重新下载一遍 */
+export type ReceiveMode = "sync" | "full";
 export interface ReceiveSettings {
   concurrency: number;
   proxyUrl: string | null;
+  /** 打开未读邮件时标为已读并写回服务器 */
+  markReadOnOpen: boolean;
+}
+/** 标记已读或未读之后写回服务器的情况。本机的状态无论如何都已经改好。 */
+export interface SeenOutcome {
+  /** 这次已经写到服务器的邮件数 */
+  synced: number;
+  /** 本机已改、服务器还没同步的邮件数；下次收取时会再试 */
+  pending: number;
+  /** 没写成的原因，相同的只列一次 */
+  errors: string[];
 }
 export interface ReceiveJob {
   id: string;
+  mode: ReceiveMode;
   total: number;
   done: number;
   failed: number;

@@ -4,8 +4,10 @@ use crate::{
     state::{AppState, EVENT_ACCOUNTS_CHANGED},
 };
 use freemail_core::receive::{
-    self, FolderView, MailContent, MailPage, MailScope, ReceiveFolders, ReceiveSettings,
+    self, FolderView, MailContent, MailPage, MailScope, ReceiveFolders, ReceiveMode,
+    ReceiveSettings,
 };
+use freemail_core::service::SeenOutcome;
 use serde::Serialize;
 use std::sync::{Arc, MutexGuard};
 use tauri::{AppHandle, Emitter, State};
@@ -24,6 +26,8 @@ pub struct ReceiveFailure {
 #[serde(rename_all = "camelCase")]
 pub struct ReceiveJob {
     id: String,
+    /// 这次是增量同步还是全量收取
+    mode: ReceiveMode,
     total: usize,
     done: usize,
     failed: usize,
@@ -41,11 +45,15 @@ pub async fn receive_start(
     state: Shared<'_>,
     scope: MailScope,
     folders: ReceiveFolders,
+    // 旧界面不传这个参数，沿用全量
+    mode: Option<ReceiveMode>,
 ) -> CommandResult<ReceiveJob> {
+    let mode = mode.unwrap_or_default();
     let targets = state.core.receive_targets(&scope)?;
     let settings = state.core.receive_settings()?;
     let snapshot = ReceiveJob {
         id: state.next_id("receive"),
+        mode,
         total: targets.len(),
         done: 0,
         failed: 0,
@@ -71,7 +79,7 @@ pub async fn receive_start(
                 async move {
                     state
                         .core
-                        .receive_account(&target, folders, proxy.as_deref(), |n| {
+                        .receive_account_with(&target, folders, mode, proxy.as_deref(), |n| {
                             if let Some(j) = job(&state).as_mut() {
                                 j.messages += n;
                             }
@@ -134,6 +142,23 @@ pub async fn mail_body(state: Shared<'_>, id: i64) -> CommandResult<String> {
 pub async fn mail_content(state: Shared<'_>, id: i64) -> CommandResult<MailContent> {
     Ok(state.core.mail_content(id)?)
 }
+/// 把一批邮件标为已读或未读，并写回各自的邮箱服务器。
+///
+/// 本机的状态立即生效并通知界面刷新；写服务器的结果随后返回。写不成不算失败：
+/// 修改留在本机，下次收取这个账号时会再试，返回值里说明还有几封没同步以及原因。
+#[tauri::command]
+pub async fn mail_set_seen(
+    app: AppHandle,
+    state: Shared<'_>,
+    ids: Vec<i64>,
+    seen: bool,
+) -> CommandResult<SeenOutcome> {
+    let accounts = state.core.mark_mail_seen(&ids, seen)?;
+    // 未读数和列表先按本机的新状态刷新，不等网络
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(state.core.write_back_seen(&accounts).await?)
+}
+
 #[tauri::command]
 pub async fn mail_delete_local(app: AppHandle, state: Shared<'_>, id: i64) -> CommandResult<()> {
     state.core.delete_mail_local(id).await?;

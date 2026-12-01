@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Store;
-use crate::model::Account;
+use crate::model::{Account, now_ms};
 use crate::receive::{
-    FetchedMail, FolderKind, FolderView, MailContent, MailLocator, MailPage, MailRow, MailScope,
-    ReceiveFolders, ReceiveSettings,
+    FetchedMail, FolderKind, FolderView, LocalState, MailContent, MailLocator, MailPage, MailRow,
+    MailScope, ReceiveFolders, ReceiveSettings, SyncPlan,
 };
 use crate::secrets::Sealed;
 use crate::{Error, Result};
@@ -27,6 +27,26 @@ fn content_context(account_id: i64, folder: &str, remote: &str, source: &str) ->
     let mut ctx = format!("mail-content-v2:{}:{source}:", source.len()).into_bytes();
     ctx.extend(body_context(account_id, folder, remote));
     ctx
+}
+
+/// 一条还没写回服务器的已读修改，连同定位这封邮件所需的信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSeen {
+    pub mail_id: i64,
+    pub folder: String,
+    pub kind: FolderKind,
+    pub remote_id: String,
+    pub source_key: String,
+    pub seen: bool,
+}
+
+fn parse_kind(kind: &str) -> Result<FolderKind> {
+    match kind {
+        "inbox" => Ok(FolderKind::Inbox),
+        "junk" => Ok(FolderKind::Junk),
+        "sent" => Ok(FolderKind::Sent),
+        _ => Err(Error::Invalid("邮件文件夹类型无效".into())),
+    }
 }
 
 // FK 可以防止删除后的写入；身份检查还防止另一个邮箱复用已删除账号的行号。
@@ -116,7 +136,11 @@ impl Store {
                  WHERE NOT EXISTS (SELECT 1 FROM local_mail_deletions
                      WHERE account_id=?1 AND source_key=?12 AND folder=?2 AND remote_id=?3)
                  ON CONFLICT(account_id,folder,remote_id) DO UPDATE SET subject=excluded.subject,
-                 sender=excluded.sender,received_at=excluded.received_at,seen=excluded.seen,body_nonce=excluded.body_nonce,
+                 sender=excluded.sender,received_at=excluded.received_at,
+                 -- 本机改过已读、还没写回服务器时，服务器给的仍是旧状态，不能用它覆盖本机
+                 seen=CASE WHEN EXISTS (SELECT 1 FROM mail_pending_ops p WHERE p.mail_id=received_mail.id)
+                      THEN received_mail.seen ELSE excluded.seen END,
+                 body_nonce=excluded.body_nonce,
                  body_ciphertext=excluded.body_ciphertext,round=excluded.round,kind=excluded.kind")?;
             for (m, sealed) in messages.iter().zip(encrypted) {
                 replace_identity.execute(params![account.id, m.folder, m.remote_id, source])?;
@@ -270,12 +294,7 @@ impl Store {
             "SELECT account_id, folder, kind, remote_id, source_key FROM received_mail WHERE id=?1",
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         ).optional()?.ok_or(Error::NotFound)?;
-        let kind = match kind.as_str() {
-            "inbox" => FolderKind::Inbox,
-            "junk" => FolderKind::Junk,
-            "sent" => FolderKind::Sent,
-            _ => return Err(Error::Invalid("邮件文件夹类型无效".into())),
-        };
+        let kind = parse_kind(&kind)?;
         Ok(MailLocator {
             account_id,
             folder,
@@ -307,6 +326,221 @@ impl Store {
             "DELETE FROM received_mail WHERE id=?1 AND account_id=?2 AND folder=?3 AND kind=?4 AND remote_id=?5 AND source_key=?6",
             params![id, loc.account_id, loc.folder, loc.kind.as_str(), loc.remote_id, loc.source_key]
         )?;
+        Ok(())
+    }
+
+    // ---------- 增量同步 ----------
+
+    /// 某个账号、某个收取来源、某个文件夹在本地缓存里的全部邮件状态。
+    pub(crate) fn mail_states(
+        &self,
+        account_id: i64,
+        source: &str,
+        folder: &str,
+    ) -> Result<Vec<LocalState>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.id, m.remote_id, m.seen,
+                    EXISTS (SELECT 1 FROM mail_pending_ops p WHERE p.mail_id=m.id)
+             FROM received_mail m WHERE m.account_id=?1 AND m.source_key=?2 AND m.folder=?3",
+        )?;
+        let rows = stmt.query_map(params![account_id, source, folder], |r| {
+            Ok(LocalState {
+                id: r.get(0)?,
+                remote_id: r.get(1)?,
+                seen: r.get(2)?,
+                pending: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 用户"仅从本机删除"过的邮件标识。增量同步不会把它们再下载回来。
+    pub(crate) fn hidden_mail(
+        &self,
+        account_id: i64,
+        source: &str,
+        folder: &str,
+    ) -> Result<HashSet<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT remote_id FROM local_mail_deletions
+             WHERE account_id=?1 AND source_key=?2 AND folder=?3",
+        )?;
+        let rows = stmt.query_map(params![account_id, source, folder], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 这个账号在某个来源下、某一类文件夹里是否已经有缓存。
+    pub(crate) fn has_cached_mail(
+        &self,
+        account_id: i64,
+        source: &str,
+        folders: ReceiveFolders,
+    ) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM received_mail
+             WHERE account_id=?1 AND source_key=?2 AND (kind='sent')=?3)",
+            params![account_id, source, folders == ReceiveFolders::Sent],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// 应用对账结论里的"删除"和"改已读"两部分，要么全部生效，要么都不生效。
+    pub(crate) fn apply_sync(&self, account: &Account, plan: &SyncPlan) -> Result<()> {
+        if plan.remove.is_empty() && plan.seen.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        check_owner(&tx, account)?;
+        {
+            let mut remove =
+                tx.prepare_cached("DELETE FROM received_mail WHERE id=?1 AND account_id=?2")?;
+            for id in &plan.remove {
+                remove.execute(params![id, account.id])?;
+            }
+            // 对账和落库之间用户可能又标了一次已读，所以这里再确认一次没有待回写
+            let mut mark = tx.prepare_cached(
+                "UPDATE received_mail SET seen=?2 WHERE id=?1 AND account_id=?3
+                 AND NOT EXISTS (SELECT 1 FROM mail_pending_ops p WHERE p.mail_id=?1)",
+            )?;
+            for (id, seen) in &plan.seen {
+                mark.execute(params![id, seen, account.id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 清掉服务器上已经不存在的文件夹在本地的缓存。`present` 是这次在服务器上看到的文件夹。
+    pub(crate) fn drop_missing_folders(
+        &self,
+        account: &Account,
+        source: &str,
+        folders: ReceiveFolders,
+        present: &[String],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        check_owner(&tx, account)?;
+        tx.execute(
+            "DELETE FROM received_mail WHERE account_id=?1 AND source_key=?2 AND (kind='sent')=?3
+             AND folder NOT IN (SELECT value FROM json_each(?4))",
+            params![
+                account.id,
+                source,
+                folders == ReceiveFolders::Sent,
+                serde_json::json!(present).to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---------- 已读回写 ----------
+
+    /// 把一批邮件在本机标为已读或未读，并登记"待回写"。返回需要去写服务器的账号。
+    ///
+    /// 状态本来就一致的邮件不动。旧版缓存（没有服务器身份）只改本机，不登记回写。
+    /// 已经不存在的编号直接忽略。
+    pub(crate) fn queue_seen(&self, ids: &[i64], seen: bool) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut accounts = Vec::new();
+        {
+            let mut find = tx.prepare_cached(
+                "SELECT account_id, source_key IS NOT NULL FROM received_mail WHERE id=?1 AND seen<>?2",
+            )?;
+            let mut mark = tx.prepare_cached("UPDATE received_mail SET seen=?2 WHERE id=?1")?;
+            let mut queue = tx.prepare_cached(
+                "INSERT INTO mail_pending_ops(mail_id, seen, created_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(mail_id) DO UPDATE SET seen=excluded.seen, attempts=0, last_error=NULL",
+            )?;
+            let now = now_ms();
+            for id in ids {
+                let Some((account_id, remote)) = find
+                    .query_row(params![id, seen], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
+                    .optional()?
+                else {
+                    continue;
+                };
+                mark.execute(params![id, seen])?;
+                if remote {
+                    queue.execute(params![id, seen, now])?;
+                    if !accounts.contains(&account_id) {
+                        accounts.push(account_id);
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(accounts)
+    }
+
+    /// 某个账号全部还没写回的已读修改，同一文件夹的排在一起。
+    pub(crate) fn pending_seen(&self, account_id: i64) -> Result<Vec<PendingSeen>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.mail_id, m.folder, m.kind, m.remote_id, m.source_key, p.seen
+             FROM mail_pending_ops p JOIN received_mail m ON m.id=p.mail_id
+             WHERE m.account_id=?1 AND m.source_key IS NOT NULL
+             ORDER BY m.folder, p.mail_id",
+        )?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (mail_id, folder, kind, remote_id, source_key, seen) = row?;
+            Ok(PendingSeen {
+                mail_id,
+                folder,
+                kind: parse_kind(&kind)?,
+                remote_id,
+                source_key,
+                seen,
+            })
+        })
+        .collect()
+    }
+
+    /// 服务器已经确认，清掉"待回写"。回写期间用户又改了一次的（目标状态已不同）保留，下次再写。
+    pub(crate) fn settle_seen(&self, done: &[(i64, bool)]) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare_cached("DELETE FROM mail_pending_ops WHERE mail_id=?1 AND seen=?2")?;
+        for (mail_id, seen) in done {
+            stmt.execute(params![mail_id, seen])?;
+        }
+        Ok(())
+    }
+
+    /// 放弃回写：服务器上已经找不到这封邮件，再试也没有意义。
+    pub(crate) fn abandon_seen(&self, mail_ids: &[i64]) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("DELETE FROM mail_pending_ops WHERE mail_id=?1")?;
+        for mail_id in mail_ids {
+            stmt.execute([mail_id])?;
+        }
+        Ok(())
+    }
+
+    /// 回写失败：记下次数和原因，留待下次收取时重试。
+    pub(crate) fn fail_seen(&self, mail_ids: &[i64], error: &str) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "UPDATE mail_pending_ops SET attempts=attempts+1, last_error=?2 WHERE mail_id=?1",
+        )?;
+        for mail_id in mail_ids {
+            stmt.execute(params![mail_id, error])?;
+        }
         Ok(())
     }
 
@@ -617,7 +851,8 @@ mod tests {
                     store
                         .save_receive_settings(ReceiveSettings {
                             concurrency: limit,
-                            proxy_url: url.map(String::from)
+                            proxy_url: url.map(String::from),
+                            ..Default::default()
                         })
                         .is_err()
                 );
@@ -625,6 +860,7 @@ mod tests {
             store.save_receive_settings(ReceiveSettings {
                 concurrency: 2,
                 proxy_url: Some(proxy.into()),
+                ..Default::default()
             })?;
             store.save_mail_page(
                 &a,
@@ -664,6 +900,289 @@ mod tests {
             store.save_receive_settings(ReceiveSettings::default())?;
         }
         assert!(open()?.receive_settings()?.proxy_url.is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    // ---------- 增量同步与已读回写 ----------
+
+    /// 所有邮件的 (远端标识, 是否已读)，按远端标识排序。
+    fn seen_map(db: &Store) -> Vec<(String, bool)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT remote_id, seen FROM received_mail ORDER BY remote_id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+    fn mail_id(db: &Store, remote: &str) -> i64 {
+        db.conn()
+            .query_row("SELECT id FROM received_mail WHERE remote_id=?1", [remote], |r| r.get(0))
+            .unwrap()
+    }
+    fn pending_count(db: &Store) -> i64 {
+        db.conn()
+            .query_row("SELECT count(*) FROM mail_pending_ops", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn 本机标了已读还没写回时_再次收取不会冲回未读() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let page = [message(FolderKind::Inbox, "m1", 1), message(FolderKind::Inbox, "m2", 2)];
+        db.save_mail_page(&a, "r1", "fixture", &page)?;
+
+        assert_eq!(db.queue_seen(&[mail_id(&db, "m1")], true)?, vec![a.id]);
+        // 服务器给的仍是未读：全量收取再写一遍
+        db.save_mail_page(&a, "r2", "fixture", &page)?;
+        db.finish_mail_round(&a, "r2", ReceiveFolders::Incoming)?;
+        assert_eq!(seen_map(&db), vec![("m1".into(), true), ("m2".into(), false)]);
+        assert_eq!(db.mail_unread_counts()?.get(&a.id), Some(&1));
+
+        // 写回成功之后，本地重新以服务器为准
+        db.settle_seen(&[(mail_id(&db, "m1"), true)])?;
+        db.save_mail_page(&a, "r3", "fixture", &page)?;
+        assert_eq!(seen_map(&db), vec![("m1".into(), false), ("m2".into(), false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn 登记待回写的各种情况() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        db.save_mail_page(&a, "r", "fixture", &[message(FolderKind::Inbox, "a1", 1), message(FolderKind::Junk, "a2", 2)])?;
+        db.save_mail_page(&b, "r", "fixture", &[message(FolderKind::Inbox, "b1", 3)])?;
+        let (a1, a2, b1) = (mail_id(&db, "a1"), mail_id(&db, "a2"), mail_id(&db, "b1"));
+
+        // 状态本来就一致的不登记；不存在的编号被忽略
+        assert!(db.queue_seen(&[a1, 9999], false)?.is_empty());
+        assert_eq!(pending_count(&db), 0);
+
+        // 一次标多封：返回需要去写服务器的账号，不重复
+        assert_eq!(db.queue_seen(&[a1, a2, b1], true)?, vec![a.id, b.id]);
+        assert_eq!(pending_count(&db), 3);
+        let pending = db.pending_seen(a.id)?;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            pending[0],
+            PendingSeen {
+                mail_id: a1,
+                folder: "inbox".into(),
+                kind: FolderKind::Inbox,
+                remote_id: "a1".into(),
+                source_key: "fixture".into(),
+                seen: true,
+            }
+        );
+        assert_eq!(db.pending_seen(b.id)?.len(), 1);
+
+        // 又改回未读：同一封只保留最新的目标状态，失败记录清零
+        db.fail_seen(&[a1], "网络错误")?;
+        db.queue_seen(&[a1], false)?;
+        let a1_pending = db.pending_seen(a.id)?.into_iter().find(|p| p.mail_id == a1).unwrap();
+        assert!(!a1_pending.seen);
+        let (attempts, error): (i64, Option<String>) = db.conn().query_row(
+            "SELECT attempts, last_error FROM mail_pending_ops WHERE mail_id=?1", [a1], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!((attempts, error), (0, None));
+        Ok(())
+    }
+
+    #[test]
+    fn 写回的确认失败与放弃() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        db.save_mail_page(&a, "r", "fixture", &[message(FolderKind::Inbox, "m1", 1), message(FolderKind::Inbox, "m2", 2)])?;
+        let (m1, m2) = (mail_id(&db, "m1"), mail_id(&db, "m2"));
+        db.queue_seen(&[m1, m2], true)?;
+
+        db.fail_seen(&[m1, m2], "连接超时")?;
+        db.fail_seen(&[m1], "连接超时")?;
+        let attempts: i64 = db.conn().query_row(
+            "SELECT attempts FROM mail_pending_ops WHERE mail_id=?1", [m1], |r| r.get(0))?;
+        assert_eq!(attempts, 2);
+        assert_eq!(pending_count(&db), 2);
+
+        // 写回期间用户又把 m1 改回未读：服务器确认的是旧目标，待回写要保留
+        db.queue_seen(&[m1], false)?;
+        db.settle_seen(&[(m1, true), (m2, true)])?;
+        let left = db.pending_seen(a.id)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].mail_id, left[0].seen), (m1, false));
+
+        db.abandon_seen(&[m1])?;
+        assert_eq!(pending_count(&db), 0);
+        // 放弃回写不改本机状态
+        assert_eq!(seen_map(&db), vec![("m1".into(), false), ("m2".into(), true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn 邮件或账号被删除时待回写随之清理() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        db.save_mail_page(&a, "r", "fixture", &[message(FolderKind::Inbox, "m1", 1), message(FolderKind::Inbox, "m2", 2)])?;
+        db.save_mail_page(&b, "r", "fixture", &[message(FolderKind::Inbox, "m3", 3)])?;
+        db.queue_seen(&[mail_id(&db, "m1"), mail_id(&db, "m2"), mail_id(&db, "m3")], true)?;
+
+        db.delete_mail_local(mail_id(&db, "m1"))?;
+        assert_eq!(pending_count(&db), 2);
+        // 换了收取来源，旧行被替换，它的待回写也不再有意义
+        db.save_mail_page(&a, "r2", "other-source", &[message(FolderKind::Inbox, "m2", 2)])?;
+        assert_eq!(pending_count(&db), 1);
+        db.delete_accounts(&[b.id])?;
+        assert_eq!(pending_count(&db), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn 旧版缓存只改本机不登记回写() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        db.save_mail_page(&a, "r", "fixture", &[message(FolderKind::Inbox, "old", 1)])?;
+        db.conn().execute("UPDATE received_mail SET source_key=NULL", [])?;
+
+        assert!(db.queue_seen(&[mail_id(&db, "old")], true)?.is_empty());
+        assert_eq!(seen_map(&db), vec![("old".into(), true)]);
+        assert_eq!(pending_count(&db), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn 本地清单只含指定账号来源和文件夹() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        db.save_mail_page(&a, "r", "src", &[message(FolderKind::Inbox, "i1", 1), message(FolderKind::Junk, "j1", 2)])?;
+        db.save_mail_page(&a, "r", "other", &[message(FolderKind::Sent, "s1", 3)])?;
+        db.save_mail_page(&b, "r", "src", &[message(FolderKind::Inbox, "b1", 4)])?;
+        db.queue_seen(&[mail_id(&db, "i1")], true)?;
+
+        let states = db.mail_states(a.id, "src", "inbox")?;
+        assert_eq!(states.len(), 1);
+        assert_eq!((states[0].remote_id.as_str(), states[0].seen, states[0].pending), ("i1", true, true));
+        assert!(!db.mail_states(a.id, "src", "junk")?[0].pending);
+        assert!(db.mail_states(a.id, "src", "sent")?.is_empty());
+
+        assert!(db.has_cached_mail(a.id, "src", ReceiveFolders::Incoming)?);
+        assert!(!db.has_cached_mail(a.id, "src", ReceiveFolders::Sent)?);
+        assert!(db.has_cached_mail(a.id, "other", ReceiveFolders::Sent)?);
+        assert!(!db.has_cached_mail(a.id, "missing", ReceiveFolders::Incoming)?);
+
+        db.delete_mail_local(mail_id(&db, "j1"))?;
+        assert_eq!(db.hidden_mail(a.id, "src", "junk")?, HashSet::from(["j1".to_string()]));
+        assert!(db.hidden_mail(a.id, "src", "inbox")?.is_empty());
+        assert!(db.hidden_mail(b.id, "src", "junk")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn 应用对账结论() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        db.save_mail_page(&a, "r", "src", &[
+            message(FolderKind::Inbox, "keep", 1),
+            message(FolderKind::Inbox, "gone", 2),
+            message(FolderKind::Inbox, "read-elsewhere", 3),
+            message(FolderKind::Inbox, "read-here", 4),
+        ])?;
+        db.save_mail_page(&b, "r", "src", &[message(FolderKind::Inbox, "other-account", 5)])?;
+        db.queue_seen(&[mail_id(&db, "read-here")], true)?;
+
+        let plan = SyncPlan {
+            fetch: vec![],
+            // 别的账号的行号混进来也不会被删
+            remove: vec![mail_id(&db, "gone"), mail_id(&db, "other-account")],
+            // 对账之后用户才标的已读：落库时再确认一次，不覆盖
+            seen: vec![(mail_id(&db, "read-elsewhere"), true), (mail_id(&db, "read-here"), false)],
+        };
+        db.apply_sync(&a, &plan)?;
+        assert_eq!(
+            seen_map(&db),
+            vec![
+                ("keep".into(), false),
+                ("other-account".into(), false),
+                ("read-elsewhere".into(), true),
+                ("read-here".into(), true),
+            ]
+        );
+
+        // 账号已被删除重建：整批不生效
+        db.delete_accounts(&[b.id])?;
+        assert!(db.apply_sync(&b, &SyncPlan { remove: vec![1], ..Default::default() }).is_err());
+        // 空结论不需要账号还在
+        db.apply_sync(&b, &SyncPlan::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn 服务器上消失的文件夹连同缓存一起清掉() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let mut renamed = message(FolderKind::Junk, "j1", 2);
+        renamed.folder = "旧垃圾箱".into();
+        db.save_mail_page(&a, "r", "src", &[message(FolderKind::Inbox, "i1", 1), renamed, message(FolderKind::Sent, "s1", 3)])?;
+        db.save_mail_page(&a, "r", "other", &[message(FolderKind::Junk, "j9", 4)])?;
+
+        // 这次收件类文件夹里只看到了 inbox
+        db.drop_missing_folders(&a, "src", ReceiveFolders::Incoming, &["inbox".to_string()])?;
+        // 已发送不属于这次的范围；别的来源也不受影响
+        assert_eq!(
+            seen_map(&db).into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec!["i1", "j9", "s1"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn 从第九版升级后邮件和设置保留且可以登记回写() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-v9-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.db");
+        let keys = MemoryKeyStore::default();
+        let cipher = Cipher::load_or_create(&keys)?;
+        {
+            // 第九版的库：一个账号、一封邮件、一份不含新开关的设置
+            let mut old = Connection::open(&path)?;
+            old.pragma_update(None, "foreign_keys", true)?;
+            crate::store::migrate(&mut old, &crate::store::MIGRATIONS[..9])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,created_at,updated_at) VALUES(1,'old@example.test','microsoft','oauth2','ok',1,1)", [])?;
+            let body = cipher.seal(
+                &content_context(1, "INBOX", "imap:7:42", "fixture"),
+                &serde_json::to_vec(&("正文", None::<String>, true, Vec::<crate::receive::InlineImage>::new())).unwrap(),
+            )?;
+            old.execute(
+                "INSERT INTO received_mail(account_id,folder,kind,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,source_key)
+                 VALUES(1,'INBOX','inbox','imap:7:42','主题','s@example.test',5,0,?1,?2,'r','fixture')",
+                params![body.nonce, body.ciphertext],
+            )?;
+            let settings = cipher.seal(SETTINGS_CONTEXT, br#"{"concurrency":7,"proxyUrl":null}"#)?;
+            old.execute("INSERT INTO receive_settings(id,nonce,ciphertext) VALUES(1,?1,?2)", params![settings.nonce, settings.ciphertext])?;
+        }
+
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        let version: i64 = store.conn().pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version as usize, crate::store::MIGRATIONS.len());
+
+        let id = mail_id(&store, "imap:7:42");
+        assert_eq!(store.mail_body(id)?, "正文");
+        let settings = store.receive_settings()?;
+        assert_eq!(settings.concurrency, 7);
+        // 旧设置里没有这个开关，升级后缺省为开
+        assert!(settings.mark_read_on_open);
+
+        assert_eq!(store.queue_seen(&[id], true)?, vec![1]);
+        assert_eq!(store.pending_seen(1)?.len(), 1);
+        drop(store);
+        // 重启后待回写还在
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        assert_eq!(store.pending_seen(1)?[0].remote_id, "imap:7:42");
+        drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

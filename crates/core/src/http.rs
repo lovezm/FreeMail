@@ -42,6 +42,14 @@ pub trait HttpClient: Send + Sync {
         url: &'a str,
         token: &'a str,
     ) -> BoxFuture<'a, Result<HttpResponse>>;
+
+    /// 带访问令牌的 PATCH，用来修改已有资源的个别属性。本身不重试，是否重试由调用方决定。
+    fn patch_bearer<'a>(
+        &'a self,
+        url: &'a str,
+        token: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<HttpResponse>>;
 }
 
 /// 基于 reqwest 的真实实现。
@@ -126,6 +134,26 @@ impl HttpClient for ReqwestClient {
                         // 将原文作为不可信数据交给隔离阅读器；纯文本仍在本地生成。
                         r#"IdType="ImmutableId", outlook.body-content-type="html", outlook.allow-unsafe-html"#,
                     )
+                    .send()
+                    .await,
+            )
+            .await
+        })
+    }
+
+    fn patch_bearer<'a>(
+        &'a self,
+        url: &'a str,
+        token: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<HttpResponse>> {
+        Box::pin(async move {
+            read(
+                crate::netroute::http_client(&self.inner)
+                    .patch(url)
+                    .bearer_auth(token)
+                    .header("Prefer", r#"IdType="ImmutableId""#)
+                    .json(body)
                     .send()
                     .await,
             )
@@ -241,6 +269,8 @@ pub(crate) mod fake {
     /// 记录下来的一次请求。
     #[derive(Debug, Clone)]
     pub(crate) struct Call {
+        /// 请求方法：POST、GET 或 PATCH
+        pub method: &'static str,
         pub url: String,
         pub form: HashMap<String, String>,
         pub bearer: Option<String>,
@@ -291,6 +321,7 @@ pub(crate) mod fake {
             form: &'a [(&'a str, &'a str)],
         ) -> BoxFuture<'a, Result<HttpResponse>> {
             let call = Call {
+                method: "POST",
                 url: url.to_string(),
                 form: form
                     .iter()
@@ -309,6 +340,7 @@ pub(crate) mod fake {
             body: Option<&'a serde_json::Value>,
         ) -> BoxFuture<'a, Result<HttpResponse>> {
             let call = Call {
+                method: "POST",
                 url: url.to_string(),
                 form: HashMap::new(),
                 bearer: Some(token.to_string()),
@@ -323,10 +355,27 @@ pub(crate) mod fake {
             token: &'a str,
         ) -> BoxFuture<'a, Result<HttpResponse>> {
             let call = Call {
+                method: "GET",
                 url: url.to_string(),
                 form: HashMap::new(),
                 bearer: Some(token.to_string()),
                 json: None,
+            };
+            Box::pin(async move { self.handle(call) })
+        }
+
+        fn patch_bearer<'a>(
+            &'a self,
+            url: &'a str,
+            token: &'a str,
+            body: &'a serde_json::Value,
+        ) -> BoxFuture<'a, Result<HttpResponse>> {
+            let call = Call {
+                method: "PATCH",
+                url: url.to_string(),
+                form: HashMap::new(),
+                bearer: Some(token.to_string()),
+                json: Some(body.clone()),
             };
             Box::pin(async move { self.handle(call) })
         }

@@ -9,11 +9,15 @@ use url::Url;
 use crate::{
     Error, Result,
     http::HttpClient,
-    receive::{FetchedMail, FolderKind, ReceiveFolders},
+    receive::{FetchedMail, FolderKind, FolderListing, ReceiveFolders, RemoteState},
 };
 
 const BASE: &str = "https://graph.microsoft.com/v1.0/";
 const SELECT: &str = "?$top=8&$select=id,subject,from,receivedDateTime,isRead,body";
+/// 增量同步的轻量清单：只要标识和已读状态，一页取到接口允许的上限（1000）。
+const LISTING: &str = "?$top=1000&$select=id,isRead";
+/// 取单封邮件时要的字段，与全量收取一致。
+const ONE: &str = "$select=id,subject,from,receivedDateTime,isRead,body";
 const MAX_RETRIES: usize = 3;
 
 fn graph_url(raw: &str) -> Result<Url> {
@@ -33,14 +37,29 @@ fn graph_url(raw: &str) -> Result<Url> {
 }
 
 async fn get<T: DeserializeOwned>(http: &dyn HttpClient, token: &str, raw: &str) -> Result<T> {
+    match get_optional(http, token, raw, false).await? {
+        Some(value) => Ok(value),
+        None => unreachable!("没有允许缺失时不会返回空"),
+    }
+}
+
+/// `missing_ok` 为真时，资源不存在（404、410）返回 `None` 而不是报错。
+async fn get_optional<T: DeserializeOwned>(
+    http: &dyn HttpClient,
+    token: &str,
+    raw: &str,
+    missing_ok: bool,
+) -> Result<Option<T>> {
     graph_url(raw)?;
     for attempt in 0..=MAX_RETRIES {
         let r = http.get_bearer(raw, token).await?;
         match r.status {
             200 => {
                 return serde_json::from_str(&r.body)
+                    .map(Some)
                     .map_err(|_| Error::Protocol("Graph 返回的邮件或文件夹数据格式有误".into()));
             }
+            404 | 410 if missing_ok => return Ok(None),
             401 | 403 => {
                 return Err(Error::Auth(format!(
                     "Graph 收信授权无效或缺少读取权限（{}）",
@@ -97,6 +116,151 @@ struct Body {
     kind: String,
     content: String,
 }
+/// （接口里的文件夹名，缓存里的文件夹名，类型）
+fn folder_table(folders: ReceiveFolders) -> &'static [(&'static str, &'static str, FolderKind)] {
+    match folders {
+        ReceiveFolders::Incoming => &[
+            ("inbox", "收件箱", FolderKind::Inbox),
+            ("junkemail", "垃圾邮件", FolderKind::Junk),
+        ],
+        ReceiveFolders::Sent => &[("sentitems", "已发送", FolderKind::Sent)],
+    }
+}
+
+/// 把接口返回的一封邮件整理成缓存记录，并取回正文里引用的内嵌图片。
+async fn convert(
+    http: &dyn HttpClient,
+    token: &str,
+    msg: Message,
+    label: &str,
+    kind: FolderKind,
+) -> Result<FetchedMail> {
+    if msg.id.is_empty() {
+        return Err(Error::Protocol("Graph 未返回有效邮件标识".into()));
+    }
+    let sender = msg
+        .from
+        .map(|r| {
+            match (
+                r.address.name.unwrap_or_default(),
+                r.address.address.unwrap_or_default(),
+            ) {
+                (name, addr) if !name.is_empty() && !addr.is_empty() && name != addr => {
+                    format!("{name} <{addr}>")
+                }
+                (name, addr) => {
+                    if addr.is_empty() {
+                        name
+                    } else {
+                        addr
+                    }
+                }
+            }
+        })
+        .unwrap_or_default();
+    let (body, html, complete) = match msg.body {
+        None => (String::new(), None, false),
+        Some(b) if b.kind.eq_ignore_ascii_case("html") => (
+            mail_parser::decoders::html::html_to_text(&b.content),
+            Some(b.content),
+            true,
+        ),
+        Some(b) if b.kind.eq_ignore_ascii_case("text") => (b.content, None, true),
+        _ => return Err(Error::Protocol("Graph 返回了未知的正文类型".into())),
+    };
+    let received_at = DateTime::parse_from_rfc3339(&msg.received_date_time)
+        .map_err(|_| Error::Protocol("Graph 邮件日期格式有误".into()))?
+        .timestamp_millis();
+    let inline_images = inline::images(http, token, &msg.id, html.as_deref()).await;
+    Ok(FetchedMail {
+        folder: label.to_owned(),
+        kind,
+        remote_id: msg.id,
+        subject: msg.subject.unwrap_or_default(),
+        sender,
+        received_at,
+        seen: msg.is_read,
+        body,
+        html,
+        complete,
+        inline_images,
+    })
+}
+
+#[derive(Deserialize)]
+struct StatePage {
+    value: Vec<State>,
+    #[serde(rename = "@odata.nextLink")]
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct State {
+    id: String,
+    is_read: bool,
+}
+
+/// 增量：每个文件夹先取一份只含标识和已读状态的清单交给 `choose`，只下载它点名的邮件。
+///
+/// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。
+/// 返回值是这次处理过的文件夹名。
+pub(crate) async fn sync<F>(
+    http: &dyn HttpClient,
+    token: impl Fn() -> F + Send,
+    folders: ReceiveFolders,
+    mut choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
+    mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
+) -> Result<Vec<String>>
+where
+    F: std::future::Future<Output = Result<String>> + Send,
+{
+    let mut present = Vec::new();
+    for (well_known, label, kind) in folder_table(folders) {
+        let mut mails = Vec::new();
+        let mut next = Some(format!(
+            "{BASE}me/mailFolders/{well_known}/messages{LISTING}"
+        ));
+        let mut visited = HashSet::new();
+        while let Some(raw) = next {
+            if !visited.insert(graph_url(&raw)?) {
+                return Err(Error::Protocol("Graph 返回了重复的翻页地址".into()));
+            }
+            let page: StatePage = get(http, &token().await?, &raw).await?;
+            for state in page.value {
+                if state.id.is_empty() {
+                    return Err(Error::Protocol("Graph 未返回有效邮件标识".into()));
+                }
+                mails.push(RemoteState {
+                    remote_id: state.id,
+                    seen: state.is_read,
+                });
+            }
+            next = page.next;
+        }
+
+        let wanted = choose(&FolderListing {
+            folder: (*label).to_owned(),
+            kind: *kind,
+            mails,
+        })?;
+        present.push((*label).to_owned());
+
+        for id in wanted {
+            let mut url = scoped_message(*kind, &id)?;
+            url.set_query(Some(ONE));
+            let current = token().await?;
+            // 取清单之后刚被删除或移走的邮件：跳过，下次同步自然不再出现
+            let Some(msg) = get_optional::<Message>(http, &current, url.as_str(), true).await?
+            else {
+                continue;
+            };
+            save(&[convert(http, &current, msg, label, *kind).await?])?;
+        }
+    }
+    Ok(present)
+}
+
 /// 普通收信不扫描已发送、草稿或已删除文件夹；“已发送”也不触碰收件箱。
 pub async fn fetch(
     http: &dyn HttpClient,
@@ -123,14 +287,7 @@ pub async fn fetch_refreshing<F>(
 where
     F: std::future::Future<Output = Result<String>> + Send,
 {
-    let wanted: &[(&str, &str, FolderKind)] = match folders {
-        ReceiveFolders::Incoming => &[
-            ("inbox", "收件箱", FolderKind::Inbox),
-            ("junkemail", "垃圾邮件", FolderKind::Junk),
-        ],
-        ReceiveFolders::Sent => &[("sentitems", "已发送", FolderKind::Sent)],
-    };
-    for (well_known, label, kind) in wanted {
+    for (well_known, label, kind) in folder_table(folders) {
         let mut next = Some(format!(
             "{BASE}me/mailFolders/{well_known}/messages{SELECT}"
         ));
@@ -143,58 +300,7 @@ where
             let page: Page = get(http, &page_token, &raw).await?;
             let mut batch = Vec::with_capacity(page.value.len());
             for msg in page.value {
-                if msg.id.is_empty() {
-                    return Err(Error::Protocol("Graph 未返回有效邮件标识".into()));
-                }
-                let sender = msg
-                    .from
-                    .map(|r| {
-                        match (
-                            r.address.name.unwrap_or_default(),
-                            r.address.address.unwrap_or_default(),
-                        ) {
-                            (name, addr)
-                                if !name.is_empty() && !addr.is_empty() && name != addr =>
-                            {
-                                format!("{name} <{addr}>")
-                            }
-                            (name, addr) => {
-                                if addr.is_empty() {
-                                    name
-                                } else {
-                                    addr
-                                }
-                            }
-                        }
-                    })
-                    .unwrap_or_default();
-                let (body, html, complete) = match msg.body {
-                    None => (String::new(), None, false),
-                    Some(b) if b.kind.eq_ignore_ascii_case("html") => (
-                        mail_parser::decoders::html::html_to_text(&b.content),
-                        Some(b.content),
-                        true,
-                    ),
-                    Some(b) if b.kind.eq_ignore_ascii_case("text") => (b.content, None, true),
-                    _ => return Err(Error::Protocol("Graph 返回了未知的正文类型".into())),
-                };
-                let received_at = DateTime::parse_from_rfc3339(&msg.received_date_time)
-                    .map_err(|_| Error::Protocol("Graph 邮件日期格式有误".into()))?
-                    .timestamp_millis();
-                let inline_images = inline::images(http, &page_token, &msg.id, html.as_deref()).await;
-                batch.push(FetchedMail {
-                    folder: (*label).to_owned(),
-                    kind: *kind,
-                    remote_id: msg.id,
-                    subject: msg.subject.unwrap_or_default(),
-                    sender,
-                    received_at,
-                    seen: msg.is_read,
-                    body,
-                    html,
-                    complete,
-                    inline_images,
-                });
+                batch.push(convert(http, &page_token, msg, label, *kind).await?);
             }
             if !batch.is_empty() {
                 save(&batch)?;
@@ -206,6 +312,13 @@ where
 }
 
 fn scoped_action(kind: FolderKind, remote_id: &str, action: &str) -> Result<Url> {
+    let mut url = scoped_message(kind, remote_id)?;
+    url.path_segments_mut().expect("HTTPS 地址").push(action);
+    Ok(url)
+}
+
+/// 限定在来源文件夹里的单封邮件地址：邮件已经不在这个文件夹时，服务器会回答找不到。
+fn scoped_message(kind: FolderKind, remote_id: &str) -> Result<Url> {
     let folder = match kind {
         FolderKind::Inbox => "inbox",
         FolderKind::Junk => "junkemail",
@@ -221,8 +334,73 @@ fn scoped_action(kind: FolderKind, remote_id: &str, action: &str) -> Result<Url>
     url.path_segments_mut()
         .expect("HTTPS 地址")
         .pop_if_empty()
-        .extend(["me", "mailFolders", folder, "messages", remote_id, action]);
+        .extend(["me", "mailFolders", folder, "messages", remote_id]);
     Ok(url)
+}
+
+/// 回写已读的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeenWrite {
+    /// 服务器已确认
+    Stored,
+    /// 邮件已经不在这个文件夹里，不必再试
+    Gone,
+}
+
+/// 把一封邮件标为已读或未读。这个操作可以安全重复，所以遇到限流会按服务器的要求等待后重试。
+/// https://learn.microsoft.com/graph/api/message-update
+pub(crate) async fn set_read(
+    http: &dyn HttpClient,
+    token: &str,
+    kind: FolderKind,
+    remote_id: &str,
+    seen: bool,
+) -> Result<SeenWrite> {
+    let url = scoped_message(kind, remote_id)?;
+    let body = serde_json::json!({ "isRead": seen });
+    for attempt in 0..=MAX_RETRIES {
+        let response = http.patch_bearer(url.as_str(), token, &body).await?;
+        match response.status {
+            200 => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Updated {
+                    is_read: bool,
+                }
+                // 服务器会返回改后的邮件；它给出的状态和要求的不一样就不算成功
+                return match serde_json::from_str::<Updated>(&response.body) {
+                    Ok(updated) if updated.is_read != seen => Err(Error::Protocol(
+                        "微软确认了请求，但已读状态没有变化".into(),
+                    )),
+                    _ => Ok(SeenWrite::Stored),
+                };
+            }
+            401 | 403 => {
+                return Err(Error::Auth(
+                    "保存已读状态需要微软邮箱读写权限，请重新授权 Mail.ReadWrite".into(),
+                ));
+            }
+            404 | 410 => return Ok(SeenWrite::Gone),
+            429 | 503 if attempt < MAX_RETRIES => {
+                let delay = response.retry_after.unwrap_or(1 << attempt);
+                if delay > 60 {
+                    return Err(Error::Network("微软要求稍后再试，已读状态下次收取时重试".into()));
+                }
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            status if status >= 500 || status == 429 => {
+                return Err(Error::Network(format!(
+                    "微软服务暂时不可用（HTTP {status}），已读状态下次收取时重试"
+                )));
+            }
+            status => {
+                return Err(Error::Protocol(format!(
+                    "微软没有接受已读状态的修改（HTTP {status}）"
+                )));
+            }
+        }
+    }
+    unreachable!()
 }
 
 /// https://learn.microsoft.com/graph/api/message-permanentdelete — 单封、源文件夹限定、无请求体。
@@ -590,5 +768,209 @@ mod tests {
             }
             assert_eq!(http.calls().len(), 1);
         }
+    }
+
+    // ---------- 增量同步与已读回写 ----------
+
+    fn state(id: &str, read: bool) -> serde_json::Value {
+        value!({"id": id, "isRead": read})
+    }
+
+    #[tokio::test]
+    async fn 增量清单翻页且只为点名的邮件逐封请求() {
+        let next = format!("{BASE}me/mailFolders/inbox/messages?$skiptoken=p2");
+        let http = FakeHttp::new(move |call| {
+            assert_eq!(call.method, "GET");
+            if call.url == next {
+                json(200, &value!({"value":[state("3", false)]}).to_string())
+            } else if call.url.contains("/inbox/messages?") {
+                json(200, &value!({"value":[state("1", true), state("2", false)],"@odata.nextLink":next}).to_string())
+            } else if call.url.contains("/junkemail/messages?") {
+                json(200, r#"{"value":[]}"#)
+            } else {
+                assert!(call.url.contains("/inbox/messages/3?"), "{}", call.url);
+                json(200, &mail("3").to_string())
+            }
+        });
+        let count = AtomicUsize::new(0);
+        let mut listings = Vec::new();
+        let mut saved = Vec::new();
+        let present = sync(
+            &http,
+            || std::future::ready(Ok(count.fetch_add(1, Ordering::SeqCst).to_string())),
+            ReceiveFolders::Incoming,
+            |listing| {
+                listings.push(listing.clone());
+                // 只有收件箱里的 3 号是本地没有的
+                Ok(if listing.kind == FolderKind::Inbox { vec!["3".into()] } else { vec![] })
+            },
+            |page| {
+                saved.extend_from_slice(page);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(present, vec!["收件箱", "垃圾邮件"]);
+        assert_eq!(
+            listings[0],
+            FolderListing {
+                folder: "收件箱".into(),
+                kind: FolderKind::Inbox,
+                mails: vec![
+                    RemoteState { remote_id: "1".into(), seen: true },
+                    RemoteState { remote_id: "2".into(), seen: false },
+                    RemoteState { remote_id: "3".into(), seen: false },
+                ],
+            }
+        );
+        assert!(listings[1].mails.is_empty());
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].remote_id.as_str(), saved[0].folder.as_str()), ("3", "收件箱"));
+        assert!(saved[0].html.is_some());
+
+        let calls = http.calls();
+        // 清单请求一页取到上限，而且不要正文
+        assert!(calls[0].url.ends_with("/inbox/messages?$top=1000&$select=id,isRead"), "{}", calls[0].url);
+        // 两页清单、一封正文、一页垃圾箱清单：共 4 次，每次都重新取令牌
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls.iter().map(|c| c.bearer.clone().unwrap()).collect::<Vec<_>>(),
+            ["0", "1", "2", "3"]
+        );
+        assert!(calls[2].url.ends_with("?$select=id,subject,from,receivedDateTime,isRead,body"));
+    }
+
+    #[tokio::test]
+    async fn 取清单之后刚被删除的邮件直接跳过() {
+        let http = FakeHttp::new(|call| {
+            if call.url.contains("/messages?") {
+                json(200, &value!({"value":[state("gone", false), state("kept", false)]}).to_string())
+            } else if call.url.contains("/messages/gone?") {
+                json(404, r#"{"error":{"code":"ErrorItemNotFound"}}"#)
+            } else {
+                json(200, &mail("kept").to_string())
+            }
+        });
+        let mut saved = Vec::new();
+        sync(
+            &http,
+            || std::future::ready(Ok("t".to_string())),
+            ReceiveFolders::Sent,
+            |listing| Ok(listing.mails.iter().map(|m| m.remote_id.clone()).collect()),
+            |page| {
+                saved.extend(page.iter().map(|m| m.remote_id.clone()));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved, vec!["kept"]);
+    }
+
+    #[tokio::test]
+    async fn 清单取不完整时不交给调用方对账() {
+        let next = format!("{BASE}me/mailFolders/sentitems/messages?$skiptoken=p2");
+        let second = next.clone();
+        let http = FakeHttp::new(move |call| {
+            if call.url == second {
+                json(500, "")
+            } else {
+                json(200, &value!({"value":[state("1", false)],"@odata.nextLink":next}).to_string())
+            }
+        });
+        let result = sync(
+            &http,
+            || std::future::ready(Ok("t".to_string())),
+            ReceiveFolders::Sent,
+            |_| panic!("清单不完整，不应对账"),
+            |_| panic!("不应保存"),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn 回写已读只发一次修改请求并限定在来源文件夹() {
+        let http = FakeHttp::new(|_| json(200, r#"{"id":"a/b+c","isRead":true}"#));
+        let outcome = set_read(&http, "token", FolderKind::Junk, "a/b+c", true).await.unwrap();
+        assert_eq!(outcome, SeenWrite::Stored);
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "PATCH");
+        // 标识里的斜杠被编码，不会变成路径的一部分
+        assert_eq!(calls[0].url, format!("{BASE}me/mailFolders/junkemail/messages/a%2Fb+c"));
+        assert_eq!(calls[0].bearer.as_deref(), Some("token"));
+        assert_eq!(calls[0].json, Some(value!({"isRead": true})));
+
+        let http = FakeHttp::new(|_| json(200, r#"{"isRead":false}"#));
+        set_read(&http, "t", FolderKind::Inbox, "x", false).await.unwrap();
+        assert_eq!(http.calls()[0].json, Some(value!({"isRead": false})));
+    }
+
+    #[tokio::test]
+    async fn 回写已读的各种应答() {
+        let answer = |status: u16, body: &'static str| FakeHttp::new(move |_| json(status, body));
+
+        // 邮件已经不在这个文件夹：不必再试
+        for status in [404, 410] {
+            assert_eq!(
+                set_read(&answer(status, ""), "t", FolderKind::Inbox, "x", true).await.unwrap(),
+                SeenWrite::Gone
+            );
+        }
+        // 没有写权限：需要重新授权
+        for status in [401, 403] {
+            let error = set_read(&answer(status, ""), "t", FolderKind::Inbox, "x", true).await.unwrap_err();
+            assert!(matches!(&error, Error::Auth(m) if m.contains("Mail.ReadWrite")), "{error}");
+        }
+        // 服务端故障：下次再试
+        let error = set_read(&answer(500, ""), "t", FolderKind::Inbox, "x", true).await.unwrap_err();
+        assert!(matches!(error, Error::Network(_)));
+        // 请求被拒绝
+        let error = set_read(&answer(400, ""), "t", FolderKind::Inbox, "x", true).await.unwrap_err();
+        assert!(matches!(error, Error::Protocol(_)));
+        // 状态码是成功，但返回的状态和要求的不一样
+        let error = set_read(&answer(200, r#"{"isRead":false}"#), "t", FolderKind::Inbox, "x", true)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, Error::Protocol(m) if m.contains("没有变化")), "{error}");
+        // 没有返回内容时以状态码为准
+        assert_eq!(
+            set_read(&answer(200, ""), "t", FolderKind::Inbox, "x", true).await.unwrap(),
+            SeenWrite::Stored
+        );
+        // 标识不合法时不发请求
+        let http = answer(200, "");
+        assert!(set_read(&http, "t", FolderKind::Inbox, "..", true).await.is_err());
+        assert!(http.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 回写已读遇到限流时按要求等待后重试() {
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let http = FakeHttp::new(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(HttpResponse { status: 429, body: String::new(), retry_after: Some(3) })
+            } else {
+                json(200, r#"{"isRead":true}"#)
+            }
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            set_read(&http, "t", FolderKind::Inbox, "x", true).await.unwrap(),
+            SeenWrite::Stored
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(6));
+
+        // 一直限流：重试到上限后放弃，留待下次
+        let http = FakeHttp::new(|_| Ok(HttpResponse { status: 429, body: String::new(), retry_after: None }));
+        let error = set_read(&http, "t", FolderKind::Inbox, "x", true).await.unwrap_err();
+        assert!(matches!(error, Error::Network(_)));
+        assert_eq!(http.calls().len(), MAX_RETRIES + 1);
     }
 }

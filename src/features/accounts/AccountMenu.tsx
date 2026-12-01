@@ -198,7 +198,7 @@ function MailMenu({ scope }: { scope: MailScope }) {
   };
   return <>
     <ContextMenuItem onSelect={select}><MailOpen />{t("mail.view." + scope.kind)}</ContextMenuItem>
-    <ContextMenuItem disabled={!hasAccounts || pending || status.data?.running} onSelect={() => { select(); start({ scope, folders: "incoming" }); }}>
+    <ContextMenuItem disabled={!hasAccounts || pending || status.data?.running} onSelect={() => { select(); start({ scope, folders: "incoming", mode: "sync" }); }}>
       <Download />{t("mail.fetch." + scope.kind)}
     </ContextMenuItem>
     <ContextMenuSeparator />

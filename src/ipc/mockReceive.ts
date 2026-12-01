@@ -6,8 +6,10 @@ import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, Receive
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread">;
 
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
-  let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null };
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
+  let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, markReadOnOpen: true };
+  // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
+  const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
   let job: ReceiveJob | null = null;
   const rows = new Map<number, MailRow>();
   const bodies = new Map<number, MailContent>();
@@ -29,11 +31,11 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       if (a.state === "error" || a.state === "auth_required") throw new Error("示例发件账号连接失败");
       sent.push({ ...draft, id: -1 - sent.length, stamp: Date.now() });
     },
-    receiveStart: async (scope, folders) => {
+    receiveStart: async (scope, folders, mode = "full") => {
       if (job?.running) throw new Error("已有收信任务正在进行");
       const targets = members(scope);
       if (!targets.length) throw new Error("所选范围没有账号");
-      const current: ReceiveJob = { id: crypto.randomUUID(), total: targets.length, done: 0, failed: 0, messages: 0, running: true, errors: [] };
+      const current: ReceiveJob = { id: crypto.randomUUID(), mode, total: targets.length, done: 0, failed: 0, messages: 0, running: true, errors: [] };
       job = current;
       let next = 0;
       async function worker() {
@@ -55,7 +57,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             for (let i = 0; i < (folders === "sent" ? 2 : 54); i++) {
               const id = a.id * 1000 + i + (folders === "sent" ? 54 : 0);
               if (serverPurged.has(id) || locallyHidden.has(id)) continue;
-              current.messages++;
+              if (mode === "full" || !rows.has(id)) current.messages++;
               if (rows.has(id)) continue;
               const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
               rows.set(id, { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", sender: "示例通讯 <news@example.invalid>", subject, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 });
@@ -91,6 +93,19 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       const url = publicMailUrl(value);
       if (!url) throw new Error("该链接不是受支持的网页地址");
       window.open(url, "_blank", "noopener,noreferrer");
+    },
+    mailSetSeen: async (ids, seen) => {
+      let changed = 0;
+      for (const id of ids) {
+        const row = rows.get(id);
+        if (!row || row.seen === seen) continue;
+        const owner = getAccounts().find((a) => a.id === row.accountId);
+        rows.set(id, { ...row, seen });
+        if (owner && row.kind !== "sent") owner.unread = Math.max(0, owner.unread + (seen ? -1 : 1));
+        changed++;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      return seenFails && changed ? { synced: 0, pending: changed, errors: ["示例：邮箱服务器暂时连不上"] } : { synced: changed, pending: 0, errors: [] };
     },
     mailDeleteLocal: async (id) => remove(id, locallyHidden),
     mailPurge: async (id) => remove(id, serverPurged),

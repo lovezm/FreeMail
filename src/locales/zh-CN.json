@@ -80,7 +80,11 @@
     "owner": "所属账号",
     "readerPrivacy": "隔离阅读 · 远程图片需手动加载",
     "readMode": "阅读格式",
-    "mode": { "html": "HTML 排版", "text": "纯文本", "source": "HTML 源码" },
+    "mode": {
+      "html": "HTML 排版",
+      "text": "纯文本",
+      "source": "HTML 源码"
+    },
     "links": "邮件中的链接",
     "linksHint": "请核对完整目标地址，点击后会离开阅读窗格。",
     "moreLinks": "只列出前 50 个不同的网页链接。请核对完整目标地址后再打开。",
@@ -168,7 +172,25 @@
     "sendConfirm": "确认发送",
     "sending": "正在发送…",
     "sentSuccess": "发信服务器已接受",
-    "mockSent": "模拟发送成功，未投递真实邮件"
+    "mockSent": "模拟发送成功，未投递真实邮件",
+    "fetchFull": "全量重新收取",
+    "fetchFullHint": "把范围内的邮件全部重新下载一遍。平时不需要；缓存看起来不对时用它修复。",
+    "fetchMore": "更多收取方式",
+    "fetchSyncHint": "只下载新邮件，并同步已读状态和服务器上已删除的邮件",
+    "modeLabel": {
+      "sync": "增量",
+      "full": "全量"
+    },
+    "markReadOnOpen": "打开邮件时标为已读",
+    "markReadOnOpenHint": "打开未读邮件后，把已读状态同步到邮箱服务器。关闭后只有在右键菜单里手动标记时才会修改。",
+    "seenMenu": {
+      "label": "已读状态 · 同步到邮箱服务器",
+      "readClicked": "把这封邮件标为已读",
+      "unreadClicked": "把这封邮件标为未读",
+      "readSelected": "把选中的 {{count}} 封标为已读",
+      "unreadSelected": "把选中的 {{count}} 封标为未读"
+    },
+    "seenPending": "已在本机修改，{{count}} 封的状态还没同步到服务器，下次收取时会重试"
   },
   "common": {
     "cancel": "取消",

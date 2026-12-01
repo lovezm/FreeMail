@@ -5,6 +5,7 @@ mod receiving;
 mod token_status;
 #[cfg(test)]
 mod token_receive_tests;
+pub use receiving::SeenOutcome;
 pub use token_status::TokenStatus;
 
 use std::collections::{HashMap, HashSet};

@@ -2,8 +2,11 @@
 use super::*;
 use crate::auth::microsoft::Resource;
 use crate::model::{Channel, SmtpEndpoint};
+use crate::graph::SeenWrite;
+use crate::imap::receive::{SeenRequest, store_seen};
 use crate::receive::{
-    FetchedMail, FolderView, MailContent, MailPage, MailScope, ReceiveFolders, ReceiveSettings,
+    FetchedMail, FolderListing, FolderView, MailContent, MailPage, MailScope, ReceiveFolders,
+    ReceiveMode, ReceiveSettings, plan_sync,
 };
 
 #[derive(Clone, Copy)]
@@ -12,10 +15,26 @@ enum RemoteRemoval {
     Permanent,
 }
 
+#[derive(Clone)]
 enum ReceiveRoute {
     Imap(ImapEndpoint, ImapAuth, Option<Resource>),
     Graph,
 }
+
+/// 标记已读或未读之后，写回服务器的情况。
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenOutcome {
+    /// 这次已经写到服务器的邮件数
+    pub synced: usize,
+    /// 本机已改、服务器还没同步的邮件数；下次收取时会再试
+    pub pending: usize,
+    /// 没写成的原因，相同的只列一次
+    pub errors: Vec<String>,
+}
+
+/// 同时向多少个账号的服务器回写已读状态。
+const SEEN_ACCOUNTS: usize = 8;
 
 impl ReceiveRoute {
     /// UIDVALIDITY 的命名空间只在当前服务器、登录用户、邮箱内成立。
@@ -127,18 +146,24 @@ impl Core {
 
     // 同一账号的远端移动与全量对账必须串行，其他账号的收取仍可并发。
     async fn lock_mailbox(&self, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self.mailbox_locks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, v| v.strong_count() != 0);
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(id, Arc::downgrade(&lock));
-                lock
-            }
-        };
-        lock.lock_owned().await
+        self.mailbox_lock(id).lock_owned().await
+    }
+
+    /// 邮箱正被收取或别的远端操作占用时立即返回 `None`，不排队等待。
+    fn try_lock_mailbox(&self, id: i64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.mailbox_lock(id).try_lock_owned().ok()
+    }
+
+    fn mailbox_lock(&self, id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.mailbox_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            lock
+        } else {
+            locks.retain(|_, v| v.strong_count() != 0);
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(id, Arc::downgrade(&lock));
+            lock
+        }
     }
 
     async fn receive_route(&self, account: &Account) -> Result<ReceiveRoute> {
@@ -164,10 +189,27 @@ impl Core {
         })
     }
 
+    /// 全量收取一个账号。
     pub async fn receive_account(
         &self,
         target: &Account,
         folders: ReceiveFolders,
+        proxy: Option<&str>,
+        progress: impl FnMut(usize) + Send,
+    ) -> Result<()> {
+        self.receive_account_with(target, folders, ReceiveMode::Full, proxy, progress)
+            .await
+    }
+
+    /// 按指定方式收取一个账号。
+    ///
+    /// 全量：把范围内的邮件重新下载一遍，结束后清掉没再出现的旧邮件。
+    /// 增量：每个文件夹取一份轻量清单和本地对账，只下载新邮件。
+    pub async fn receive_account_with(
+        &self,
+        target: &Account,
+        folders: ReceiveFolders,
+        mode: ReceiveMode,
         proxy: Option<&str>,
         mut progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
@@ -183,42 +225,255 @@ impl Core {
             let round = format!("{:032x}", u128::from_be_bytes(nonce));
             let route = self.receive_route(&account).await?;
             let source = route.source(&account);
+            // 先把本机改过、还没写回的已读状态补上，这样接下来看到的服务器状态就是改过之后的。
+            // 写不成只是继续留在待回写里，不影响收取。
+            self.flush_seen(&account, &route, &source).await;
             let mut save = |messages: &[FetchedMail]| {
                 self.store
                     .save_mail_page(&account, &round, &source, messages)?;
                 progress(messages.len());
                 Ok(())
             };
+            let reconcile = |listing: &FolderListing| self.reconcile(&account, &source, listing);
+            // 结果里的 Some 是增量同步时在服务器上看到的文件夹；None 表示做的是全量
             let (resource, result) = match route {
                 ReceiveRoute::Imap(ep, auth, resource) => (
                     resource,
-                    crate::imap::receive::fetch(&ep, &auth, folders, &mut save).await,
+                    match mode {
+                        ReceiveMode::Full => crate::imap::receive::fetch(&ep, &auth, folders, &mut save)
+                            .await
+                            .map(|()| None),
+                        ReceiveMode::Sync => {
+                            crate::imap::receive::sync(&ep, &auth, folders, reconcile, &mut save)
+                                .await
+                                .map(Some)
+                        }
+                    },
                 ),
-                ReceiveRoute::Graph => (
-                    Some(Resource::Graph),
-                    crate::graph::fetch_refreshing(
-                        self.http.as_ref(),
-                        || async {
-                            Ok(self
-                                .tokens
-                                .access_token(account.id, Resource::Graph)
-                                .await?)
+                ReceiveRoute::Graph => {
+                    let token = || async {
+                        Ok(self
+                            .tokens
+                            .access_token(account.id, Resource::Graph)
+                            .await?)
+                    };
+                    // Graph 的新邮件要逐封请求；本地一封都没有时，走每页带正文的全量路径更快
+                    let incremental = mode == ReceiveMode::Sync
+                        && self.store.has_cached_mail(account.id, &source, folders)?;
+                    (
+                        Some(Resource::Graph),
+                        if incremental {
+                            crate::graph::sync(self.http.as_ref(), token, folders, reconcile, &mut save)
+                                .await
+                                .map(Some)
+                        } else {
+                            crate::graph::fetch_refreshing(self.http.as_ref(), token, folders, &mut save)
+                                .await
+                                .map(|()| None)
                         },
-                        folders,
-                        &mut save,
                     )
-                    .await,
-                ),
+                }
             };
             if let Some(resource) = resource
                 && matches!(&result, Err(Error::Auth(_)))
             {
                 self.tokens.invalidate(account.id, resource);
             }
-            result?;
-            self.store.finish_mail_round(&account, &round, folders)
+            match result? {
+                // 全量：成功遍历了每个文件夹，按批次号清掉这一轮没再出现的旧邮件
+                None => self.store.finish_mail_round(&account, &round, folders),
+                // 增量：每个文件夹已经各自对过账，这里只清掉服务器上已经没有的文件夹
+                Some(present) => self
+                    .store
+                    .drop_missing_folders(&account, &source, folders, &present),
+            }
         })
         .await
+    }
+
+    /// 把一个文件夹的服务器清单和本地缓存对账：立即应用"删除"和"已读变化"，返回要下载的新邮件。
+    fn reconcile(
+        &self,
+        account: &Account,
+        source: &str,
+        listing: &FolderListing,
+    ) -> Result<Vec<String>> {
+        let local = self.store.mail_states(account.id, source, &listing.folder)?;
+        let hidden = self.store.hidden_mail(account.id, source, &listing.folder)?;
+        let plan = plan_sync(&listing.mails, &local, &hidden);
+        self.store.apply_sync(account, &plan)?;
+        Ok(plan.fetch)
+    }
+
+    /// 把一批邮件标为已读或未读：先改本机并登记待回写，再尝试写到各自的邮箱服务器。
+    ///
+    /// 写服务器失败不算这个操作失败：本机已经改好，待回写会在下次收取这个账号时重试。
+    /// 账号正在收取时不抢连接，同样留到下次。
+    pub async fn set_mail_seen(&self, ids: &[i64], seen: bool) -> Result<SeenOutcome> {
+        let accounts = self.mark_mail_seen(ids, seen)?;
+        self.write_back_seen(&accounts).await
+    }
+
+    /// 第一步：只改本机并登记待回写，不碰网络。返回有修改需要写回的账号。
+    /// 界面层可以在这一步之后立刻刷新，再去做第二步。
+    pub fn mark_mail_seen(&self, ids: &[i64], seen: bool) -> Result<Vec<i64>> {
+        self.store.queue_seen(ids, seen)
+    }
+
+    /// 第二步：把这些账号还没写回的已读修改写到各自的邮箱服务器。
+    pub async fn write_back_seen(&self, accounts: &[i64]) -> Result<SeenOutcome> {
+        use futures::StreamExt;
+        let settings = self.receive_settings()?;
+        let proxy = settings.proxy_url.as_deref();
+
+        let results: Vec<(usize, Vec<String>)> = futures::stream::iter(accounts.iter().copied())
+            .map(|account_id| async move {
+                let Some(_guard) = self.try_lock_mailbox(account_id) else {
+                    return (0, Vec::new());
+                };
+                let Ok(account) = self.get_account(account_id) else {
+                    return (0, Vec::new());
+                };
+                let flushed = crate::netroute::with_proxy(proxy, async {
+                    let route = self.receive_route(&account).await?;
+                    let source = route.source(&account);
+                    Ok(self.flush_seen(&account, &route, &source).await)
+                })
+                .await;
+                // 代理配置有问题，或者连怎么登录都确定不了（比如密码被清掉了）：全部留待下次
+                flushed.unwrap_or_else(|error| {
+                    let reason = error.to_string();
+                    if let Ok(pending) = self.store.pending_seen(account_id) {
+                        let ids: Vec<i64> = pending.iter().map(|p| p.mail_id).collect();
+                        let _ = self.store.fail_seen(&ids, &reason);
+                    }
+                    (0, vec![reason])
+                })
+            })
+            .buffer_unordered(SEEN_ACCOUNTS)
+            .collect()
+            .await;
+
+        let mut outcome = SeenOutcome::default();
+        for (stored, errors) in results {
+            outcome.synced += stored;
+            for error in errors {
+                if !outcome.errors.contains(&error) {
+                    outcome.errors.push(error);
+                }
+            }
+        }
+        for account_id in accounts {
+            outcome.pending += self.store.pending_seen(*account_id)?.len();
+        }
+        Ok(outcome)
+    }
+
+    /// 把一个账号还没写回的已读修改写到服务器，返回（写成的数量，没写成的原因）。
+    ///
+    /// 结果都记在待回写记录上，不向上报错。调用方必须已经持有这个账号的邮箱锁，并处在代理作用域里。
+    async fn flush_seen(
+        &self,
+        account: &Account,
+        route: &ReceiveRoute,
+        source: &str,
+    ) -> (usize, Vec<String>) {
+        let Ok(pending) = self.store.pending_seen(account.id) else {
+            return (0, Vec::new());
+        };
+        // 收取来源（服务器、登录名、通道）已经换过的邮件，编号在新来源下没有意义，写不回去了
+        let (pending, stale): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|p| p.source_key == source);
+        let stale: Vec<i64> = stale.iter().map(|p| p.mail_id).collect();
+        let _ = self.store.abandon_seen(&stale);
+        if pending.is_empty() {
+            return (0, Vec::new());
+        }
+        let all: Vec<i64> = pending.iter().map(|p| p.mail_id).collect();
+        let mut stored = 0;
+        let mut errors: Vec<String> = Vec::new();
+        let mut note = |reason: &str| {
+            if !errors.iter().any(|known| known == reason) {
+                errors.push(reason.to_string());
+            }
+        };
+
+        match route {
+            ReceiveRoute::Imap(endpoint, auth, resource) => {
+                let requests: Vec<SeenRequest> = pending
+                    .iter()
+                    .map(|p| SeenRequest {
+                        mail_id: p.mail_id,
+                        folder: p.folder.clone(),
+                        kind: p.kind,
+                        remote_id: p.remote_id.clone(),
+                        seen: p.seen,
+                    })
+                    .collect();
+                match store_seen(endpoint, auth, &requests).await {
+                    Ok(report) => {
+                        stored = report.stored.len();
+                        let _ = self.store.settle_seen(&report.stored);
+                        let abandoned: Vec<i64> = report.abandoned.iter().map(|(id, _)| *id).collect();
+                        let _ = self.store.abandon_seen(&abandoned);
+                        for (id, reason) in report.failed.iter().chain(&report.abandoned) {
+                            note(reason);
+                            if report.failed.iter().any(|(failed, _)| failed == id) {
+                                let _ = self.store.fail_seen(&[*id], reason);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(resource) = resource
+                            && matches!(error, Error::Auth(_))
+                        {
+                            self.tokens.invalidate(account.id, *resource);
+                        }
+                        let reason = error.to_string();
+                        let _ = self.store.fail_seen(&all, &reason);
+                        note(&reason);
+                    }
+                }
+            }
+            ReceiveRoute::Graph => {
+                let token = match self.tokens.access_token(account.id, Resource::GraphWrite).await {
+                    Ok(token) => token,
+                    Err(failure) => {
+                        let reason = Error::from(failure).to_string();
+                        let _ = self.store.fail_seen(&all, &reason);
+                        note(&reason);
+                        return (0, errors);
+                    }
+                };
+                let mut remaining = pending.iter();
+                while let Some(p) = remaining.next() {
+                    match crate::graph::set_read(self.http.as_ref(), &token, p.kind, &p.remote_id, p.seen).await {
+                        Ok(SeenWrite::Stored) => {
+                            stored += 1;
+                            let _ = self.store.settle_seen(&[(p.mail_id, p.seen)]);
+                        }
+                        Ok(SeenWrite::Gone) => {
+                            let _ = self.store.abandon_seen(&[p.mail_id]);
+                        }
+                        Err(error) => {
+                            let reason = error.to_string();
+                            note(&reason);
+                            let _ = self.store.fail_seen(&[p.mail_id], &reason);
+                            // 没有权限或连不上时，后面的也不会成功，不再逐封去试
+                            if matches!(error, Error::Auth(_) | Error::Network(_)) {
+                                if matches!(error, Error::Auth(_)) {
+                                    self.tokens.invalidate(account.id, Resource::GraphWrite);
+                                }
+                                let rest: Vec<i64> = remaining.map(|p| p.mail_id).collect();
+                                let _ = self.store.fail_seen(&rest, &reason);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (stored, errors)
     }
 
     // 不读取凭据，不建立网络连接。与同一账号正在进行的收信或远端删除串行。
@@ -379,6 +634,10 @@ impl Core {
         .await
     }
 }
+
+#[cfg(test)]
+#[path = "sync_tests.rs"]
+mod sync_tests;
 
 #[cfg(test)]
 mod tests {

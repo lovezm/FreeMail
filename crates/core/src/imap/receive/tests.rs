@@ -456,3 +456,7 @@ fn 小邮件仅恢复正文引用的同封位图且不改原文() {
 
 #[path = "permanent_tests.rs"]
 mod permanent_tests;
+#[path = "seen_tests.rs"]
+mod seen_tests;
+#[path = "sync_tests.rs"]
+mod sync_tests;

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { LockKeyhole, PenLine } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -11,7 +11,7 @@ import { api, type MailRow } from "@/ipc";
 import { PlainLetter } from "./MailLinks";
 import { MailTranslation } from "./MailTranslation";
 import { ComposeDialog } from "./ComposeDialog";
-import { useJobStatus, useMailScope, useReader, useStartReceive } from "./useMailbox";
+import { useJobStatus, useMailScope, useMarkSeen, useReader, useReceiveSettings, useStartReceive } from "./useMailbox";
 
 // 只有实际阅读 HTML 正文才加载净化器。
 const HtmlLetter = lazy(() => import("./HtmlLetter"));
@@ -56,6 +56,16 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
   const receive = useStartReceive();
   const data = body.data;
   const mode = data?.html == null ? "text" : preferred;
+  // 正文确实显示出来之后才标为已读；每封邮件只自动标一次，之后手动标回未读不会被再次覆盖。
+  const markSeen = useMarkSeen();
+  const autoMark = useReceiveSettings().data?.markReadOnOpen;
+  const marked = useRef(false);
+  const shown = !!data;
+  useEffect(() => {
+    if (marked.current || !shown || row.seen || !autoMark) return;
+    marked.current = true;
+    markSeen({ ids: [row.id], seen: true });
+  }, [shown, row.id, row.seen, autoMark, markSeen]);
   return <article className="flex min-h-0 flex-1 flex-col select-text">
     <header className="scroll-thin max-h-[37%] shrink-0 space-y-2 overflow-auto px-5 pt-4 pb-3 md:px-7">
       <p className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span className="rounded border px-1.5 py-0.5 font-medium">{t("mail.folder." + row.kind)}</span>
@@ -78,7 +88,7 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
             {t(data.legacy ? "mail.legacyBody" : !data.complete ? "mail.partialBody" : "mail.noHtml")}
             {data.legacy && <button type="button" disabled={receive.pending || job.isPending || !!job.data?.running}
               className="ms-2 font-medium text-primary underline underline-offset-2 disabled:opacity-50"
-              onClick={() => receive.start({ scope: { kind: "accounts", ids: [row.accountId] }, folders: row.kind === "sent" ? "sent" : "incoming" })}>{t("mail.refetchOwner")}</button>}
+              onClick={() => receive.start({ scope: { kind: "accounts", ids: [row.accountId] }, folders: row.kind === "sent" ? "sent" : "incoming", mode: "full" })}>{t("mail.refetchOwner")}</button>}
           </p>}
         {mode === "html" && data.html != null ?
           <Suspense fallback={<p role="status" className="m-5 text-xs text-muted-foreground">{t("mail.loading")}</p>}>

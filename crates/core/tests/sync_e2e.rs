@@ -1,0 +1,498 @@
+//! 对着真实的 IMAP 服务器（本地 Dovecot 容器）验证增量同步和已读回写。
+//!
+//! 这些测试默认不运行。容器的启动方式见 `dovecot_e2e.rs` 开头的说明，然后执行：
+//!
+//! ```text
+//! cargo test -p freemail-core --test sync_e2e -- --ignored --nocapture
+//! ```
+//!
+//! 测试里另开一条连接扮演"别的客户端"：投递邮件、改已读、删除邮件，
+//! 再看 FreeMail 这边同步之后是否一致；反过来在 FreeMail 里改已读，用那条连接到服务器上核对。
+//! 每次运行用一个新的用户名，互不影响。
+//!
+//! 最后一条连接环境变量指定的真实服务器（变量和 `import_e2e.rs` 里的一样），不写进代码：
+//!
+//! ```text
+//! FREEMAIL_E2E_HOST=mail.example.com FREEMAIL_E2E_PORT=993 \
+//! FREEMAIL_E2E_USER=someone@example.com FREEMAIL_E2E_PASSWORD=... \
+//! FREEMAIL_E2E_ACCEPT_INVALID_CERTS=1 \
+//! cargo test -p freemail-core --test sync_e2e -- --ignored real_server --nocapture
+//! ```
+//!
+//! 它只读取邮箱，外加把收件箱里一封邮件的已读状态改过去再改回来，结束时邮箱和开始时一样。
+//! 收件箱为空时没有邮件可改；加上 `FREEMAIL_E2E_ALLOW_APPEND=1` 会临时投递一封测试邮件，验证完立刻删除。
+
+use std::collections::BTreeMap;
+
+use freemail_core::imap::conn::{self, ImapAuth, ImapEndpoint, ImapSession};
+use freemail_core::model::{Account, ImapSecurity, MailServerInput, domain_of};
+use freemail_core::receive::{FolderKind, FolderView, MailRow, MailScope, ReceiveFolders, ReceiveMode};
+use freemail_core::secrets::MemoryKeyStore;
+use freemail_core::service::{Core, ImportOptions};
+use futures::{FutureExt, TryStreamExt};
+
+/// 要连接的服务器和登录密码。
+struct Server {
+    host: String,
+    port: u16,
+    accept_invalid_certs: bool,
+    password: String,
+}
+
+impl Server {
+    /// 本地 Dovecot 容器：证书是自签名的，任意用户名配固定密码。
+    fn dovecot() -> Self {
+        Self { host: "127.0.0.1".into(), port: 31993, accept_invalid_certs: true, password: "password".into() }
+    }
+
+    fn endpoint(&self) -> ImapEndpoint {
+        ImapEndpoint {
+            host: self.host.clone(),
+            port: self.port,
+            security: ImapSecurity::Tls,
+            accept_invalid_certs: self.accept_invalid_certs,
+        }
+    }
+}
+
+/// 扮演别的客户端的那条连接。
+struct Other {
+    session: ImapSession,
+}
+
+impl Other {
+    async fn login(server: &Server, user: &str) -> Self {
+        let auth = ImapAuth::Password { user: user.into(), password: server.password.clone() };
+        let session = conn::connect(&server.endpoint(), &auth, |_, _| {})
+            .await
+            .expect("另一条连接登录失败");
+        Self { session }
+    }
+
+    async fn deliver(&mut self, subject: &str) {
+        let raw = format!(
+            "From: sender@example.invalid\r\nTo: me@example.invalid\r\nSubject: {subject}\r\n\
+             Date: Tue, 01 Dec 2026 10:00:00 +0000\r\nMessage-ID: <{subject}@example.invalid>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody of {subject}\r\n"
+        );
+        self.session.append("INBOX", None, None, raw).await.expect("投递失败");
+    }
+
+    /// 服务器上收件箱的现状：邮件编号 → 是否已读。
+    async fn inbox(&mut self) -> BTreeMap<u32, bool> {
+        self.session.select("INBOX").await.unwrap();
+        let fetched: Vec<_> = self
+            .session
+            .uid_fetch("1:*", "(UID FLAGS)")
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        fetched
+            .iter()
+            .map(|f| {
+                let seen = f.flags().any(|flag| matches!(flag, async_imap::types::Flag::Seen));
+                (f.uid.expect("服务器没有返回邮件编号"), seen)
+            })
+            .collect()
+    }
+
+    async fn store(&mut self, uid: u32, change: &str) {
+        self.session.select("INBOX").await.unwrap();
+        let _: Vec<_> = self
+            .session
+            .uid_store(uid.to_string(), change)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+    }
+
+    async fn delete(&mut self, uid: u32) {
+        self.store(uid, r"+FLAGS (\Deleted)").await;
+        let _: Vec<_> = self.session.expunge().await.unwrap().try_collect().await.unwrap();
+    }
+}
+
+struct Local {
+    core: Core,
+    account: Account,
+    dir: std::path::PathBuf,
+}
+
+impl Local {
+    async fn new(name: &str, server: &Server, user: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("freemail-sync-e2e-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Core::open(&dir, &MemoryKeyStore::default()).unwrap();
+        core.save_server(&MailServerInput {
+            smtp: None,
+            id: None,
+            name: "测试邮局".into(),
+            host: server.host.clone(),
+            port: server.port,
+            security: ImapSecurity::Tls,
+            accept_invalid_certs: server.accept_invalid_certs,
+            domains: vec![domain_of(user).expect("用户名应当是完整的邮箱地址")],
+        })
+        .unwrap();
+        let added = core
+            .import_insert(&format!("{user}----{}", server.password), &ImportOptions::default())
+            .unwrap()
+            .added;
+        let mut failures = Vec::new();
+        core.probe_many(added.clone(), 1, |report| {
+            if let Some(error) = report.outcome.error {
+                failures.push(error);
+            }
+        })
+        .await;
+        assert!(failures.is_empty(), "登录验证失败：{failures:?}");
+        let account = core
+            .receive_targets(&MailScope::Accounts { ids: added })
+            .unwrap()
+            .remove(0);
+        Self { core, account, dir }
+    }
+
+    /// 收取一次，返回这次下载了正文的邮件数。
+    async fn receive(&self, mode: ReceiveMode) -> usize {
+        let mut downloaded = 0;
+        self.core
+            .receive_account_with(&self.account, ReceiveFolders::Incoming, mode, None, |n| downloaded += n)
+            .await
+            .expect("收取失败");
+        downloaded
+    }
+
+    /// 本地缓存里这个账号的全部来信。
+    fn rows(&self) -> Vec<MailRow> {
+        let scope = MailScope::Accounts { ids: vec![self.account.id] };
+        let mut rows = Vec::new();
+        // 列表接口每页最多 200 封
+        loop {
+            let page = self.core.mail_list(&scope, FolderView::All, rows.len(), 200).unwrap();
+            let fetched = page.items.len();
+            rows.extend(page.items);
+            if fetched == 0 || rows.len() >= page.total {
+                assert_eq!(rows.len(), page.total);
+                return rows;
+            }
+        }
+    }
+
+    /// 本地缓存：主题 → 邮件行。只用于主题互不相同的测试邮件。
+    fn mails(&self) -> BTreeMap<String, MailRow> {
+        self.rows().into_iter().map(|row| (row.subject.clone(), row)).collect()
+    }
+
+    fn seen(&self) -> BTreeMap<String, bool> {
+        self.mails().into_iter().map(|(subject, row)| (subject, row.seen)).collect()
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn fresh_user(name: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{name}-{}-{nanos}@sync.test", std::process::id())
+}
+
+fn states(pairs: &[(&str, bool)]) -> BTreeMap<String, bool> {
+    pairs.iter().map(|(subject, seen)| (subject.to_string(), *seen)).collect()
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 增量同步只下载新邮件并跟上服务器的已读和删除() {
+    let user = fresh_user("incremental");
+    let server = Server::dovecot();
+    let mut other = Other::login(&server, &user).await;
+    for subject in ["m1", "m2", "m3"] {
+        other.deliver(subject).await;
+    }
+    let local = Local::new("incremental", &server, &user).await;
+
+    // 全量：三封都下载，都是未读
+    assert_eq!(local.receive(ReceiveMode::Full).await, 3);
+    assert_eq!(local.seen(), states(&[("m1", false), ("m2", false), ("m3", false)]));
+    // 收取不会把服务器上的邮件变成已读
+    assert!(other.inbox().await.values().all(|seen| !seen));
+
+    // 没有变化时增量同步不下载任何正文
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(local.mails().len(), 3);
+
+    // 新来两封：只下载这两封
+    other.deliver("m4").await;
+    other.deliver("m5").await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 2);
+    assert_eq!(local.mails().len(), 5);
+    let before = local.mails();
+
+    // 别的客户端读了第一封、删了第二封：本地跟着变，不重新下载
+    let uids: Vec<u32> = other.inbox().await.into_keys().collect();
+    assert_eq!(uids.len(), 5);
+    other.store(uids[0], r"+FLAGS (\Seen)").await;
+    other.delete(uids[1]).await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(
+        local.seen(),
+        states(&[("m1", true), ("m3", false), ("m4", false), ("m5", false)])
+    );
+    // 没动过的邮件还是原来那一行，没有被删掉重建
+    let after = local.mails();
+    for subject in ["m1", "m3", "m4", "m5"] {
+        assert_eq!(after[subject].id, before[subject].id, "{subject}");
+    }
+
+    // 别的客户端又标回未读：同样跟上
+    other.store(uids[0], r"-FLAGS (\Seen)").await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert!(!local.seen()["m1"]);
+
+    // 服务器清空后本地也清空
+    for uid in other.inbox().await.into_keys() {
+        other.delete(uid).await;
+    }
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert!(local.mails().is_empty());
+
+    // 清空之后再来新邮件，照常下载
+    other.deliver("m6").await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 1);
+    assert_eq!(local.seen(), states(&[("m6", false)]));
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 本地没有缓存时增量同步等同于全量() {
+    let user = fresh_user("first-sync");
+    let server = Server::dovecot();
+    let mut other = Other::login(&server, &user).await;
+    other.deliver("a").await;
+    other.deliver("b").await;
+    let uids: Vec<u32> = other.inbox().await.into_keys().collect();
+    other.store(uids[1], r"+FLAGS (\Seen)").await;
+
+    let local = Local::new("first-sync", &server, &user).await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 2);
+    assert_eq!(local.seen(), states(&[("a", false), ("b", true)]));
+    // 正文确实下载了
+    let id = local.mails()["a"].id;
+    assert!(local.core.mail_body(id).unwrap().contains("body of a"));
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 本地标记的已读会写回服务器() {
+    let user = fresh_user("write-back");
+    let server = Server::dovecot();
+    let mut other = Other::login(&server, &user).await;
+    for subject in ["w1", "w2", "w3", "w4"] {
+        other.deliver(subject).await;
+    }
+    let uids: Vec<u32> = other.inbox().await.into_keys().collect();
+    let local = Local::new("write-back", &server, &user).await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 4);
+    let mails = local.mails();
+    let id = |subject: &str| mails[subject].id;
+
+    // 标为已读：立刻写到服务器
+    let outcome = local.core.set_mail_seen(&[id("w1"), id("w2")], true).await.unwrap();
+    assert_eq!((outcome.synced, outcome.pending), (2, 0), "{:?}", outcome.errors);
+    let server = other.inbox().await;
+    assert_eq!(
+        uids.iter().map(|uid| server[uid]).collect::<Vec<_>>(),
+        vec![true, true, false, false]
+    );
+
+    // 标回未读：服务器上的已读标记被去掉
+    let outcome = local.core.set_mail_seen(&[id("w2")], false).await.unwrap();
+    assert_eq!((outcome.synced, outcome.pending), (1, 0), "{:?}", outcome.errors);
+    assert!(!other.inbox().await[&uids[1]]);
+
+    // 状态本来就一样的不算一次修改
+    let outcome = local.core.set_mail_seen(&[id("w1")], true).await.unwrap();
+    assert_eq!((outcome.synced, outcome.pending), (0, 0));
+
+    // 写回之后再同步，本地和服务器一致，也没有重新下载
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(
+        local.seen(),
+        states(&[("w1", true), ("w2", false), ("w3", false), ("w4", false)])
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 没写回的已读在下次收取时补上且不被服务器的状态冲掉() {
+    let user = fresh_user("pending");
+    let server = Server::dovecot();
+    let mut other = Other::login(&server, &user).await;
+    for subject in ["p1", "p2", "p3"] {
+        other.deliver(subject).await;
+    }
+    let uids: Vec<u32> = other.inbox().await.into_keys().collect();
+    let local = Local::new("pending", &server, &user).await;
+    assert_eq!(local.receive(ReceiveMode::Full).await, 3);
+    let mails = local.mails();
+
+    // 只改本机并登记待回写，相当于写服务器那一步当时没成功
+    let touched = local.core.mark_mail_seen(&[mails["p1"].id, mails["p2"].id], true).unwrap();
+    assert_eq!(touched, vec![local.account.id]);
+    assert!(local.seen()["p1"]);
+    assert!(other.inbox().await.values().all(|seen| !seen), "此时服务器还不应变化");
+
+    // 增量收取：先补写，再同步
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    let server = other.inbox().await;
+    assert_eq!(
+        uids.iter().map(|uid| server[uid]).collect::<Vec<_>>(),
+        vec![true, true, false]
+    );
+    assert_eq!(local.seen(), states(&[("p1", true), ("p2", true), ("p3", false)]));
+
+    // 全量收取同样先补写，本机的修改不会被冲掉
+    local.core.mark_mail_seen(&[mails["p3"].id], true).unwrap();
+    local.core.mark_mail_seen(&[mails["p1"].id], false).unwrap();
+    assert_eq!(local.receive(ReceiveMode::Full).await, 3);
+    let server = other.inbox().await;
+    assert_eq!(
+        uids.iter().map(|uid| server[uid]).collect::<Vec<_>>(),
+        vec![false, true, true]
+    );
+    assert_eq!(local.seen(), states(&[("p1", false), ("p2", true), ("p3", true)]));
+
+    // 待回写的邮件在服务器上已被别人删掉：放弃这条回写，同步照常完成
+    local.core.mark_mail_seen(&[mails["p2"].id], false).unwrap();
+    other.delete(uids[1]).await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(local.seen(), states(&[("p1", false), ("p3", true)]));
+}
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("请设置环境变量 {name}"))
+}
+
+/// 连接环境变量指定的真实服务器。只读取邮箱，外加把一封邮件的已读状态改过去再改回来。
+///
+/// 收件箱是空的时候没有邮件可改。设置 `FREEMAIL_E2E_ALLOW_APPEND=1` 后，
+/// 会临时投递一封测试邮件，验证完立刻删除，结束时收件箱仍然是空的。
+#[tokio::test]
+#[ignore = "需要通过环境变量提供真实服务器和账号"]
+async fn real_server_增量同步并回写已读后恢复原状() {
+    let server = Server {
+        host: env("FREEMAIL_E2E_HOST"),
+        port: std::env::var("FREEMAIL_E2E_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(993),
+        accept_invalid_certs: std::env::var("FREEMAIL_E2E_ACCEPT_INVALID_CERTS").is_ok_and(|v| v == "1"),
+        password: env("FREEMAIL_E2E_PASSWORD"),
+    };
+    let user = env("FREEMAIL_E2E_USER");
+    let allow_append = std::env::var("FREEMAIL_E2E_ALLOW_APPEND").is_ok_and(|v| v == "1");
+
+    let mut other = Other::login(&server, &user).await;
+    let found = other.inbox().await;
+    println!("服务器收件箱：{} 封", found.len());
+    let mut temporary: Vec<u32> = Vec::new();
+    if found.is_empty() && allow_append {
+        other.deliver("freemail-sync-e2e").await;
+        temporary = other.inbox().await.into_keys().collect();
+        assert_eq!(temporary.len(), 1);
+        println!("收件箱是空的：临时投递了 1 封测试邮件，结束时删除");
+    }
+
+    let local = Local::new("real", &server, &user).await;
+    let verified = std::panic::AssertUnwindSafe(verify_real_server(&local, &mut other))
+        .catch_unwind()
+        .await;
+
+    // 不论上面是否通过，都用一条新连接把临时邮件删掉
+    if !temporary.is_empty() {
+        let mut cleaner = Other::login(&server, &user).await;
+        for uid in &temporary {
+            cleaner.delete(*uid).await;
+        }
+        assert_eq!(cleaner.inbox().await, found, "没能把邮箱恢复原状");
+        println!("已删除临时测试邮件，收件箱恢复为空");
+    }
+    if let Err(panic) = verified {
+        std::panic::resume_unwind(panic);
+    }
+    if !temporary.is_empty() {
+        // 服务器上删掉之后，再同步一次，本地也跟着消失
+        assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+        assert!(local.rows().iter().all(|row| row.kind != FolderKind::Inbox));
+        println!("服务器上删除后，本地缓存同步移除");
+    }
+}
+
+async fn verify_real_server(local: &Local, other: &mut Other) {
+    let original = other.inbox().await;
+    let read_on_server = |state: &BTreeMap<u32, bool>| state.values().filter(|seen| **seen).count();
+    let inbox = |local: &Local| -> Vec<MailRow> {
+        local.rows().into_iter().filter(|row| row.kind == FolderKind::Inbox).collect()
+    };
+
+    // 第一次增量：本地没有缓存，全部下载
+    let downloaded = local.receive(ReceiveMode::Sync).await;
+    let rows = inbox(local);
+    println!("首次增量下载 {downloaded} 封；本地收件箱 {} 封", rows.len());
+    assert_eq!(rows.len(), original.len());
+    assert_eq!(rows.iter().filter(|row| row.seen).count(), read_on_server(&original));
+    // 收取本身不改动服务器
+    assert_eq!(other.inbox().await, original);
+
+    // 第二次增量：没有变化就不下载正文
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(inbox(local).len(), original.len());
+
+    let Some((target, was_seen)) = rows.first().map(|row| (row.id, row.seen)) else {
+        println!("收件箱是空的，跳过已读回写的验证（设置 FREEMAIL_E2E_ALLOW_APPEND=1 可临时投递一封）");
+        return;
+    };
+    // 把一封邮件的已读状态改过去
+    let flipped = !was_seen;
+    let outcome = local.core.set_mail_seen(&[target], flipped).await.unwrap();
+    println!("回写结果：已同步 {}，待同步 {}，{:?}", outcome.synced, outcome.pending, outcome.errors);
+    let changed = other.inbox().await;
+    let differing: Vec<u32> = original
+        .iter()
+        .filter(|(uid, seen)| changed.get(*uid) != Some(*seen))
+        .map(|(uid, _)| *uid)
+        .collect();
+
+    // 再改回来；万一程序没改回去，就用这条连接直接恢复，不把邮箱留在被改动的状态
+    let restore = local.core.set_mail_seen(&[target], was_seen).await;
+    let mut after = other.inbox().await;
+    if after != original {
+        for (uid, seen) in &original {
+            if after.get(uid) != Some(seen) {
+                other.store(*uid, if *seen { r"+FLAGS (\Seen)" } else { r"-FLAGS (\Seen)" }).await;
+            }
+        }
+        after = other.inbox().await;
+        assert_eq!(after, original, "没能把邮箱恢复原状");
+        panic!("程序没有把已读状态改回去：{restore:?}");
+    }
+
+    assert_eq!((outcome.synced, outcome.pending), (1, 0), "{:?}", outcome.errors);
+    assert_eq!(differing.len(), 1, "服务器上应当恰好有一封邮件的已读状态变了");
+    assert_eq!(changed[&differing[0]], flipped);
+    let restore = restore.unwrap();
+    assert_eq!((restore.synced, restore.pending), (1, 0), "{:?}", restore.errors);
+
+    // 改回来之后再同步：不下载，本地和服务器一致
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(inbox(local).iter().filter(|row| row.seen).count(), read_on_server(&original));
+    println!("已读状态已改回：服务器收件箱和验证前一致");
+}

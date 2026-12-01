@@ -1,0 +1,360 @@
+//! 增量同步与已读回写在服务层的行为。微软的令牌服务和 Graph 都由一个内存里的假服务器扮演，
+//! 它的邮箱内容可以在测试中途改动，用来模拟"别处读了邮件""服务器上删了邮件"。
+use super::*;
+use crate::http::HttpResponse;
+use crate::http::fake::{Call, FakeHttp, json};
+use crate::probe::tests::FakeTester;
+use crate::store::tests::memory_store;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+struct Server {
+    /// 收件箱：邮件标识 → 是否已读
+    inbox: BTreeMap<String, bool>,
+    /// 修改已读状态的请求一律用这个状态码应答
+    patch_status: u16,
+}
+
+type Shared = Arc<Mutex<Server>>;
+
+fn message(id: &str, read: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "subject": format!("主题 {id}"), "isRead": read,
+        "receivedDateTime": "2026-01-01T00:00:00Z",
+        "body": {"contentType": "text", "content": format!("正文 {id}")},
+    })
+}
+
+fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
+    // 换令牌的请求带表单
+    if !call.form.is_empty() {
+        return json(200, r#"{"access_token":"token","expires_in":3600,"scope":"Mail.ReadWrite"}"#);
+    }
+    let mut server = server.lock().unwrap();
+    let url = call.url.as_str();
+    if url.contains("/junkemail/") {
+        return json(200, r#"{"value":[]}"#);
+    }
+    let rest = url.split("/inbox/messages").nth(1).expect("只应访问收件箱");
+    if let Some(id) = rest.strip_prefix('/') {
+        let id = id.split('?').next().unwrap();
+        if call.method == "PATCH" {
+            if server.patch_status != 200 {
+                return json(server.patch_status, "");
+            }
+            let read = call.json.as_ref().unwrap()["isRead"].as_bool().unwrap();
+            return match server.inbox.get_mut(id) {
+                Some(current) => {
+                    *current = read;
+                    json(200, &serde_json::json!({"id": id, "isRead": read}).to_string())
+                }
+                None => json(404, ""),
+            };
+        }
+        return match server.inbox.get(id) {
+            Some(read) => json(200, &message(id, *read).to_string()),
+            None => json(404, ""),
+        };
+    }
+    let items: Vec<serde_json::Value> = if rest.contains("$top=1000") {
+        // 增量同步的轻量清单
+        server.inbox.iter().map(|(id, read)| serde_json::json!({"id": id, "isRead": read})).collect()
+    } else {
+        server.inbox.iter().map(|(id, read)| message(id, *read)).collect()
+    };
+    json(200, &serde_json::json!({ "value": items }).to_string())
+}
+
+struct Fixture {
+    core: Core,
+    store: Arc<Store>,
+    http: Arc<FakeHttp>,
+    server: Shared,
+    account: Account,
+}
+
+impl Fixture {
+    fn new(mails: &[(&str, bool)]) -> Self {
+        let store = Arc::new(memory_store());
+        let mut account = NewAccount::microsoft("me@outlook.com", None);
+        account.channel = Some(Channel::Graph);
+        account.state = AccountState::Ok;
+        let id = store
+            .insert_account(&account, &[(SecretKind::RefreshToken, "refresh")])
+            .unwrap();
+        let server = Arc::new(Mutex::new(Server {
+            inbox: mails.iter().map(|(id, read)| (id.to_string(), *read)).collect(),
+            patch_status: 200,
+        }));
+        let handler = server.clone();
+        let http = Arc::new(FakeHttp::new(move |call| answer(&handler, call)));
+        let core = Core::with_parts(store.clone(), http.clone(), Arc::new(FakeTester::default()));
+        let account = core.get_account(id).unwrap();
+        Self { core, store, http, server, account }
+    }
+
+    async fn receive(&self, mode: ReceiveMode) -> crate::Result<usize> {
+        let mut saved = 0;
+        self.core
+            .receive_account_with(&self.account, ReceiveFolders::Incoming, mode, None, |n| saved += n)
+            .await?;
+        Ok(saved)
+    }
+
+    /// 本地缓存：（邮件标识，是否已读），按标识排序。
+    fn cache(&self) -> Vec<(String, bool)> {
+        let page = self.core.mail_list(&MailScope::All, FolderView::All, 0, 200).unwrap();
+        let mut rows: Vec<(String, bool)> = page
+            .items
+            .iter()
+            .map(|row| (self.store.mail_locator(row.id).unwrap().remote_id, row.seen))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn id_of(&self, remote: &str) -> i64 {
+        let page = self.core.mail_list(&MailScope::All, FolderView::All, 0, 200).unwrap();
+        page.items
+            .iter()
+            .find(|row| self.store.mail_locator(row.id).unwrap().remote_id == remote)
+            .unwrap()
+            .id
+    }
+
+    fn pending(&self) -> usize {
+        self.store.pending_seen(self.account.id).unwrap().len()
+    }
+
+    /// 从第 `from` 次请求起，对邮件接口的请求（不含换令牌）。
+    fn graph_calls(&self, from: usize) -> Vec<Call> {
+        self.http.calls().into_iter().skip(from).filter(|c| c.form.is_empty()).collect()
+    }
+
+    fn patches(&self) -> Vec<Call> {
+        self.http.calls().into_iter().filter(|c| c.method == "PATCH").collect()
+    }
+}
+
+fn rows(items: &[(&str, bool)]) -> Vec<(String, bool)> {
+    items.iter().map(|(id, seen)| (id.to_string(), *seen)).collect()
+}
+
+#[tokio::test]
+async fn 增量只下载新邮件并同步已读与删除() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    assert_eq!(f.receive(ReceiveMode::Full).await?, 2);
+    let m1 = f.id_of("m1");
+
+    // 别处读了 m1、删了 m2，又来了一封 m3
+    {
+        let mut server = f.server.lock().unwrap();
+        server.inbox.insert("m1".into(), true);
+        server.inbox.remove("m2");
+        server.inbox.insert("m3".into(), false);
+    }
+    let before = f.http.calls().len();
+    // 只保存了一封新邮件
+    assert_eq!(f.receive(ReceiveMode::Sync).await?, 1);
+
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m3", false)]));
+    // m1 只是改了已读状态，行号不变，正文没有重新下载
+    assert_eq!(f.id_of("m1"), m1);
+    assert_eq!(f.core.mail_body(m1)?, "正文 m1");
+    assert_eq!(f.core.mail_unread_counts()?.get(&f.account.id), Some(&1));
+
+    let calls = f.graph_calls(before);
+    let urls: Vec<&str> = calls.iter().map(|c| c.url.as_str()).collect();
+    // 收件箱清单、m3 的正文、垃圾箱清单：没有任何整页带正文的请求
+    assert_eq!(urls.len(), 3, "{urls:?}");
+    assert!(urls[0].ends_with("/inbox/messages?$top=1000&$select=id,isRead"));
+    assert!(urls[1].contains("/inbox/messages/m3?"));
+    assert!(urls[2].contains("/junkemail/messages?$top=1000"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 没有变化时增量同步不下载任何正文() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", true)]);
+    f.receive(ReceiveMode::Full).await?;
+    let before = f.http.calls().len();
+
+    assert_eq!(f.receive(ReceiveMode::Sync).await?, 0);
+    assert_eq!(f.cache(), rows(&[("m1", false), ("m2", true)]));
+    assert!(f.graph_calls(before).iter().all(|c| c.url.contains("$top=1000")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 本地还没有缓存时增量走整页带正文的路径() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", true)]);
+    assert_eq!(f.receive(ReceiveMode::Sync).await?, 2);
+
+    assert_eq!(f.cache(), rows(&[("m1", false), ("m2", true)]));
+    let calls = f.graph_calls(0);
+    assert!(calls.iter().all(|c| c.url.contains("$top=8")), "{:?}", calls.iter().map(|c| &c.url).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn 增量同步不会把本机删除过的邮件下载回来() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    f.receive(ReceiveMode::Full).await?;
+    f.core.delete_mail_local(f.id_of("m2")).await?;
+
+    assert_eq!(f.receive(ReceiveMode::Sync).await?, 0);
+    assert_eq!(f.cache(), rows(&[("m1", false)]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 标为已读后立即写回服务器() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    f.receive(ReceiveMode::Full).await?;
+
+    let outcome = f.core.set_mail_seen(&[f.id_of("m1")], true).await?;
+    assert_eq!(outcome, SeenOutcome { synced: 1, pending: 0, errors: vec![] });
+
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", false)]));
+    assert_eq!(f.core.mail_unread_counts()?.get(&f.account.id), Some(&1));
+    // 服务器上也变成了已读
+    assert!(f.server.lock().unwrap().inbox["m1"]);
+    let patches = f.patches();
+    assert_eq!(patches.len(), 1);
+    assert!(patches[0].url.ends_with("/inbox/messages/m1"));
+    assert_eq!(patches[0].json, Some(serde_json::json!({"isRead": true})));
+
+    // 再标回未读
+    let outcome = f.core.set_mail_seen(&[f.id_of("m1")], false).await?;
+    assert_eq!(outcome.synced, 1);
+    assert!(!f.server.lock().unwrap().inbox["m1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn 状态本来就一致时不发任何请求() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", true)]);
+    f.receive(ReceiveMode::Full).await?;
+    let before = f.http.calls().len();
+
+    let outcome = f.core.set_mail_seen(&[f.id_of("m1"), 9999], false).await?;
+    assert_eq!(outcome, SeenOutcome::default());
+    let outcome = f.core.set_mail_seen(&[f.id_of("m2")], true).await?;
+    assert_eq!(outcome, SeenOutcome::default());
+    assert_eq!(f.http.calls().len(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn 写回失败时本机保持已读并在下次收取时重试() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    f.receive(ReceiveMode::Full).await?;
+    f.server.lock().unwrap().patch_status = 500;
+
+    let outcome = f.core.set_mail_seen(&[f.id_of("m1")], true).await?;
+    assert_eq!((outcome.synced, outcome.pending), (0, 1));
+    assert_eq!(outcome.errors.len(), 1);
+    // 本机已经是已读，服务器上还是未读
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", false)]));
+    assert!(!f.server.lock().unwrap().inbox["m1"]);
+
+    // 服务器仍然不可写：两种收取都会先重试、仍然失败，但都不会把本机冲回未读
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", false)]));
+    f.receive(ReceiveMode::Full).await?;
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", false)]));
+    assert_eq!(f.pending(), 1);
+    assert_eq!(f.patches().len(), 3);
+
+    // 服务器恢复：下一次收取开头就把它补写上
+    f.server.lock().unwrap().patch_status = 200;
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.pending(), 0);
+    assert!(f.server.lock().unwrap().inbox["m1"]);
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", false)]));
+
+    // 之后重新以服务器为准：别处把它标回未读，本机跟着变
+    f.server.lock().unwrap().inbox.insert("m1".into(), false);
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.cache(), rows(&[("m1", false), ("m2", false)]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 账号正在收取时不抢连接而是留到下次() -> Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    f.receive(ReceiveMode::Full).await?;
+
+    // 模拟这个账号正被一次收取占用
+    let busy = f.core.lock_mailbox(f.account.id).await;
+    let outcome = f.core.set_mail_seen(&[f.id_of("m1")], true).await?;
+    assert_eq!(outcome, SeenOutcome { synced: 0, pending: 1, errors: vec![] });
+    assert!(f.patches().is_empty());
+    assert_eq!(f.cache(), rows(&[("m1", true)]));
+    drop(busy);
+
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.pending(), 0);
+    assert!(f.server.lock().unwrap().inbox["m1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn 邮件已不在服务器上时放弃回写() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    f.receive(ReceiveMode::Full).await?;
+    f.server.lock().unwrap().inbox.remove("m1");
+
+    let outcome = f.core.set_mail_seen(&[f.id_of("m1")], true).await?;
+    assert_eq!(outcome, SeenOutcome::default());
+    assert_eq!(f.pending(), 0);
+    // 下一次同步把这封已经不存在的邮件从本地清掉
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.cache(), rows(&[("m2", false)]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 没有写权限时保留待回写且不再逐封尝试() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false), ("m3", false)]);
+    f.receive(ReceiveMode::Full).await?;
+    f.server.lock().unwrap().patch_status = 403;
+
+    let ids = [f.id_of("m1"), f.id_of("m2"), f.id_of("m3")];
+    let outcome = f.core.set_mail_seen(&ids, true).await?;
+    assert_eq!((outcome.synced, outcome.pending), (0, 3));
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(outcome.errors[0].contains("Mail.ReadWrite"), "{:?}", outcome.errors);
+    // 第一封就被拒绝，后面两封不再发请求
+    assert_eq!(f.patches().len(), 1);
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", true), ("m3", true)]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 多个账号的邮件分别写回各自的服务器() -> Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    f.receive(ReceiveMode::Full).await?;
+    // 第二个账号用同一个假服务器
+    let mut second = NewAccount::microsoft("other@outlook.com", None);
+    second.channel = Some(Channel::Graph);
+    second.state = AccountState::Ok;
+    let second_id = f.store.insert_account(&second, &[(SecretKind::RefreshToken, "refresh-2")])?;
+    let second = f.core.get_account(second_id)?;
+    f.core
+        .receive_account_with(&second, ReceiveFolders::Incoming, ReceiveMode::Full, None, |_| {})
+        .await?;
+
+    let all: Vec<i64> = f
+        .core
+        .mail_list(&MailScope::All, FolderView::All, 0, 200)?
+        .items
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(all.len(), 2);
+    let outcome = f.core.set_mail_seen(&all, true).await?;
+    assert_eq!(outcome, SeenOutcome { synced: 2, pending: 0, errors: vec![] });
+    assert_eq!(f.patches().len(), 2);
+    Ok(())
+}

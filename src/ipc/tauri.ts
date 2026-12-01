@@ -15,7 +15,7 @@ export const tauriApi: Api = {
   appleAliasSave: (address, accountId) => invoke("apple_alias_save", { address, accountId }),
   appleAliasRemove: (address) => invoke("apple_alias_remove", { address }),
 
-  receiveStart: (scope, folders) => invoke("receive_start", { scope, folders }),
+  receiveStart: (scope, folders, mode) => invoke("receive_start", { scope, folders, mode: mode ?? null }),
   receiveStatus: () => invoke("receive_status"),
   receiveSettings: () => invoke("receive_settings"),
   receiveSettingsSave: (settings) => invoke("receive_settings_save", { settings }),
@@ -28,6 +28,7 @@ export const tauriApi: Api = {
   mailTranslationSettings: () => invoke("mail_translation_settings"),
   mailCopyLink: (url) => invoke("mail_copy_link", { url }),
   mailOpenLink: (url) => invoke("mail_open_link", { url }),
+  mailSetSeen: (ids, seen) => invoke("mail_set_seen", { ids, seen }),
   mailDeleteLocal: (id) => invoke("mail_delete_local", { id }),
   mailPurge: (id) => invoke("mail_purge", { id }),
   mailBody: (id) => invoke("mail_body", { id }),

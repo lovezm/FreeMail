@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FreeMail - 免费的多邮箱批量管理桌面客户端</title>
-    <meta name="description" content="FreeMail 是一款免费的多邮箱批量管理桌面客户端，支持 Windows、macOS 和 Linux。管理几十到几百个邮箱，数据全部保存在本地，无需注册账号。" />
-    <meta name="keywords" content="邮箱客户端,邮件管理,多邮箱,Outlook,IMAP,桌面应用,免费邮件软件" />
+    <title>FreeMail - 多邮箱桌面客户端，收信发信一站搞定</title>
+    <meta name="description" content="FreeMail 是一款免费的多邮箱桌面客户端，把多个邮箱放进同一个收件箱。支持手动收信、阅读、发信和邮件管理，数据全部保存在本地，无需注册账号。" />
+    <meta name="keywords" content="邮箱客户端,邮件管理,多邮箱,Outlook,IMAP,SMTP,桌面应用,免费邮件软件,批量收信" />
     <meta name="author" content="FreeMail" />
     
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="FreeMail - 免费的多邮箱批量管理桌面客户端" />
-    <meta property="og:description" content="管理几十到几百个邮箱，数据全部保存在本地，无需注册账号。支持 Windows、macOS 和 Linux。" />
+    <meta property="og:title" content="FreeMail - 多邮箱桌面客户端" />
+    <meta property="og:description" content="把多个邮箱放进同一个收件箱，支持收信、阅读、发信和邮件管理。数据全部保存在本地，无需注册账号。" />
     <meta property="og:image" content="https://mail.cqq.si/brand/FreeMail-preview.png" />
     <meta property="og:url" content="https://mail.cqq.si" />
     <meta property="og:site_name" content="FreeMail" />
@@ -19,16 +19,19 @@
     
     <!-- Twitter Card -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="FreeMail - 免费的多邮箱批量管理桌面客户端" />
-    <meta name="twitter:description" content="管理几十到几百个邮箱，数据全部保存在本地，无需注册账号。" />
+    <meta name="twitter:title" content="FreeMail - 多邮箱桌面客户端" />
+    <meta name="twitter:description" content="把多个邮箱放进同一个收件箱，支持收信、阅读、发信和邮件管理。数据保存在本地。" />
     <meta name="twitter:image" content="https://mail.cqq.si/brand/FreeMail-preview.png" />
     
     <!-- Favicon -->
     <link rel="icon" type="image/svg+xml" href="/brand/freemail-icon.svg" />
     <link rel="apple-touch-icon" href="/brand/FreeMail-icon-1024.png" />
     
-    <!-- Canonical -->
-    <link rel="canonical" href="https://mail.cqq.si" />
+    <!-- Canonical & Alternate Languages -->
+    <link rel="canonical" href="https://mail.cqq.si/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://mail.cqq.si/" />
+    <link rel="alternate" hreflang="en" href="https://mail.cqq.si/en/" />
+    <link rel="alternate" hreflang="x-default" href="https://mail.cqq.si/" />
     
     <!-- Preload fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -54,8 +57,13 @@
             <a href="#faq">常见问题</a>
             <a href="https://github.com/lovezm/FreeMail" target="_blank" rel="noopener" class="nav-github">
               <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
-              GitHub
+              GitHub<span class="github-stars" style="display:none"></span>
             </a>
+            <span class="lang-switcher">
+              <span class="lang-current">中文</span>
+              <span class="lang-sep">/</span>
+              <a href="/en/" class="lang-link">English</a>
+            </span>
           </div>
           <button class="mobile-menu-btn" aria-label="菜单">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
@@ -69,6 +77,11 @@
         <a href="#security">安全</a>
         <a href="#faq">常见问题</a>
         <a href="https://github.com/lovezm/FreeMail" target="_blank" rel="noopener">GitHub</a>
+        <span class="lang-switcher-mobile">
+          <span class="lang-current">中文</span>
+          <span class="lang-sep">/</span>
+          <a href="/en/" class="lang-link">English</a>
+        </span>
       </div>
 
       <!-- Hero Section -->
@@ -77,12 +90,12 @@
           <div class="hero-content">
             <div class="hero-badge">
               <span class="airmail-stripe"></span>
-              <span>免费 · 开源 · 本地存储</span>
+              <span>免费 · 源码公开 · 本地存储</span>
             </div>
-            <h1>批量管理你的所有邮箱</h1>
+            <h1>把多个邮箱放进同一个收件箱</h1>
             <p class="hero-desc">
-              FreeMail 是一款免费的多邮箱批量管理桌面客户端，面向需要同时管理几十到几百个邮箱的人。<br />
-              无需注册账号，不依赖中转服务器，所有数据都保存在你自己的电脑上。
+              FreeMail 是一款免费的多邮箱桌面客户端，支持手动收信、阅读、发信和邮件管理。<br />
+              直连你的邮局，无需注册 FreeMail 账号，不会把邮件交给项目方中转。
             </p>
             <div class="hero-actions">
               <a href="https://github.com/lovezm/FreeMail/releases" class="btn btn-primary" target="_blank" rel="noopener">
@@ -108,7 +121,8 @@
       <section class="preview">
         <div class="container">
           <div class="preview-wrapper">
-            <img src="/brand/FreeMail-preview.png" alt="FreeMail 应用截图" class="preview-image" />
+            <img src="/brand/FreeMail-preview.png" alt="FreeMail 三栏界面：左侧账号分组、中间邮件列表、右侧 HTML 邮件正文" class="preview-image" />
+            <p class="preview-caption">三栏界面：左侧账号分组、中间邮件列表、右侧 HTML 邮件正文。截图使用模拟数据。</p>
           </div>
         </div>
       </section>
@@ -118,50 +132,64 @@
         <div class="container">
           <div class="section-header">
             <h2>核心功能</h2>
-            <p>专为批量邮箱管理设计，让繁琐变简单</p>
+            <p>手动收信、阅读、发信和邮件管理，一站搞定</p>
           </div>
           <div class="features-grid">
             <div class="feature-card">
               <div class="feature-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4.501 20.118a7.5 7.5 0 0114.998 0A17.933 17.933 0 0112 21.75c-2.676 0-5.216-.584-7.499-1.632z"/></svg>
-              </div>
-              <h3>微软一键登录</h3>
-              <p>在系统浏览器完成 OAuth 授权，支持 Outlook、Hotmail、Live 等个人微软邮箱，FreeMail 不经手密码。</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
-              </div>
-              <h3>四段式批量导入</h3>
-              <p>粘贴或拖入文本文件，一次导入几百个账号。格式错误的行会逐条指出原因，重复账号自动跳过。</p>
-            </div>
-            <div class="feature-card">
-              <div class="feature-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75"/></svg>
               </div>
-              <h3>常见邮箱预设</h3>
-              <p>内置 QQ、163、126、Gmail、iCloud 等常见邮箱的 IMAP 服务器预设，自动填写连接信息。</p>
+              <h3>收信与阅读</h3>
+              <p>IMAP 和 Graph 手动收取历史邮件。收件箱、垃圾箱独立筛选，已发送单独获取。正文支持 HTML 排版、纯文本和 HTML 源码切换。</p>
             </div>
             <div class="feature-card">
               <div class="feature-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 12L3.269 3.126A59.768 59.768 0 0121.485 12 59.77 59.77 0 013.27 20.876L5.999 12zm0 0h7.5"/></svg>
               </div>
-              <h3>连接诊断</h3>
-              <p>保存前自动测试连接，分步显示连接、加密、登录、打开收件箱各环节的结果和耗时。</p>
+              <h3>写信与转发</h3>
+              <p>SMTP 或 Graph 发信，核对后发送。右键转发生成可编辑草稿。当前支持一个收件人和纯文本正文。</p>
             </div>
             <div class="feature-card">
               <div class="feature-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 002.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 00-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 00.75-.75 2.25 2.25 0 00-.1-.664m-5.8 0A2.251 2.251 0 0113.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25zM6.75 12h.008v.008H6.75V12zm0 3h.008v.008H6.75V15zm0 3h.008v.008H6.75V18z"/></svg>
               </div>
-              <h3>通道自动探测</h3>
-              <p>微软邮箱自动判断走 IMAP（实时推送）还是 Graph（定时查询）通道，优先选择更快的方式。</p>
+              <h3>批量选择与操作</h3>
+              <p>勾选框、⌘/Ctrl 点选、Shift 连选、全选本页。右键菜单分别支持本地删除和服务器永久删除，全部确认后执行。</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5.25 14.25h13.5m-13.5 0a3 3 0 01-3-3m3 3a3 3 0 100 6h13.5a3 3 0 100-6m-16.5-3a3 3 0 013-3h13.5a3 3 0 013 3m-19.5 0a4.5 4.5 0 01.9-2.7L5.737 5.1a3.375 3.375 0 012.7-1.35h7.126c1.062 0 2.062.5 2.7 1.35l2.587 3.45a4.5 4.5 0 01.9 2.7m0 0a3 3 0 01-3 3m0 3h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008zm-3 6h.008v.008h-.008v-.008zm0-6h.008v.008h-.008v-.008z"/></svg>
+              </div>
+              <h3>邮局管理</h3>
+              <p>添加或编辑 IMAP/SMTP 服务器配置，分别测试收发连接。内置 Hotmail、QQ、网易、Gmail、iCloud、Yahoo 等常见邮箱预设。</p>
             </div>
             <div class="feature-card">
               <div class="feature-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M18 18.72a9.094 9.094 0 003.741-.479 3 3 0 00-4.682-2.72m.94 3.198l.001.031c0 .225-.012.447-.037.666A11.944 11.944 0 0112 21c-2.17 0-4.207-.576-5.963-1.584A6.062 6.062 0 016 18.719m12 0a5.971 5.971 0 00-.941-3.197m0 0A5.995 5.995 0 0012 12.75a5.995 5.995 0 00-5.058 2.772m0 0a3 3 0 00-4.681 2.72 8.986 8.986 0 003.74.477m.94-3.197a5.971 5.971 0 00-.94 3.197M15 6.75a3 3 0 11-6 0 3 3 0 016 0zm6 3a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0zm-13.5 0a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0z"/></svg>
               </div>
-              <h3>多账号管理</h3>
-              <p>统一管理所有邮箱账号，支持搜索、筛选、批量操作，状态一目了然。</p>
+              <h3>分组与整理</h3>
+              <p>侧栏支持搜索、筛选、建组和移组。右键单个或多个账号可修改或清空备注。删除分组不会删除组内账号。</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
+              </div>
+              <h3>批量导入</h3>
+              <p>粘贴或拖入文本文件，支持四段式（微软账号）和两段式（普通邮箱）格式混用，一次导入几百个账号。</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"/></svg>
+              </div>
+              <h3>隔离阅读与图片</h3>
+              <p>正文在隔离环境显示 HTML。内嵌图片可离线显示，远程图片默认拦截，只在手动加载时才向图片服务器发请求。</p>
+            </div>
+            <div class="feature-card">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 21a9.004 9.004 0 008.716-6.747M12 21a9.004 9.004 0 01-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 017.843 4.582M12 3a8.997 8.997 0 00-7.843 4.582m15.686 0A11.953 11.953 0 0112 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0121 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0112 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 013 12c0-1.605.42-3.113 1.157-4.418"/></svg>
+              </div>
+              <h3>并发与代理</h3>
+              <p>并发账号数可调 1–128，默认 40。支持 HTTP 和 SOCKS5 代理，连接失败不会绕过已配置的代理。</p>
             </div>
           </div>
         </div>
@@ -180,21 +208,21 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125"/></svg>
               </div>
               <h3>本地 SQLite 存储</h3>
-              <p>所有数据保存在本机的应用数据目录下，不上传到任何服务器。没有账号体系，不需要注册登录。</p>
+              <p>账号和邮件缓存在本机 SQLite 中，不上传到任何服务器。没有账号体系，不需要注册登录。</p>
             </div>
             <div class="security-card">
               <div class="security-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z"/></svg>
               </div>
-              <h3>XChaCha20-Poly1305 加密</h3>
-              <p>密码和刷新令牌用 XChaCha20-Poly1305 加密后入库，主密钥保存在系统钥匙串中（macOS 钥匙串、Windows 凭据管理器、Linux Secret Service）。</p>
+              <h3>分层加密</h3>
+              <p>密码、刷新令牌、邮件正文和代理配置使用 XChaCha20-Poly1305 加密。主题、发件人等列表字段为明文，方便搜索。</p>
             </div>
             <div class="security-card">
               <div class="security-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z"/></svg>
               </div>
-              <h3>OAuth 无密码登录</h3>
-              <p>微软账号通过 OAuth 授权，登录在系统浏览器完成，FreeMail 不经手密码，只保存授权令牌。</p>
+              <h3>系统钥匙串</h3>
+              <p>主密钥保存在系统钥匙串中（macOS 钥匙串、Windows 凭据管理器、Linux Secret Service），新安装无钥匙串时回退到本地密钥文件。</p>
             </div>
             <div class="security-card">
               <div class="security-icon">
@@ -205,10 +233,10 @@
             </div>
             <div class="security-card">
               <div class="security-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 21a9.004 9.004 0 008.716-6.747M12 21a9.004 9.004 0 01-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 017.843 4.582M12 3a8.997 8.997 0 00-7.843 4.582m15.686 0A11.953 11.953 0 0112 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0121 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0112 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 013 12c0-1.605.42-3.113 1.157-4.418"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
               </div>
               <h3>直连邮件服务器</h3>
-              <p>FreeMail 只与两类服务器通信：你添加的邮箱所属的邮件服务器，以及微软的登录和 Graph 服务。不经过任何中转。</p>
+              <p>FreeMail 直连你添加的邮箱所属的邮件服务器，以及微软的登录和 Graph 服务。不经过任何项目方中转。</p>
             </div>
             <div class="security-card">
               <div class="security-icon">
@@ -229,33 +257,33 @@
           </div>
           <div class="faq-list">
             <details class="faq-item">
-              <summary>FreeMail 目前处于什么阶段？</summary>
+              <summary>FreeMail 目前支持哪些功能？</summary>
               <div class="faq-content">
-                <p>项目处于早期开发阶段。目前已完成账号管理功能：微软登录、四段式批量导入、自定义 IMAP、通道探测。收信与阅读、实时通知等功能将在后续版本中加入。</p>
+                <p>手动收信、阅读、发信和邮件管理。可以收取收件箱、垃圾箱和已发送的历史邮件，在三栏界面阅读 HTML 正文，转发或写新邮件（单收件人、纯文本），以及本地删除或从服务器永久删除邮件。账号管理支持微软登录、批量导入、邮箱密码三种方式，以及分组、备注和批量操作。</p>
               </div>
             </details>
             <details class="faq-item">
-              <summary>微软邮箱的 IMAP 和 Graph 通道有什么区别？</summary>
+              <summary>还有哪些功能在开发中？</summary>
               <div class="faq-content">
-                <p>IMAP 通道可以实现秒级新邮件推送，但需要在 Outlook.com 网页版设置中开启「允许设备和应用使用 IMAP」。Graph 通道靠定时查询，新邮件会有十几秒到一分钟的延迟，但无需额外设置。FreeMail 会自动判断每个账号该走哪条通道。</p>
-              </div>
-            </details>
-            <details class="faq-item">
-              <summary>四段式导入的格式是什么？</summary>
-              <div class="faq-content">
-                <p>每行一个账号，四段之间用四个连字符分隔：<code>邮箱----密码----client_id----refresh_token</code>。后两段顺序写反也能识别。密码只用于备份，不参与登录。</p>
+                <p>增量同步和已读回写、后台新邮件推送和通知、全文搜索、附件下载、按账号配置代理。另外批量导入的完整选项、账号编辑和导出窗口还在接齐界面。详细进度见 GitHub 仓库的 <code>docs/progress.md</code>。</p>
               </div>
             </details>
             <details class="faq-item">
               <summary>支持哪些邮箱服务商？</summary>
               <div class="faq-content">
-                <p>内置预设支持：QQ、163、126、yeah.net、sina、sohu、139、阿里云、Gmail、iCloud、Yahoo、Zoho、Yandex，以及微软的 Outlook、Hotmail、Live、MSN。对于其他邮箱，可以手动填写 IMAP 服务器信息。</p>
+                <p>内置预设支持：Hotmail、Outlook、Live、MSN（微软个人邮箱），QQ、163、126、yeah.net，Gmail、iCloud、Yahoo。对于其他邮箱，可以在邮局管理中手动添加 IMAP/SMTP 服务器。不同域名可以共用同一台服务器。</p>
               </div>
             </details>
             <details class="faq-item">
-              <summary>数据保存在哪里？</summary>
+              <summary>批量导入支持什么格式？</summary>
               <div class="faq-content">
-                <p>所有数据保存在本机的应用数据目录下的一个 SQLite 数据库里。不会上传到任何服务器，也没有账号体系。</p>
+                <p>两种格式可以混用。微软账号用四段式：<code>邮箱----密码----client_id----refresh_token</code>；普通邮箱用两段式：<code>邮箱----密码或授权码</code>。四个连字符是分隔符，密码只用于备份，微软账号使用令牌登录。</p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>邮件正文和附件保存在哪里？</summary>
+              <div class="faq-content">
+                <p>正文缓存在本机的 SQLite 数据库中，加密存储。附件下载功能还在开发中。请不要公开数据库、<code>master.key</code>、账号导入导出文件或带真实邮件的截图。</p>
               </div>
             </details>
             <details class="faq-item">
@@ -273,7 +301,7 @@
         <div class="container">
           <div class="cta-content">
             <h2>开始使用 FreeMail</h2>
-            <p>免费下载，立即管理你的所有邮箱</p>
+            <p>免费下载，把多个邮箱放进同一个收件箱</p>
             <div class="cta-actions">
               <a href="https://github.com/lovezm/FreeMail/releases" class="btn btn-primary btn-lg" target="_blank" rel="noopener">
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
@@ -293,7 +321,7 @@
                 <source media="(prefers-color-scheme: dark)" srcset="/brand/freemail-logo-dark.svg" />
                 <img src="/brand/freemail-logo.svg" alt="FreeMail" />
               </picture>
-              <p>免费的多邮箱批量管理桌面客户端</p>
+              <p>多邮箱桌面客户端，收信发信一站搞定</p>
             </div>
             <div class="footer-links">
               <div class="footer-col">
@@ -305,6 +333,7 @@
               <div class="footer-col">
                 <h4>开发</h4>
                 <a href="https://github.com/lovezm/FreeMail" target="_blank" rel="noopener">GitHub</a>
+                <a href="https://github.com/lovezm/FreeMail/blob/main/docs/progress.md" target="_blank" rel="noopener">项目进度</a>
                 <a href="https://github.com/lovezm/FreeMail/issues" target="_blank" rel="noopener">问题反馈</a>
                 <a href="https://github.com/lovezm/FreeMail/blob/main/LICENSE" target="_blank" rel="noopener">许可证</a>
               </div>

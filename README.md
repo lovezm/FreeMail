@@ -69,19 +69,22 @@
 
 在[官方发布页](https://github.com/lovezm/FreeMail/releases)选择对应系统的文件。Linux x64 提供 Debian/Ubuntu 的 `.deb` 和免安装的 `.AppImage`（先在文件属性中允许执行）；Windows x64 选择 `_setup.exe`；Mac 在「关于本机」查看芯片，Apple 芯片选择 `_macos_arm64.dmg`，Intel 选择 `_macos_x64.dmg`。
 
-**Mac 首次打开：** 同时下载同一版本的 DMG 和 `SHA256SUMS`，放在同一个目录，在该目录打开终端执行：
+**Mac 首次打开：** 从本项目的[官方发布页](https://github.com/lovezm/FreeMail/releases)下载对应芯片的 DMG 和同版本的 `SHA256SUMS`，放在同一目录。在该目录打开终端，执行：
 
 ```bash
 shasum -a 256 --check --ignore-missing SHA256SUMS
 ```
 
-确认**你下载的 DMG 文件名**后显示 `OK`，再双击磁盘映像，把 FreeMail 拖入「应用程序」。双击 FreeMail，也可在终端执行：
+确认**你下载的 DMG 文件名**后显示 `OK`，再打开 DMG，把 FreeMail 拖入「应用程序」，然后双击打开。当前 Mac 版只有临时签名，未经 Apple 公证。如果只是提示「无法验证开发者」，可在首次尝试后前往**系统设置 → 隐私与安全性 → 仍要打开**，通常不用终端。[Apple 官方说明](https://support.apple.com/en-us/102445)
+
+**可选的终端方式：** 如果你信任该发布、已完成上述校验，且唯一提示是未知开发者，可以对已安装的 FreeMail 执行：
 
 ```bash
+xattr -d com.apple.quarantine "/Applications/FreeMail.app"
 open "/Applications/FreeMail.app"
 ```
 
-当前打包使用临时签名，不带 Apple Developer ID、未做公证。若提示「无法验证开发者」，先尝试打开一次，然后到**系统设置 → 隐私与安全性 → 仍要打开**，按系统提示确认。上面的 `open` 是启动命令，并不跳过验证。无需关闭整个系统的安全检查；若校验不一致或提示恶意软件，请停止安装。[Apple 的首次打开说明](https://support.apple.com/en-us/102445)
+第一行只移除这个应用的下载隔离标记，不会关闭系统保护；第二行启动应用。不需要 `sudo`，也不用每次启动都执行。若第一行提示 `No such xattr`，说明该标记已经不存在。若校验不符，或系统提示「应用已损坏」「将损害你的电脑」，请停止，不要用这条命令处理。
 
 **检测更新：** 左下角显示本机实际运行的版本。点「检测更新」才访问 GitHub；有更新时可打开官方发布页下载。不会在后台下载安装包，也不会向 GitHub 发送邮箱资料。
 

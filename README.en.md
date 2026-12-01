@@ -69,19 +69,22 @@ Paste the text or choose a file. The current import screen shows only the four-f
 
 Visit [official releases](https://github.com/lovezm/FreeMail/releases). Linux x64 users can choose a Debian/Ubuntu `.deb` or a portable `.AppImage` (enable execution in the file properties). On Windows x64, use `_setup.exe`. On macOS, check **About This Mac**: choose `_macos_arm64.dmg` for Apple silicon or `_macos_x64.dmg` for Intel.
 
-**First launch on macOS:** Download the DMG and `SHA256SUMS` from the same release into one directory. In that directory, run:
+**First launch on macOS:** Download the DMG for your chip and `SHA256SUMS` from the same [official release](https://github.com/lovezm/FreeMail/releases). Put them in one directory, open Terminal there, and run:
 
 ```bash
 shasum -a 256 --check --ignore-missing SHA256SUMS
 ```
 
-Check that **your DMG’s filename** is reported as `OK`. Open the DMG and drag FreeMail into Applications. Double-click the installed app, or run:
+Check that **your DMG’s filename** is reported as `OK`. Open the DMG, drag FreeMail into Applications, then double-click it. The Mac build is ad-hoc signed and not notarized by Apple. If the only warning is that the developer cannot be verified, try opening it once, then choose **System Settings → Privacy & Security → Open Anyway**. Terminal is normally not needed. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
+
+**Optional Terminal method:** Only if you trust the release, have verified the DMG as above, and see only the unidentified-developer warning, run these commands for the installed copy:
 
 ```bash
+xattr -d com.apple.quarantine "/Applications/FreeMail.app"
 open "/Applications/FreeMail.app"
 ```
 
-The build is ad-hoc signed, not Developer ID signed or notarized. If macOS says it cannot verify the developer, attempt to open the app once, then choose **System Settings → Privacy & Security → Open Anyway** and confirm. The command launches the app; it does not bypass that approval. Leave system-wide security enabled. Stop if the checksum differs or macOS reports malware. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
+The first command removes only this app’s download quarantine attribute; system-wide protections stay enabled. The second command launches the app. No `sudo` is needed, and you do not need to repeat this at every launch. `No such xattr` means the attribute is already absent. Stop if the checksum differs or macOS reports that the app is damaged or will harm your computer; do not use this command for those warnings.
 
 **Check for updates:** The lower-left corner shows the running version. Choose the update check to contact GitHub; if a stable update is available, open its official releases page to download it. FreeMail does not silently download or install updates, or include mailbox data in the request.
 

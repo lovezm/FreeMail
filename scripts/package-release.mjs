@@ -78,7 +78,16 @@ FreeMail **v${version}**：按下表点击一个文件即可，不用下载全�
 - 选了 Debian / Ubuntu 软件包：\`sudo apt install ./${deb}\`
 - 选了 AppImage：\`chmod +x ./${image} && ./${image}\`
 
-**Mac 首次打开：** 当前版本为临时签名、未经 Apple 公证。如果仅提示未知开发者，请先核对来源和校验和，再到「系统设置 → 隐私与安全性 → 仍要打开」确认，无需关闭系统安全检查。
+**Mac 首次打开：** 先按下方说明核对本页 DMG 的 SHA-256，再把 FreeMail 拖入「应用程序」并双击。当前版本未经 Apple 公证。若唯一提示是未知开发者，通常在「系统设置 → 隐私与安全性 → 仍要打开」确认即可。[Apple 官方说明](https://support.apple.com/en-us/102445)
+
+若你信任此版本且已校验 DMG，也可以用终端移除**已安装的 FreeMail** 的下载隔离标记，再打开应用：
+
+\`\`\`bash
+xattr -d com.apple.quarantine "/Applications/FreeMail.app"
+open "/Applications/FreeMail.app"
+\`\`\`
+
+无需 \`sudo\`，不用每次启动都执行。\`No such xattr\` 表示没有该标记。若校验不符或系统提示应用已损坏、将损害电脑，请停止，不要用上面的命令处理。
 
 <details>
 <summary>可选：怎样验证下载完整？</summary>

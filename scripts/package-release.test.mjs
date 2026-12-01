@@ -102,6 +102,7 @@ esac
     assert.ok(args.includes('--generate-notes'), '下载指南不替代 GitHub 自动变更记录');
     assert.ok(args.includes('--notes'), '下载指南必须作为 Release 正文发布');
     const notes = args[args.indexOf('--notes') + 1];
+    assert.ok(notes.includes('xattr -d com.apple.quarantine "/Applications/FreeMail.app"\nopen "/Applications/FreeMail.app"'), '发布页保留仅针对 FreeMail 的 macOS 首次启动命令');
     const base = `https://github.com/fixture/no-network/releases/download/v${version}/`;
     const urls = [...notes.matchAll(/\]\((https:\/\/[^)\s]+\/releases\/download\/[^)\s]+)\)/g)].map(m => m[1]);
     assert.deepEqual([...new Set(urls)].sort(), [...files, 'SHA256SUMS'].map(f => base + f).sort());

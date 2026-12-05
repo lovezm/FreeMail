@@ -74,6 +74,18 @@ impl Core {
     ) -> Result<MailPage> {
         self.store.mail_list(scope, folder, offset, limit)
     }
+    /// 与 `mail_list` 相同；给出 `recipient` 时只返回寄给这个地址的邮件。
+    pub fn mail_list_for(
+        &self,
+        scope: &MailScope,
+        folder: FolderView,
+        recipient: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MailPage> {
+        self.store
+            .mail_list_for(scope, folder, recipient, offset, limit)
+    }
     pub fn mail_body(&self, id: i64) -> Result<String> {
         self.store.mail_body(id)
     }
@@ -791,7 +803,7 @@ mod tests {
         let a = core.get_account(aid)?;
         let mail = |uid: &str| FetchedMail {
             folder: "收件箱".into(), kind: FolderKind::Inbox, remote_id: uid.into(),
-            subject: uid.into(), sender: String::new(), received_at: 1, seen: false,
+            subject: uid.into(), sender: String::new(), recipients: vec![], received_at: 1, seen: false,
             body: uid.into(), html: None, complete: true, inline_images: vec![],
         };
         let source = ReceiveRoute::Graph.source(&a);
@@ -849,6 +861,7 @@ mod tests {
                 remote_id: "id".into(),
                 subject: String::new(),
                 sender: String::new(),
+                recipients: vec![],
                 received_at: 1,
                 seen: true,
                 body: "test".into(),

@@ -70,8 +70,13 @@ impl Other {
     }
 
     async fn deliver(&mut self, subject: &str) {
+        self.deliver_to(subject, "me@example.invalid").await;
+    }
+
+    /// 投递一封收件人写成 `to` 的邮件（`to` 是完整的邮件头内容，可以带显示名）。
+    async fn deliver_to(&mut self, subject: &str, to: &str) {
         let raw = format!(
-            "From: sender@example.invalid\r\nTo: me@example.invalid\r\nSubject: {subject}\r\n\
+            "From: sender@example.invalid\r\nTo: {to}\r\nSubject: {subject}\r\n\
              Date: Tue, 01 Dec 2026 10:00:00 +0000\r\nMessage-ID: <{subject}@example.invalid>\r\n\
              MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody of {subject}\r\n"
         );
@@ -271,6 +276,42 @@ async fn 增量同步只下载新邮件并跟上服务器的已读和删除() {
     other.deliver("m6").await;
     assert_eq!(local.receive(ReceiveMode::Sync).await, 1);
     assert_eq!(local.seen(), states(&[("m6", false)]));
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 按收件地址只列出寄给别名的邮件() {
+    let server = Server::dovecot();
+    let user = fresh_user("alias");
+    let mut other = Other::login(&server, &user).await;
+    let local = Local::new("alias", &server, &user).await;
+    let scope = MailScope::Accounts { ids: vec![local.account.id] };
+
+    // 苹果隐藏邮件地址转发来的信：收件人是别名，大小写和登记时不一定一样
+    other.deliver("direct").await;
+    other.deliver_to("relayed", "Hide My Email <Sample-Alias9x@iCloud.com>").await;
+    assert_eq!(local.receive(ReceiveMode::Full).await, 2);
+
+    let by_alias = |address: &str| {
+        let page = local.core.mail_list_for(&scope, FolderView::All, Some(address), 0, 50).unwrap();
+        assert_eq!(page.total, page.items.len());
+        page.items.into_iter().map(|row| row.subject).collect::<Vec<_>>()
+    };
+    assert_eq!(by_alias("sample-alias9x@icloud.com"), ["relayed"]);
+    assert_eq!(by_alias(" SAMPLE-ALIAS9X@ICLOUD.COM "), ["relayed"]);
+    assert_eq!(by_alias("me@example.invalid"), ["direct"]);
+    assert!(by_alias("nobody@example.invalid").is_empty());
+
+    let mails = local.mails();
+    let to = mails["relayed"].recipients.as_ref().expect("新收下来的邮件应当知道收件人");
+    assert_eq!((to[0].name.as_str(), to[0].address.as_str()), ("Hide My Email", "sample-alias9x@icloud.com"));
+
+    // 增量同步新到的别名邮件同样能按别名查到
+    other.deliver_to("relayed-2", "sample-alias9x@icloud.com").await;
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 1);
+    let mut found = by_alias("sample-alias9x@icloud.com");
+    found.sort();
+    assert_eq!(found, ["relayed", "relayed-2"]);
 }
 
 #[tokio::test]

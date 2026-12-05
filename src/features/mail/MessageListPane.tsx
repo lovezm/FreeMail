@@ -10,6 +10,7 @@ import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
 import { emptyMailSelection, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { StatusDot } from "@/features/accounts/StatusDot";
+import { useAppleAliases } from "@/features/apple-mail/AppleAliases";
 import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
 import { api, type AccountDto, type MailFolder, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
@@ -43,6 +44,16 @@ export function MessageListPane() {
     return accounts.filter((a) => ids.has(a.id));
   }, [accounts, scope]);
   const single = scope.kind === "accounts" && members.length === 1 ? members[0] : null;
+  // 只看单个账号、而且它有关联的隐藏地址时，可以按收件地址筛选
+  const aliases = useAppleAliases().data;
+  const filter = useReader((s) => s.recipient);
+  const setRecipient = useReader((s) => s.setRecipient);
+  const recipient = single && filter?.accountId === single.id ? filter.address : null;
+  const addresses = useMemo(() => {
+    if (!single) return [];
+    const owned = (aliases ?? []).filter((a) => a.accountId === single.id).map((a) => a.address.toLowerCase());
+    return [...new Set(recipient ? [...owned, recipient] : owned)].sort();
+  }, [aliases, single, recipient]);
   const title = scope.kind === "group" ? (groups?.find((g) => g.id === scope.groupId)?.name ?? t("groups.ungrouped"))
     : scope.kind === "accounts" ? (single ? accountLabel(single) : t("list.multiTitle", { count: members.length })) : t("accounts.allInboxes");
 
@@ -108,9 +119,17 @@ export function MessageListPane() {
         onClick={() => setFolder(f)} title={t(f === "all" ? "mail.allHint" : "mail.folder." + f)}
         className="rounded-md px-1 py-1 text-[11.5px] text-muted-foreground hover:bg-foreground/5 aria-pressed:bg-primary/10 aria-pressed:font-semibold aria-pressed:text-primary">{t("mail.folder." + f)}</button>)}
     </div>
+    {single && addresses.length > 0 && <label className="flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-[11.5px] text-muted-foreground">
+      <span className="shrink-0">{t("mail.recipientFilter")}</span>
+      <select aria-label={t("mail.recipientFilter")} value={recipient ?? ""} onChange={(e) => setRecipient(e.target.value ? { accountId: single.id, address: e.target.value } : null)}
+        className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-[12px] text-foreground">
+        <option value="">{t("mail.recipientAll")}</option>
+        {addresses.map((address) => <option key={address} value={address}>{address}</option>)}
+      </select>
+    </label>}
     {job && <JobStrip key={job.id} job={job} />}
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
-    <MailList key={JSON.stringify([scope, folder])} scope={scope} folder={folder} members={members} pending={accountQuery.isPending} />
+    <MailList key={JSON.stringify([scope, folder, recipient])} scope={scope} folder={folder} recipient={recipient} members={members} pending={accountQuery.isPending} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => setSettingsOpen(false)} onReturnFocus={() => settingsButton.current?.focus()} />}
   </div>;
 }
@@ -133,7 +152,7 @@ function JobStrip({ job }: { job: ReceiveJob }) {
   </div>;
 }
 
-function MailList({ scope, folder, members, pending }: { scope: MailScope; folder: MailFolder; members: AccountDto[]; pending: boolean }) {
+function MailList({ scope, folder, recipient, members, pending }: { scope: MailScope; folder: MailFolder; recipient: string | null; members: AccountDto[]; pending: boolean }) {
   const { t } = useTranslation();
   const [page, setPage] = useState(0);
   const [marked, setMarked] = useState(emptyMailSelection);
@@ -151,8 +170,11 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
   const selected = useReader((s) => s.selected);
   const select = useReader((s) => s.select);
   const markSeen = useMarkSeen();
-  const query = useQuery({ queryKey: ["mail-list", scope, folder, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE),
+  const query = useQuery({ queryKey: ["mail-list", scope, folder, recipient, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE, recipient),
     staleTime: 0, gcTime: 60000 });
+  // 寄给已登记隐藏地址的邮件，在列表里标出是寄给哪个别名的
+  const aliases = useAppleAliases().data;
+  const aliasSet = useMemo(() => new Set((aliases ?? []).map((a) => a.address.toLowerCase())), [aliases]);
   const items = query.data?.items ?? NO_MAIL;
   const pageIds = useMemo(() => items.map(row => row.id), [items]);
   const visibleIds = useMemo(() => new Set(pageIds), [pageIds]);
@@ -199,6 +221,7 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
   if (query.isError) body = <EmptyState tone="danger" icon={<TriangleAlert />} title={t("mail.listError")} description={errorMessage(query.error)}
     actions={<Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("common.retry")}</Button>} />;
   else if (query.isPending || pending) body = <EmptyState icon={<LoaderCircle className="animate-spin" />} title={t("mail.loading")} />;
+  else if (total === 0 && recipient) body = <EmptyState icon={<Inbox />} title={t("mail.recipientEmpty")} description={t("mail.recipientEmptyHint")} />;
   else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length === 1) body = <AccountState account={members[0]} />;
   else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length > 1) body = <MultiSelectionState accounts={members} />;
   else if (total === 0) body = <EmptyState icon={<Inbox />} title={t(!members.length ? (scope.kind === "group" ? "mail.emptyGroup" : "list.noAccounts.title") : "mail.emptyTitle")}
@@ -211,6 +234,7 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
       const reading = selected?.scope === key && selected.row.id === row.id;
       const checked = marked.ids.has(row.id);
       const subject = row.subject || t("mail.noSubject");
+      const via = row.recipients?.find((r) => aliasSet.has(r.address))?.address;
       return <li key={row.id} data-mail-row={row.id} onContextMenu={(e) => {
         const el = e.target instanceof Element ? e.target.closest<HTMLElement>("button, input") : null;
         trigger.current = el ?? e.currentTarget.querySelector("button");
@@ -238,7 +262,7 @@ function MailList({ scope, folder, members, pending }: { scope: MailScope; folde
           <span className="truncate text-[12px] text-muted-foreground">{row.sender || t("mail.noSender")}</span>
           <time className="shrink-0 text-[10.5px] text-faint tabular-nums">{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></span>
           <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
-          <span title={row.folder} className="block truncate text-[11px] text-faint">{row.email} · {t("mail.folder." + row.kind)}</span>
+          <span title={row.folder} className="block truncate text-[11px] text-faint">{via && <><span data-mail-alias className="text-primary/80">{t("mail.viaAlias", { address: via })}</span> · </>}{row.email} · {t("mail.folder." + row.kind)}</span>
         </span>
       </button></li>;
     })}

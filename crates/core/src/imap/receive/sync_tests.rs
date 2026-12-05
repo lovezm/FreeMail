@@ -98,7 +98,7 @@ impl Outcome {
 }
 
 fn cached(id: i64, remote_id: &str, seen: bool) -> LocalState {
-    LocalState { id, remote_id: remote_id.into(), seen, pending: false }
+    LocalState { id, remote_id: remote_id.into(), seen, pending: false, stale: false }
 }
 
 /// 对着假服务器做一次增量同步，用给定的本地缓存来对账。
@@ -139,6 +139,27 @@ async fn 本地没有缓存时下载全部邮件() {
     assert!(out.body_fetches()[0].starts_with("UID FETCH 1,2 "));
     // 只读打开，不会改动服务器
     assert!(out.commands.iter().all(|c| !c.starts_with("SELECT") && !c.contains("STORE")));
+}
+
+#[tokio::test]
+async fn 缺内容的旧缓存跟在新邮件后面重新下载() {
+    let state = mailbox(7, &[(1, true), (2, true), (3, false), (4, false)]);
+    let cache = [
+        LocalState { stale: true, ..cached(10, "imap:7:1", true) },
+        cached(11, "imap:7:2", true),
+    ];
+    let out = run_sync(&state, &cache).await;
+
+    assert!(out.result.is_ok());
+    // 新来的 3、4 在前，要补齐的 1 在后；内容完整的 2 不动
+    assert_eq!(
+        out.fetched.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["imap:7:3", "imap:7:4", "imap:7:1"]
+    );
+    let bodies = out.body_fetches();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].starts_with("UID FETCH 3,4,1 "), "{}", bodies[0]);
+    assert!(out.plans[0].remove.is_empty());
 }
 
 #[tokio::test]

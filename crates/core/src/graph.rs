@@ -9,15 +9,19 @@ use url::Url;
 use crate::{
     Error, Result,
     http::HttpClient,
-    receive::{FetchedMail, FolderKind, FolderListing, ReceiveFolders, RemoteState},
+    receive::{
+        FetchedMail, FolderKind, FolderListing, ReceiveFolders, RecipientKind, RemoteState,
+        collect_recipients, display_address,
+    },
 };
 
 const BASE: &str = "https://graph.microsoft.com/v1.0/";
-const SELECT: &str = "?$top=8&$select=id,subject,from,receivedDateTime,isRead,body";
+const SELECT: &str =
+    "?$top=8&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body";
 /// 增量同步的轻量清单：只要标识和已读状态，一页取到接口允许的上限（1000）。
 const LISTING: &str = "?$top=1000&$select=id,isRead";
 /// 取单封邮件时要的字段，与全量收取一致。
-const ONE: &str = "$select=id,subject,from,receivedDateTime,isRead,body";
+const ONE: &str = "$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body";
 const MAX_RETRIES: usize = 3;
 
 fn graph_url(raw: &str) -> Result<Url> {
@@ -95,17 +99,23 @@ struct Page {
 struct Message {
     id: String,
     subject: Option<String>,
-    from: Option<Recipient>,
+    from: Option<Party>,
+    // 接口可能省略这两项，也可能给出空值
+    #[serde(default)]
+    to_recipients: Option<Vec<Party>>,
+    #[serde(default)]
+    cc_recipients: Option<Vec<Party>>,
     received_date_time: String,
     is_read: bool,
     body: Option<Body>,
 }
 #[derive(Deserialize)]
-struct Recipient {
-    #[serde(rename = "emailAddress")]
-    address: Address,
+struct Party {
+    // 个别条目可能没有这一项或是空值；缺了就当作没有地址，不能让整页邮件解析失败
+    #[serde(rename = "emailAddress", default)]
+    address: Option<Address>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Address {
     name: Option<String>,
     address: Option<String>,
@@ -140,24 +150,32 @@ async fn convert(
     }
     let sender = msg
         .from
-        .map(|r| {
-            match (
-                r.address.name.unwrap_or_default(),
-                r.address.address.unwrap_or_default(),
-            ) {
-                (name, addr) if !name.is_empty() && !addr.is_empty() && name != addr => {
-                    format!("{name} <{addr}>")
-                }
-                (name, addr) => {
-                    if addr.is_empty() {
-                        name
-                    } else {
-                        addr
-                    }
-                }
-            }
+        .and_then(|r| r.address)
+        .map(|a| {
+            display_address(
+                a.name.as_deref().unwrap_or_default(),
+                a.address.as_deref().unwrap_or_default(),
+            )
         })
         .unwrap_or_default();
+    let party = |kind: RecipientKind| {
+        move |r: Party| {
+            let a = r.address.unwrap_or_default();
+            (kind, a.name.unwrap_or_default(), a.address.unwrap_or_default())
+        }
+    };
+    let recipients = collect_recipients(
+        msg.to_recipients
+            .unwrap_or_default()
+            .into_iter()
+            .map(party(RecipientKind::To))
+            .chain(
+                msg.cc_recipients
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(party(RecipientKind::Cc)),
+            ),
+    );
     let (body, html, complete) = match msg.body {
         None => (String::new(), None, false),
         Some(b) if b.kind.eq_ignore_ascii_case("html") => (
@@ -178,6 +196,7 @@ async fn convert(
         remote_id: msg.id,
         subject: msg.subject.unwrap_or_default(),
         sender,
+        recipients,
         received_at,
         seen: msg.is_read,
         body,
@@ -510,11 +529,16 @@ mod tests {
         HttpResponse,
         fake::{FakeHttp, json},
     };
+    use crate::receive::Recipient;
     use serde_json::json as value;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn mail(id: &str) -> serde_json::Value {
         value!({"id":id,"subject":"例信","from":{"emailAddress":{"name":"发件人","address":"mail@example.test"}},
+            "toRecipients":[{"emailAddress":{"name":"Hide My Email","address":"Alias-One@iCloud.com"}},
+                {"emailAddress":{"name":"me@example.test","address":"me@example.test"}}],
+            "ccRecipients":[{"emailAddress":{"name":"抄送","address":"cc@example.test"}},
+                {"emailAddress":{"name":"重复","address":"alias-one@icloud.com"}}],
             "receivedDateTime":"2025-01-01T00:00:00.012Z","isRead":false,
             "body":{"contentType":"HTML","content":"<p>你好 &amp; 👋</p><script>evil()</script>"}})
     }
@@ -560,13 +584,66 @@ mod tests {
         assert!(rows[0].complete);
         assert_eq!(rows[0].received_at, 1_735_689_600_012);
         assert_eq!(rows[0].sender, "发件人 <mail@example.test>");
+        // 地址统一小写；显示名就是地址时不重复保存；抄送里重复的地址只留收件人里那一项
+        let to = |name: &str, address: &str, kind| Recipient {
+            name: name.into(),
+            address: address.into(),
+            kind,
+        };
         assert_eq!(
-            http.calls()
+            rows[0].recipients,
+            vec![
+                to("Hide My Email", "alias-one@icloud.com", RecipientKind::To),
+                to("", "me@example.test", RecipientKind::To),
+                to("抄送", "cc@example.test", RecipientKind::Cc),
+            ]
+        );
+        let calls = http.calls();
+        assert!(
+            calls[0].url.contains("$select=id,subject,from,toRecipients,ccRecipients,"),
+            "{}",
+            calls[0].url
+        );
+        assert_eq!(
+            calls
                 .iter()
                 .map(|c| c.bearer.clone().unwrap())
                 .collect::<Vec<_>>(),
             ["0", "1", "2"]
         );
+    }
+
+    #[tokio::test]
+    async fn 接口省略收件人或给出空值时当作没有收件人() {
+        let http = FakeHttp::new(|call| {
+            if call.url.contains("/junkemail/") {
+                return json(200, r#"{"value":[]}"#);
+            }
+            let mut omitted = mail("omitted");
+            omitted.as_object_mut().unwrap().remove("toRecipients");
+            omitted.as_object_mut().unwrap().remove("ccRecipients");
+            let mut empty = mail("null");
+            empty["toRecipients"] = value!(null);
+            empty["ccRecipients"] = value!([{"emailAddress":{"name":"只有名字"}}]);
+            // 条目本身残缺：没有 emailAddress，或者它是空值；发件人同理
+            let mut broken = mail("broken");
+            broken["toRecipients"] = value!([{}, {"emailAddress": null}, {"emailAddress":{"address":"Kept@Example.Test"}}]);
+            broken["from"] = value!({"emailAddress": null});
+            json(200, &value!({"value":[omitted, empty, broken]}).to_string())
+        });
+        let mut rows = Vec::new();
+        fetch(&http, "t", ReceiveFolders::Incoming, |page| {
+            rows.extend_from_slice(page);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].recipients.is_empty());
+        assert!(rows[1].recipients.is_empty());
+        assert_eq!(rows[2].sender, "");
+        let kept: Vec<&str> = rows[2].recipients.iter().map(|r| r.address.as_str()).collect();
+        assert_eq!(kept, ["kept@example.test", "cc@example.test", "alias-one@icloud.com"]);
     }
 
     #[tokio::test]
@@ -839,7 +916,14 @@ mod tests {
             calls.iter().map(|c| c.bearer.clone().unwrap()).collect::<Vec<_>>(),
             ["0", "1", "2", "3"]
         );
-        assert!(calls[2].url.ends_with("?$select=id,subject,from,receivedDateTime,isRead,body"));
+        assert!(
+            calls[2].url.ends_with(
+                "?$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body"
+            ),
+            "{}",
+            calls[2].url
+        );
+        assert_eq!(saved[0].recipients[0].address, "alias-one@icloud.com");
     }
 
     #[tokio::test]

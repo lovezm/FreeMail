@@ -7,7 +7,7 @@ import { Postmark } from "@/components/brand/Postmark";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
 import { errorMessage } from "@/lib/errors";
-import { api, type MailRow } from "@/ipc";
+import { api, type MailRecipient, type MailRow } from "@/ipc";
 import { PlainLetter } from "./MailLinks";
 import { MailTranslation } from "./MailTranslation";
 import { ComposeDialog } from "./ComposeDialog";
@@ -18,6 +18,11 @@ const HtmlLetter = lazy(() => import("./HtmlLetter"));
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
 type Mode = "html" | "text" | "source";
+
+/** 收件人或抄送的显示文字；实际投递地址只用于筛选，不在这里列出。 */
+function addressList(recipients: MailRecipient[], kind: "to" | "cc") {
+  return recipients.filter((r) => r.kind === kind).map((r) => r.name ? `${r.name} <${r.address}>` : r.address).join("，");
+}
 
 export function ReadingPane() {
   const { t } = useTranslation();
@@ -66,6 +71,7 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
     marked.current = true;
     markSeen({ ids: [row.id], seen: true });
   }, [shown, row.id, row.seen, autoMark, markSeen]);
+  const cc = row.recipients && addressList(row.recipients, "cc");
   return <article className="flex min-h-0 flex-1 flex-col select-text">
     <header className="scroll-thin max-h-[37%] shrink-0 space-y-2 overflow-auto px-5 pt-4 pb-3 md:px-7">
       <p className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span className="rounded border px-1.5 py-0.5 font-medium">{t("mail.folder." + row.kind)}</span>
@@ -73,6 +79,10 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
       <h2 className="text-[19px] leading-snug font-semibold tracking-tight [overflow-wrap:anywhere]">{row.subject || t("mail.noSubject")}</h2>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
         <dt className="text-faint">{t("mail.sender")}</dt><dd className="break-all">{row.sender || t("mail.noSender")}</dd>
+        <dt className="text-faint">{t("mail.recipients")}</dt>
+        <dd data-mail-recipients className="break-all">{!row.recipients ? <span className="text-faint">{t("mail.recipientsUnknown")}</span>
+          : addressList(row.recipients, "to") || <span className="text-faint">{t("mail.recipientsNone")}</span>}</dd>
+        {cc && <><dt className="text-faint">{t("mail.cc")}</dt><dd className="break-all">{cc}</dd></>}
         <dt className="text-faint">{t("mail.owner")}</dt><dd className="break-all">{row.email}</dd>
       </dl>
     </header>

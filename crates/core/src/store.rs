@@ -28,6 +28,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0008_local_mail_deletions.sql")),
     Migration::Schema(include_str!("../migrations/0009_refresh_history.sql")),
     Migration::Schema(include_str!("../migrations/0010_pending_seen.sql")),
+    Migration::Schema(include_str!("../migrations/0011_mail_recipients.sql")),
 ];
 
 enum Migration {

@@ -84,6 +84,88 @@ pub enum FolderView {
     Sent,
 }
 
+/// 邮件头里的一个收件地址。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recipient {
+    /// 显示名；没有时为空
+    pub name: String,
+    /// 小写的邮箱地址
+    pub address: String,
+    pub kind: RecipientKind,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecipientKind {
+    To,
+    Cc,
+    /// 邮件头记录的实际投递地址（Delivered-To 等）。收件人和抄送里都没有别名时靠它匹配，
+    /// 不在界面的"收件人"一行里显示。
+    Delivered,
+}
+
+/// 收件人、抄送、投递地址各自最多保留的地址数；群发邮件的收件人列表可以非常长。
+/// 分开计数，收件人再多也不会把后面的投递地址挤掉。
+const RECIPIENT_LIMIT: usize = 100;
+
+/// 看起来是不是一个邮箱地址。解析失败的邮件头会把一整串内容当成"地址"交上来，
+/// 所以除了要有 `@`，还不能带空白、控制字符和分隔符。
+fn plausible_address(address: &str) -> bool {
+    address.len() <= 254
+        && address
+            .rsplit_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+        && !address
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "<>,;".contains(c))
+}
+
+/// 整理收件地址：去掉首尾空白，地址统一小写，丢掉不像邮箱的值；
+/// 同一个地址只保留先出现的那一项（收件人先于抄送，抄送先于投递地址）。
+pub(crate) fn collect_recipients(
+    items: impl IntoIterator<Item = (RecipientKind, String, String)>,
+) -> Vec<Recipient> {
+    let mut seen = HashSet::new();
+    let mut kept = [0usize; 3];
+    let mut out = Vec::new();
+    for (kind, name, address) in items {
+        let mut name = name.trim();
+        let mut address = address.trim().to_lowercase();
+        // `To: "someone@example.com"` 这种只有引号的写法，解析结果是只有显示名、没有地址
+        if address.is_empty() && plausible_address(name) {
+            address = std::mem::take(&mut name).to_lowercase();
+        }
+        let count = &mut kept[kind as usize];
+        if *count >= RECIPIENT_LIMIT || !plausible_address(&address) || !seen.insert(address.clone()) {
+            continue;
+        }
+        *count += 1;
+        out.push(Recipient {
+            // 显示名和地址相同时不重复保存
+            name: if name.eq_ignore_ascii_case(&address) {
+                String::new()
+            } else {
+                name.chars().take(200).collect()
+            },
+            address,
+            kind,
+        });
+    }
+    out
+}
+
+/// "显示名 <地址>"；没有显示名或显示名就是地址时只给地址，没有地址时只给显示名。
+pub(crate) fn display_address(name: &str, address: &str) -> String {
+    match (name.trim(), address.trim()) {
+        (name, addr) if !name.is_empty() && !addr.is_empty() && name != addr => {
+            format!("{name} <{addr}>")
+        }
+        (name, "") => name.to_owned(),
+        (_, addr) => addr.to_owned(),
+    }
+}
+
 #[derive(Clone)]
 pub struct FetchedMail {
     pub folder: String,
@@ -91,6 +173,7 @@ pub struct FetchedMail {
     pub remote_id: String,
     pub subject: String,
     pub sender: String,
+    pub recipients: Vec<Recipient>,
     pub received_at: i64,
     pub seen: bool,
     /// 首选原生纯文本；只有 HTML 时可派生纯文本用于阅读和转发。
@@ -138,6 +221,8 @@ pub struct MailRow {
     pub kind: FolderKind,
     pub subject: String,
     pub sender: String,
+    /// 空值表示旧缓存，还不知道收件人；下次收取这个邮箱时补上。
+    pub recipients: Option<Vec<Recipient>>,
     pub received_at: i64,
     pub seen: bool,
 }
@@ -172,12 +257,14 @@ pub(crate) struct LocalState {
     pub seen: bool,
     /// 本机改过已读状态，还没有写回服务器
     pub pending: bool,
+    /// 缓存里缺少后来才开始保存的内容（收件人），需要重新下载一次补齐
+    pub stale: bool,
 }
 
 /// 对账的结论。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SyncPlan {
-    /// 需要下载正文的新邮件，按清单里的顺序
+    /// 需要下载的邮件：先是新邮件，再是要补齐内容的旧缓存，各自按清单里的顺序
     pub fetch: Vec<String>,
     /// 服务器上已经没有、要从本地缓存删掉的邮件（本地行号）
     pub remove: Vec<i64>,
@@ -191,6 +278,8 @@ pub(crate) struct SyncPlan {
 /// - 本地有、服务器没有：从本地删除。
 /// - 两边都有但已读状态不同：以服务器为准。本机有修改还没写回的除外，
 ///   否则刚标的已读会被冲回未读。
+/// - 两边都有、但本地缓存缺内容（`stale`）：排在新邮件之后重新下载。
+///   收取中断也不要紧，已经补齐的不会再下载，剩下的下次接着补。
 pub(crate) fn plan_sync(
     remote: &[RemoteState],
     local: &[LocalState],
@@ -200,6 +289,7 @@ pub(crate) fn plan_sync(
         local.iter().map(|m| (m.remote_id.as_str(), m)).collect();
     let mut on_server = HashSet::with_capacity(remote.len());
     let mut plan = SyncPlan::default();
+    let mut refill = Vec::new();
 
     for mail in remote {
         // 清单里出现重复标识时只处理第一次
@@ -211,11 +301,15 @@ pub(crate) fn plan_sync(
                 if known.seen != mail.seen && !known.pending {
                     plan.seen.push((known.id, mail.seen));
                 }
+                if known.stale {
+                    refill.push(mail.remote_id.clone());
+                }
             }
             None if hidden.contains(&mail.remote_id) => {}
             None => plan.fetch.push(mail.remote_id.clone()),
         }
     }
+    plan.fetch.append(&mut refill);
     plan.remove = local
         .iter()
         .filter(|m| !on_server.contains(m.remote_id.as_str()))
@@ -265,7 +359,97 @@ mod tests {
         RemoteState { remote_id: id.into(), seen }
     }
     fn local(id: i64, remote_id: &str, seen: bool) -> LocalState {
-        LocalState { id, remote_id: remote_id.into(), seen, pending: false }
+        LocalState { id, remote_id: remote_id.into(), seen, pending: false, stale: false }
+    }
+
+    #[test]
+    fn 缺内容的旧缓存排在新邮件之后重新下载() {
+        let stale = |id, remote_id: &str, seen| LocalState { stale: true, ..local(id, remote_id, seen) };
+        let server = [
+            RemoteState { remote_id: "old-1".into(), seen: true },
+            RemoteState { remote_id: "old-2".into(), seen: false },
+            RemoteState { remote_id: "new-1".into(), seen: false },
+            RemoteState { remote_id: "new-2".into(), seen: false },
+        ];
+        let cache = [
+            stale(1, "old-1", false),
+            local(2, "old-2", false),
+            // 服务器上已经没有的旧缓存直接删除，不去下载
+            stale(3, "gone", false),
+        ];
+        let plan = plan_sync(&server, &cache, &HashSet::new());
+        assert_eq!(plan.fetch, ["new-1", "new-2", "old-1"]);
+        assert_eq!(plan.remove, [3]);
+        // 已读变化照常同步，不因为要重新下载而跳过
+        assert_eq!(plan.seen, [(1, true)]);
+    }
+
+    #[test]
+    fn 收件地址统一小写并去掉重复和无效项() {
+        use RecipientKind::{Cc, Delivered, To};
+        let got = collect_recipients([
+            (To, " Hide My Email ".to_string(), "Alias@iCloud.com".to_string()),
+            (To, "me@example.test".to_string(), "Me@Example.Test".to_string()),
+            (To, "没有地址".to_string(), String::new()),
+            (Cc, "不是邮箱".to_string(), "undisclosed-recipients:;".to_string()),
+            (Cc, "重复".to_string(), "alias@icloud.com".to_string()),
+            (Delivered, String::new(), "real@example.test".to_string()),
+        ]);
+        let item = |name: &str, address: &str, kind| Recipient { name: name.into(), address: address.into(), kind };
+        assert_eq!(
+            got,
+            [
+                item("Hide My Email", "alias@icloud.com", To),
+                item("", "me@example.test", To),
+                item("", "real@example.test", Delivered),
+            ]
+        );
+        // 群发邮件的收件人列表只保留前面一部分；各类分开计数，投递地址不会被挤掉
+        let many = (0..500)
+            .map(|i| (To, String::new(), format!("user{i}@example.test")))
+            .chain([(Delivered, String::new(), "alias@icloud.com".to_string())]);
+        let kept = collect_recipients(many);
+        assert_eq!(kept.len(), RECIPIENT_LIMIT + 1);
+        assert_eq!(kept.last().unwrap(), &item("", "alias@icloud.com", Delivered));
+    }
+
+    #[test]
+    fn 解析坏了的邮件头不会被当成收件地址() {
+        use RecipientKind::To;
+        let addresses = |items: &[(&str, &str)]| -> Vec<String> {
+            collect_recipients(items.iter().map(|(name, address)| (To, name.to_string(), address.to_string())))
+                .into_iter()
+                .map(|r| r.address)
+                .collect()
+        };
+        // 整串内容被当成一个"地址"交上来的情况：带空白、分隔符或控制字符的都丢掉
+        assert!(addresses(&[
+            ("", "broken, x@y.test, <<n@m.test"),
+            ("", "a b@c.test"),
+            ("", "x\0a@y.test"),
+            ("", "tab\there@y.test"),
+            ("", "@y.test"),
+            ("", "nobody@"),
+            ("", &format!("{}@y.test", "a".repeat(250))),
+        ])
+        .is_empty());
+        // 只有引号、没有尖括号的写法：解析结果里地址在"显示名"的位置
+        assert_eq!(addresses(&[("Alias@iCloud.com", "")]), ["alias@icloud.com"]);
+        assert!(addresses(&[("只有名字", "")]).is_empty());
+        // 带引号的本地部分、加号别名都是合法地址
+        assert_eq!(
+            addresses(&[("", "\"odd@local\"@y.test"), ("", "me+tag@y.test")]),
+            ["\"odd@local\"@y.test", "me+tag@y.test"]
+        );
+    }
+
+    #[test]
+    fn 显示名和地址拼成一个字符串() {
+        assert_eq!(display_address("张三", "a@example.test"), "张三 <a@example.test>");
+        assert_eq!(display_address("", "a@example.test"), "a@example.test");
+        assert_eq!(display_address("a@example.test", "a@example.test"), "a@example.test");
+        assert_eq!(display_address("只有名字", ""), "只有名字");
+        assert_eq!(display_address("", ""), "");
     }
 
     #[test]

@@ -122,6 +122,10 @@ impl Store {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        let recipients = messages
+            .iter()
+            .map(|m| serde_json::to_string(&m.recipients).map_err(|_| Error::Invalid("收件人格式不正确".into())))
+            .collect::<Result<Vec<_>>>()?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         check_owner(&tx, account)?;
@@ -131,8 +135,8 @@ impl Store {
                 "DELETE FROM received_mail WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND source_key IS NOT ?4"
             )?;
             let mut statement = tx.prepare_cached(
-                "INSERT INTO received_mail(account_id,folder,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,kind,source_key)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12
+                "INSERT INTO received_mail(account_id,folder,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,kind,source_key,recipients)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13
                  WHERE NOT EXISTS (SELECT 1 FROM local_mail_deletions
                      WHERE account_id=?1 AND source_key=?12 AND folder=?2 AND remote_id=?3)
                  ON CONFLICT(account_id,folder,remote_id) DO UPDATE SET subject=excluded.subject,
@@ -141,8 +145,9 @@ impl Store {
                  seen=CASE WHEN EXISTS (SELECT 1 FROM mail_pending_ops p WHERE p.mail_id=received_mail.id)
                       THEN received_mail.seen ELSE excluded.seen END,
                  body_nonce=excluded.body_nonce,
-                 body_ciphertext=excluded.body_ciphertext,round=excluded.round,kind=excluded.kind")?;
-            for (m, sealed) in messages.iter().zip(encrypted) {
+                 body_ciphertext=excluded.body_ciphertext,round=excluded.round,kind=excluded.kind,
+                 recipients=excluded.recipients")?;
+            for ((m, sealed), recipients) in messages.iter().zip(encrypted).zip(recipients) {
                 replace_identity.execute(params![account.id, m.folder, m.remote_id, source])?;
                 statement.execute(params![
                     account.id,
@@ -157,6 +162,7 @@ impl Store {
                     round,
                     m.kind.as_str(),
                     source,
+                    recipients,
                 ])?;
             }
         }
@@ -189,6 +195,19 @@ impl Store {
         offset: usize,
         limit: usize,
     ) -> Result<MailPage> {
+        self.mail_list_for(scope, folder, None, offset, limit)
+    }
+
+    /// 与 `mail_list` 相同；给出 `recipient` 时只返回邮件头里有这个收件地址的邮件
+    /// （收件人、抄送或投递地址，不分大小写）。旧缓存不知道收件人，不会被选中。
+    pub fn mail_list_for(
+        &self,
+        scope: &MailScope,
+        folder: FolderView,
+        recipient: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MailPage> {
         if !(1..=200).contains(&limit) {
             return Err(Error::Invalid("每页可查看 1 到 200 封邮件".into()));
         }
@@ -210,16 +229,28 @@ impl Store {
             FolderView::Junk => "m.kind='junk'",
             FolderView::Sent => "m.kind='sent'",
         };
+        // 空白当作没有给出收件地址
+        let recipient = recipient
+            .map(|address| address.trim().to_lowercase())
+            .filter(|address| !address.is_empty());
+        let recipient_filter = match recipient {
+            Some(_) => "m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?2)",
+            None => "?2 IS NULL",
+        };
         let base = format!(
-            " FROM received_mail m JOIN accounts a ON a.id=m.account_id WHERE {filter} AND {kind_filter}"
+            " FROM received_mail m JOIN accounts a ON a.id=m.account_id WHERE {filter} AND {kind_filter} AND {recipient_filter}"
         );
         let conn = self.conn();
-        let total: u32 = conn.query_row(&format!("SELECT count(*){base}"), [&arg], |r| r.get(0))?;
-        let sql = format!("SELECT m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind{base}
-                           ORDER BY m.received_at DESC,m.id DESC LIMIT ?2 OFFSET ?3");
+        let total: u32 = conn.query_row(
+            &format!("SELECT count(*){base}"),
+            params![arg, recipient],
+            |r| r.get(0),
+        )?;
+        let sql = format!("SELECT m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients{base}
+                           ORDER BY m.received_at DESC,m.id DESC LIMIT ?3 OFFSET ?4");
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(
-            params![arg, limit as i64, i64::try_from(offset).unwrap_or(i64::MAX)],
+            params![arg, recipient, limit as i64, i64::try_from(offset).unwrap_or(i64::MAX)],
             |r| {
                 Ok(MailRow {
                     id: r.get(0)?,
@@ -235,6 +266,9 @@ impl Store {
                         "junk" => FolderKind::Junk,
                         _ => FolderKind::Inbox,
                     },
+                    recipients: r
+                        .get::<_, Option<String>>(9)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
                 })
             },
         )?;
@@ -341,7 +375,8 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(
             "SELECT m.id, m.remote_id, m.seen,
-                    EXISTS (SELECT 1 FROM mail_pending_ops p WHERE p.mail_id=m.id)
+                    EXISTS (SELECT 1 FROM mail_pending_ops p WHERE p.mail_id=m.id),
+                    m.recipients IS NULL
              FROM received_mail m WHERE m.account_id=?1 AND m.source_key=?2 AND m.folder=?3",
         )?;
         let rows = stmt.query_map(params![account_id, source, folder], |r| {
@@ -350,6 +385,7 @@ impl Store {
                 remote_id: r.get(1)?,
                 seen: r.get(2)?,
                 pending: r.get(3)?,
+                stale: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -384,6 +420,14 @@ impl Store {
             params![account_id, source, folders == ReceiveFolders::Sent],
             |r| r.get(0),
         )?)
+    }
+
+    /// 测试用：把缓存变回开始保存收件人之前的样子。
+    #[cfg(test)]
+    pub(crate) fn forget_recipients(&self) {
+        self.conn()
+            .execute("UPDATE received_mail SET recipients=NULL", [])
+            .unwrap();
     }
 
     /// 应用对账结论里的"删除"和"改已读"两部分，要么全部生效，要么都不生效。
@@ -574,6 +618,7 @@ mod tests {
             remote_id: uid.into(),
             subject: uid.into(),
             sender: "sender@example.test".into(),
+            recipients: vec![],
             received_at: stamp,
             seen: false,
             body: format!("confidential-message-{uid}"),
@@ -1182,6 +1227,164 @@ mod tests {
         // 重启后待回写还在
         let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
         assert_eq!(store.pending_seen(1)?[0].remote_id, "imap:7:42");
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn to(address: &str) -> crate::receive::Recipient {
+        crate::receive::Recipient {
+            name: String::new(),
+            address: address.into(),
+            kind: crate::receive::RecipientKind::To,
+        }
+    }
+
+    #[test]
+    fn 按收件地址只列出寄给它的邮件() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        let mut for_alias = message(FolderKind::Inbox, "1", 3);
+        for_alias.recipients = vec![to("alias@icloud.com"), to("a@example.test")];
+        let mut for_self = message(FolderKind::Inbox, "2", 2);
+        for_self.recipients = vec![to("a@example.test")];
+        let nobody = message(FolderKind::Junk, "3", 1);
+        db.save_mail_page(&a, "r", "src", &[for_alias, for_self, nobody])?;
+        let mut other = message(FolderKind::Inbox, "1", 9);
+        other.recipients = vec![to("alias@icloud.com")];
+        db.save_mail_page(&b, "r", "src", &[other])?;
+
+        let only_a = MailScope::Accounts { ids: vec![a.id] };
+        // 不分大小写，前后空白不影响
+        let page = db.mail_list_for(&only_a, FolderView::All, Some(" Alias@iCloud.com "), 0, 50)?;
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].subject, "1");
+        assert_eq!(page.items[0].recipients.as_ref().unwrap().len(), 2);
+        // 限定了账号就不会串到别的账号；不限定时两个账号里寄给它的都能找到
+        let everywhere = db.mail_list_for(&MailScope::All, FolderView::All, Some("alias@icloud.com"), 0, 50)?;
+        assert_eq!(everywhere.total, 2);
+        let nothing = db.mail_list_for(&only_a, FolderView::All, Some("nobody@example.test"), 0, 50)?;
+        assert_eq!(nothing.total, 0);
+        // 文件夹条件照常生效
+        assert_eq!(db.mail_list_for(&only_a, FolderView::Junk, Some("alias@icloud.com"), 0, 50)?.total, 0);
+        // 不给收件地址时与原来的列表一致
+        assert_eq!(db.mail_list_for(&only_a, FolderView::All, None, 0, 50)?.total, 3);
+        // 邮件头里没有收件人时保存为空列表，而不是"未知"
+        let junk = &db.mail_list(&only_a, FolderView::Junk, 0, 50)?.items[0];
+        assert_eq!(junk.recipients.as_deref(), Some(&[][..]));
+        assert!(!db.mail_states(a.id, "src", "junk")?[0].stale);
+        Ok(())
+    }
+
+    #[test]
+    fn 重新收取后收件地址索引跟着更新并随邮件删除() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let mut mail = message(FolderKind::Inbox, "1", 1);
+        mail.recipients = vec![to("old@icloud.com"), to("kept@icloud.com")];
+        db.save_mail_page(&a, "r1", "src", &[mail.clone()])?;
+        mail.recipients = vec![to("new@icloud.com"), to("kept@icloud.com")];
+        db.save_mail_page(&a, "r2", "src", &[mail])?;
+
+        let count = |address: &str| {
+            db.mail_list_for(&MailScope::All, FolderView::All, Some(address), 0, 10)
+                .map(|page| page.total)
+        };
+        assert_eq!(count("old@icloud.com")?, 0);
+        assert_eq!(count("new@icloud.com")?, 1);
+        assert_eq!(count("kept@icloud.com")?, 1);
+
+        // 空白的收件地址当作没有筛选
+        assert_eq!(db.mail_list_for(&MailScope::All, FolderView::All, Some("  "), 0, 10)?.total, 1);
+
+        db.conn().execute("DELETE FROM received_mail", [])?;
+        let left: i64 = db.conn().query_row("SELECT count(*) FROM mail_recipients", [], |r| r.get(0))?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn 同一封邮件里只差大小写的收件地址不会让保存失败() -> Result<()> {
+        // 正常流程里地址已经统一小写、去过重；这里绕过它直接写，确认索引表自己也扛得住。
+        // 重新保存走的是"冲突后更新"那一支，触发器里的写法在这一支上必须照样生效。
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let mut mail = message(FolderKind::Inbox, "1", 1);
+        mail.recipients = vec![to("Alias@iCloud.com"), to("alias@icloud.com"), to("other@example.test")];
+        db.save_mail_page(&a, "r1", "src", &[mail.clone()])?;
+        db.save_mail_page(&a, "r2", "src", &[mail.clone()])?;
+        mail.recipients.reverse();
+        db.save_mail_page(&a, "r3", "src", &[mail])?;
+
+        let indexed: i64 = db.conn().query_row("SELECT count(*) FROM mail_recipients", [], |r| r.get(0))?;
+        assert_eq!(indexed, 2);
+        assert_eq!(db.mail_list_for(&MailScope::All, FolderView::All, Some("ALIAS@icloud.com"), 0, 10)?.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn 从第十版升级后旧邮件保留并等待补齐收件人() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-v10-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.db");
+        let keys = MemoryKeyStore::default();
+        let cipher = Cipher::load_or_create(&keys)?;
+        {
+            // 第十版的库：一个账号、一封没有收件人信息的邮件
+            let mut old = Connection::open(&path)?;
+            old.pragma_update(None, "foreign_keys", true)?;
+            crate::store::migrate(&mut old, &crate::store::MIGRATIONS[..10])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,created_at,updated_at) VALUES(1,'old@example.test','microsoft','oauth2','ok',1,1)", [])?;
+            let body = cipher.seal(
+                &content_context(1, "INBOX", "imap:7:42", "fixture"),
+                &serde_json::to_vec(&("旧正文", None::<String>, true, Vec::<crate::receive::InlineImage>::new())).unwrap(),
+            )?;
+            old.execute(
+                "INSERT INTO received_mail(account_id,folder,kind,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,source_key)
+                 VALUES(1,'INBOX','inbox','imap:7:42','主题','s@example.test',5,0,?1,?2,'r','fixture')",
+                params![body.nonce, body.ciphertext],
+            )?;
+        }
+
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        let version: i64 = store.conn().pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version as usize, crate::store::MIGRATIONS.len());
+
+        // 旧邮件还在、还能读，只是不知道收件人，按收件地址查不到它
+        let id = mail_id(&store, "imap:7:42");
+        assert_eq!(store.mail_body(id)?, "旧正文");
+        let row = &store.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items[0];
+        assert!(row.recipients.is_none());
+        assert!(store.mail_states(1, "fixture", "INBOX")?[0].stale);
+        let by_alias = |store: &Store| {
+            store
+                .mail_list_for(&MailScope::All, FolderView::All, Some("alias@icloud.com"), 0, 10)
+                .map(|page| page.total)
+        };
+        assert_eq!(by_alias(&store)?, 0);
+
+        // 增量同步把它重新下载一次之后：行号不变，收件人补上，不再需要补
+        store.queue_seen(&[id], true)?;
+        let account = store.get_account(1)?;
+        let refreshed = FetchedMail {
+            folder: "INBOX".into(),
+            remote_id: "imap:7:42".into(),
+            recipients: vec![to("alias@icloud.com")],
+            ..message(FolderKind::Inbox, "x", 5)
+        };
+        store.save_mail_page(&account, "r2", "fixture", &[refreshed])?;
+        assert_eq!(mail_id(&store, "imap:7:42"), id);
+        assert_eq!(by_alias(&store)?, 1);
+        let state = &store.mail_states(1, "fixture", "INBOX")?[0];
+        assert!(!state.stale);
+        // 补齐时服务器给的仍是未读，但本机没写回的已读不被冲掉
+        assert!(state.seen && state.pending);
+        drop(store);
+
+        // 重启后仍然查得到
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        assert_eq!(by_alias(&store)?, 1);
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())

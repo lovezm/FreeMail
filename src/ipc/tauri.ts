@@ -19,7 +19,7 @@ export const tauriApi: Api = {
   receiveStatus: () => invoke("receive_status"),
   receiveSettings: () => invoke("receive_settings"),
   receiveSettingsSave: (settings) => invoke("receive_settings_save", { settings }),
-  mailList: (scope, folder, offset, limit) => invoke("mail_list", { scope, folder, offset, limit }),
+  mailList: (scope, folder, offset, limit, recipient) => invoke("mail_list", { scope, folder, offset, limit, recipient: recipient ?? null }),
   mailSend: (draft) => invoke("mail_send", { ...draft }),
   mailContent: (id) => invoke("mail_content", { id }),
   mailImage: (url, publicDns = false) => invoke("mail_image", { url, publicDns }),

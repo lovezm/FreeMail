@@ -20,8 +20,13 @@ export function useMailScope(): MailScope {
   return useMemo(() => group ? { kind: "group", groupId: group.id } : ids.size
     ? { kind: "accounts", ids: [...ids].sort((a, b) => a - b) } : { kind: "all" }, [ids, group]);
 }
-export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFolder): void; selected: { scope: string; row: MailRow } | null; select(scope: string, row: MailRow | null): void }>((set) => ({
+/** 只看寄给某个收件地址的邮件。筛选跟着账号走：换到别的账号或多选时自然不生效。 */
+export interface RecipientFilter { accountId: number; address: string }
+export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFolder): void;
+  recipient: RecipientFilter | null; setRecipient(recipient: RecipientFilter | null): void;
+  selected: { scope: string; row: MailRow } | null; select(scope: string, row: MailRow | null): void }>((set) => ({
   folder: "all", setFolder: (folder) => set({ folder, selected: null }),
+  recipient: null, setRecipient: (recipient) => set({ recipient, selected: null }),
   selected: null, select: (scope, row) => set({ selected: row ? { scope, row } : null }),
 }));
 

@@ -67,7 +67,8 @@ export interface Api {
   receiveStatus(): Promise<ReceiveJob | null>;
   receiveSettings(): Promise<ReceiveSettings>;
   receiveSettingsSave(settings: ReceiveSettings): Promise<ReceiveSettings>;
-  mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number): Promise<MailPage>;
+  /** 给出 recipient 时只返回邮件头里有这个收件地址的邮件 */
+  mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null): Promise<MailPage>;
   mailSend(draft: OutgoingMail): Promise<void>;
   mailContent(id: number): Promise<MailContent>;
   mailImage(url: string, publicDns?: boolean): Promise<string>;

@@ -131,8 +131,11 @@ pub async fn mail_list(
     folder: FolderView,
     offset: usize,
     limit: usize,
+    recipient: Option<String>,
 ) -> CommandResult<MailPage> {
-    Ok(state.core.mail_list(&scope, folder, offset, limit)?)
+    Ok(state
+        .core
+        .mail_list_for(&scope, folder, recipient.as_deref(), offset, limit)?)
 }
 #[tauri::command]
 pub async fn mail_body(state: Shared<'_>, id: i64) -> CommandResult<String> {

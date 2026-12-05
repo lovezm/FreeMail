@@ -460,3 +460,74 @@ mod permanent_tests;
 mod seen_tests;
 #[path = "sync_tests.rs"]
 mod sync_tests;
+
+fn parse(raw: &str, clipped: bool) -> FetchedMail {
+    parse_message(raw.as_bytes(), clipped, None, false, "INBOX", FolderKind::Inbox, "imap:1:1".into())
+}
+
+#[test]
+fn 邮件头里的收件人抄送和投递地址都被保存() {
+    // 苹果隐藏邮件地址转发来的信：收件人是别名，发件人被改写成中转地址
+    let raw = concat!(
+        "From: Sample Sender <sender_at_example_com_abc123@icloud.com>\r\n",
+        "To: Hide My Email <Sample-Alias9x@iCloud.com>, =?UTF-8?B?5byg5LiJ?= <second@example.org>\r\n",
+        "Cc: third@example.org, Sample-Alias9x@icloud.com\r\n",
+        "Delivered-To: real-owner@icloud.com\r\n",
+        "X-Original-To: real-owner@icloud.com\r\n",
+        "Subject: code\r\n",
+        "\r\n123456",
+    );
+    let mail = parse(raw, false);
+    assert_eq!(mail.sender, "Sample Sender <sender_at_example_com_abc123@icloud.com>");
+    let got: Vec<(&str, &str, RecipientKind)> = mail
+        .recipients
+        .iter()
+        .map(|r| (r.name.as_str(), r.address.as_str(), r.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Hide My Email", "sample-alias9x@icloud.com", RecipientKind::To),
+            ("张三", "second@example.org", RecipientKind::To),
+            ("", "third@example.org", RecipientKind::Cc),
+            ("", "real-owner@icloud.com", RecipientKind::Delivered),
+        ]
+    );
+    assert_eq!(mail.body, "123456");
+}
+
+#[test]
+fn 只解析邮件头的大邮件同样有收件人而没有收件人头的邮件得到空列表() {
+    let raw = "From: a@example.org\r\nTo: alias@icloud.com\r\nSubject: big\r\n\r\npartial";
+    let mail = parse(raw, true);
+    assert_eq!(mail.recipients.len(), 1);
+    assert_eq!(mail.recipients[0].address, "alias@icloud.com");
+    assert!(!mail.complete);
+
+    assert!(parse(RAW, false).recipients.is_empty());
+    assert!(parse("", false).recipients.is_empty());
+}
+
+#[test]
+fn 重复的收件人头和只有引号的地址都能读出来() {
+    let raw = concat!(
+        "From: a@example.org\r\n",
+        "To: first@example.org\r\n",
+        "To: \"quoted-alias@icloud.com\"\r\n",
+        "Cc: c1@example.org\r\n",
+        "Cc: c2@example.org\r\n",
+        "To: undisclosed-recipients:;\r\n",
+        "Subject: twice\r\n\r\nbody",
+    );
+    let got: Vec<(String, RecipientKind)> =
+        parse(raw, false).recipients.into_iter().map(|r| (r.address, r.kind)).collect();
+    assert_eq!(
+        got,
+        [
+            ("first@example.org".to_string(), RecipientKind::To),
+            ("quoted-alias@icloud.com".to_string(), RecipientKind::To),
+            ("c1@example.org".to_string(), RecipientKind::Cc),
+            ("c2@example.org".to_string(), RecipientKind::Cc),
+        ]
+    );
+}

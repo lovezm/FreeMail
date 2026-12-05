@@ -38,3 +38,6 @@ freemail-accounts-*.txt
 .env
 .env.*
 !.env.example
+
+# 浏览器验收脚本运行时的临时文件
+.playwright-cli/

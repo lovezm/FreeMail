@@ -174,6 +174,45 @@ async fn 增量只下载新邮件并同步已读与删除() -> Result<()> {
 }
 
 #[tokio::test]
+async fn 增量同步顺带补齐旧缓存的收件人() -> Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    f.receive(ReceiveMode::Full).await?;
+    // 模拟加入收件人之前收下来的缓存，其中 m1 在本机标了已读但还没写回
+    f.store.forget_recipients();
+    f.core.mark_mail_seen(&[f.id_of("m1")], true)?;
+    f.server.lock().unwrap().patch_status = 500;
+    f.server.lock().unwrap().inbox.insert("m3".into(), false);
+    let before = f.http.calls().len();
+
+    // 新邮件一封，要补齐的两封
+    assert_eq!(f.receive(ReceiveMode::Sync).await?, 3);
+    let page = f.core.mail_list(&MailScope::All, FolderView::All, 0, 200)?;
+    assert!(page.items.iter().all(|row| row.recipients.is_some()));
+    // 先下载新邮件，再补旧缓存
+    let fetched: Vec<String> = f
+        .graph_calls(before)
+        .iter()
+        .filter(|c| c.method == "GET" && c.url.contains("/inbox/messages/"))
+        .map(|c| c.url.split("/inbox/messages/").nth(1).unwrap().split('?').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(fetched, ["m3", "m1", "m2"]);
+    // 补齐时服务器给的 m1 仍是未读，本机的已读不被冲掉
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m2", false), ("m3", false)]));
+    assert_eq!(f.pending(), 1);
+
+    // 补齐之后再同步，不再重新下载
+    let before = f.http.calls().len();
+    assert_eq!(f.receive(ReceiveMode::Sync).await?, 0);
+    // （没写回的已读照常重试，那是 PATCH，不是下载）
+    assert!(
+        f.graph_calls(before)
+            .iter()
+            .all(|c| c.method != "GET" || !c.url.contains("/inbox/messages/m"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn 没有变化时增量同步不下载任何正文() -> Result<()> {
     let f = Fixture::new(&[("m1", false), ("m2", true)]);
     f.receive(ReceiveMode::Full).await?;

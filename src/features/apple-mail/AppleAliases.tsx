@@ -15,13 +15,15 @@ export const APPLE_ALIASES_KEY = ["apple-aliases"] as const;
 export function useAppleAliases(enabled = true) {
   return useQuery({ queryKey: APPLE_ALIASES_KEY, queryFn: () => api.appleAliasList(), enabled });
 }
-function openReceivingAccount(id: number, close: () => void) {
+/** 打开收件邮箱，并只显示寄给这个隐藏地址的邮件；筛选可以在邮件列表上方改回"全部"。 */
+function openReceivingAccount(id: number, address: string, close: () => void) {
   useReader.getState().setFolder("all");
+  useReader.getState().setRecipient({ accountId: id, address: address.trim().toLowerCase() });
   useUi.getState().reveal(id);
   close();
 }
 
-/** 关联只是本机通讯录记录。打开收件邮箱不等于只显示寄给该别名的邮件。 */
+/** 关联只是本机通讯录记录，不创建 Apple 地址，也不改动 Apple 的转发设置。 */
 export function AppleAliasLink({ address, onOpen, onSaved, onAddMailbox }: {
   address: string; onOpen: () => void; onSaved?: () => void; onAddMailbox?: () => void;
 }) {
@@ -44,14 +46,14 @@ export function AppleAliasLink({ address, onOpen, onSaved, onAddMailbox }: {
       await api.appleAliasSave(address.trim(), Number(accountId));
       await qc.invalidateQueries({ queryKey: APPLE_ALIASES_KEY });
       if (onSaved) onSaved();
-      else openReceivingAccount(Number(accountId), onOpen);
+      else openReceivingAccount(Number(accountId), address, onOpen);
     } catch (e) { setError(errorMessage(e)); } finally { setBusy(false); }
   };
   if (aliases.isError || accounts.isError) return <div role="alert" className="text-xs text-destructive">{t("appleMail.readError")} <button type="button" className="underline" onClick={() => { void aliases.refetch(); void accounts.refetch(); }}>{t("common.retry")}</button></div>;
   if (aliases.isPending || accounts.isPending) return <p role="status" className="text-xs text-muted-foreground">{t("appleMail.loading")}</p>;
   if (existing && mailbox) return <div className="flex flex-wrap items-center gap-2 text-xs">
     <span className="break-all">{t("appleMail.alreadyLinked", { email: mailbox.email })}</span>
-    <Button type="button" size="sm" variant="outline" onClick={() => openReceivingAccount(existing.accountId, onOpen)}>{t("appleMail.open")}</Button>
+    <Button type="button" size="sm" variant="outline" onClick={() => openReceivingAccount(existing.accountId, existing.address, onOpen)}>{t("appleMail.open")}</Button>
   </div>;
   return <div className="grid gap-2">
     {choices.length ? <>
@@ -104,7 +106,7 @@ export function AppleAliasDirectory({ onBack, onOpen }: { onBack(): void; onOpen
               <p className="flex items-center gap-1 break-all text-xs text-muted-foreground"><CornerDownRight className="size-3 shrink-0" />{account?.email ?? "…"}</p></div>
             {pending === alias.address ? <><Button size="xs" variant="ghost" disabled={deleting} onClick={() => setPending("")}>{t("common.cancel")}</Button>
               <Button size="xs" variant="destructive" disabled={deleting} onClick={() => void remove(alias.address)}>{t("appleMail.confirmUnlink")}</Button></> :
-              <><Button size="xs" variant="outline" disabled={!account} onClick={() => openReceivingAccount(alias.accountId, onOpen)}>{t("appleMail.open")}</Button>
+              <><Button size="xs" variant="outline" disabled={!account} onClick={() => openReceivingAccount(alias.accountId, alias.address, onOpen)}>{t("appleMail.open")}</Button>
                 <Button size="icon-xs" variant="ghost" disabled={deleting} aria-label={t("appleMail.unlink", { address: alias.address })} onClick={() => { setError(""); setPending(alias.address); }}><Trash2 /></Button></>}
           </li>;
         })}</ul>

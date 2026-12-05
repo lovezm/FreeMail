@@ -365,6 +365,8 @@ export interface ReceiveJob {
   running: boolean;
   errors: { accountId: number; email: string; message: string }[];
 }
+/** 邮件头里的一个收件地址。delivered 是邮件头记录的实际投递地址，只用于匹配，不在界面显示。 */
+export interface MailRecipient { name: string; address: string; kind: "to" | "cc" | "delivered" }
 export interface MailRow {
   id: number;
   accountId: number;
@@ -373,6 +375,8 @@ export interface MailRow {
   kind: MailKind;
   subject: string;
   sender: string;
+  /** null 表示旧缓存，还不知道收件人；下次收取这个邮箱时补上 */
+  recipients: MailRecipient[] | null;
   receivedAt: number;
   seen: boolean;
 }

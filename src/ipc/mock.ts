@@ -999,7 +999,7 @@ export const mockApi: Api = {
     const account = accounts.find(a => a.id === id);
     if (account?.provider !== "microsoft" || !account.refreshToken) return;
     if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
-  }),
+  }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort()),
   async appleAliasList() {
     return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
   },

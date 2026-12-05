@@ -12,7 +12,7 @@ use async_imap::imap_proto::{
     AttributeValue as Attr, MailboxDatum, MailboxListData, NameAttribute, Response, ResponseCode,
     Status,
 };
-use mail_parser::{MessageParser, PartType};
+use mail_parser::{HeaderForm, MessageParser, PartType};
 use tokio::time::timeout;
 
 use super::{
@@ -21,7 +21,10 @@ use super::{
 };
 use crate::{
     Error, Result,
-    receive::{FetchedMail, FolderKind, FolderListing, ReceiveFolders, RemoteState},
+    receive::{
+        FetchedMail, FolderKind, FolderListing, ReceiveFolders, Recipient, RecipientKind,
+        RemoteState, collect_recipients, display_address,
+    },
 };
 
 const PAGE: usize = 32;
@@ -330,15 +333,16 @@ async fn walk(
                 kind,
                 mails,
             })?;
-            // 只接受属于当前文件夹当前编号空间的标识
+            // 只接受属于当前文件夹当前编号空间的标识。保持调用方给的先后顺序
+            // （新邮件排在要补齐的旧缓存前面），只去掉重复项。
+            let mut picked = BTreeSet::new();
             ids = wanted
                 .iter()
                 .filter_map(|id| trash::remote_uid(id).ok())
                 .filter(|(v, _)| *v == validity)
                 .map(|(_, uid)| uid)
+                .filter(|uid| picked.insert(*uid))
                 .collect();
-            ids.sort_unstable();
-            ids.dedup();
         }
         present.push(folder.clone());
         for page in ids.chunks(PAGE) {
@@ -503,11 +507,14 @@ fn parse_message(
     let sender = parsed
         .as_ref()
         .and_then(|m| m.from()?.first())
-        .map(|a| match (a.name(), a.address()) {
-            (Some(name), Some(addr)) => format!("{name} <{addr}>"),
-            (name, addr) => name.or(addr).unwrap_or_default().to_string(),
+        .map(|a| {
+            display_address(
+                a.name().unwrap_or_default(),
+                a.address().unwrap_or_default(),
+            )
         })
         .unwrap_or_default();
+    let recipients = parsed.as_ref().map(recipients_of).unwrap_or_default();
     let inline_images = parsed
         .as_ref()
         .zip(html.as_deref())
@@ -523,6 +530,7 @@ fn parse_message(
             .unwrap_or_default()
             .into(),
         sender,
+        recipients,
         received_at: date_ms
             .or_else(|| parsed.as_ref()?.date().map(|d| d.to_timestamp() * 1000))
             .unwrap_or(0),
@@ -532,6 +540,36 @@ fn parse_message(
         inline_images,
         complete: !clipped,
     }
+}
+
+/// 收件人、抄送，以及邮件头里记录的实际投递地址。
+/// 转发别名（例如苹果的隐藏邮件地址）通常就在收件人里；被密送时只有投递地址头里才有。
+fn recipients_of(message: &mail_parser::Message) -> Vec<Recipient> {
+    fn entries<'a>(
+        kind: RecipientKind,
+        lists: impl IntoIterator<Item = &'a mail_parser::Address<'a>> + 'a,
+    ) -> impl Iterator<Item = (RecipientKind, String, String)> + 'a {
+        lists.into_iter().flat_map(|l| l.iter()).map(move |a| {
+            (
+                kind,
+                a.name().unwrap_or_default().to_owned(),
+                a.address().unwrap_or_default().to_owned(),
+            )
+        })
+    }
+    let delivered: Vec<_> = ["Delivered-To", "X-Original-To"]
+        .into_iter()
+        .flat_map(|name| message.header_as(name, HeaderForm::Addresses))
+        .collect();
+    collect_recipients(
+        // 规范只允许一个 To、一个 Cc，但重复出现的邮件确实存在，全部读出来
+        entries(RecipientKind::To, message.all_to())
+            .chain(entries(RecipientKind::Cc, message.all_cc()))
+            .chain(entries(
+                RecipientKind::Delivered,
+                delivered.iter().filter_map(|value| value.as_address()),
+            )),
+    )
 }
 
 /// 始终在 UTF-8 边界截断；异常/超限状态独立保存，不将提示混入原文。

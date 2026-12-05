@@ -5,11 +5,15 @@ import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, Receive
 
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread">;
 
-export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void): Pick<Api,
+/** `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。 */
+export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => []): Pick<Api,
   "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, markReadOnOpen: true };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
+  // 地址栏带 ?oldCache=1 时模拟"升级前的旧缓存"：每个账号第一次收下来的邮件没有收件人，再收取一次才补上
+  const oldCache = new URLSearchParams(location.search).get("oldCache") === "1";
+  const refilled = new Set<string>();
   let job: ReceiveJob | null = null;
   const rows = new Map<number, MailRow>();
   const bodies = new Map<number, MailContent>();
@@ -51,16 +55,27 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
               if (serverPurged.has(m.id) || locallyHidden.has(m.id)) continue;
               current.messages++;
               if (rows.has(m.id)) continue;
-              rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, subject: m.subject, receivedAt: m.stamp, seen: true });
+              rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true });
               bodies.set(m.id, { text: m.body, html: null, complete: true, legacy: false });
             }
+            const aliases = getAliases(a.id);
+            // 旧缓存只在这个账号、这类文件夹第一次收取时出现；之后的收取把收件人补上
+            const stale = oldCache && !refilled.has(a.id + folders);
+            refilled.add(a.id + folders);
             for (let i = 0; i < (folders === "sent" ? 2 : 54); i++) {
               const id = a.id * 1000 + i + (folders === "sent" ? 54 : 0);
               if (serverPurged.has(id) || locallyHidden.has(id)) continue;
-              if (mode === "full" || !rows.has(id)) current.messages++;
-              if (rows.has(id)) continue;
+              const known = rows.get(id);
+              if (mode === "full" || !known || known.recipients === null) current.messages++;
+              // 有关联的隐藏地址时，第 2、5、8…封寄给别名（轮流），其余寄给账号本身。
+              // 示例邮件每次收取都按当前的关联重新算收件人：先收信、后关联别名，也能筛出邮件。
+              const alias = folders !== "sent" && aliases.length && i % 3 === 1 ? aliases[((i - 1) / 3) % aliases.length] : null;
+              const recipients: MailRow["recipients"] = stale ? null : alias
+                ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
+                : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
+              if (known) { rows.set(id, { ...known, recipients }); continue; }
               const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
-              rows.set(id, { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", sender: "示例通讯 <news@example.invalid>", subject, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 });
+              rows.set(id, { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", sender: "示例通讯 <news@example.invalid>", recipients, subject, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 });
               const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
               const html = i % 4 === 3 ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记"></body></html>`;
               bodies.set(id, { text, html, complete: true, legacy: false });
@@ -73,9 +88,11 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       void Promise.all(Array.from({ length: Math.min(settings.concurrency, targets.length) }, worker)).then(() => { current.running = false; });
       return structuredClone(current);
     },
-    mailList: async (scope, folder, offset, limit) => {
+    mailList: async (scope, folder, offset, limit, recipient) => {
       const owners = new Set(members(scope).map((a) => a.id));
-      const all = [...rows.values()].filter((r) => owners.has(r.accountId) && (folder === "all" ? r.kind !== "sent" : r.kind === folder)).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
+      const address = recipient?.trim().toLowerCase();
+      const all = [...rows.values()].filter((r) => owners.has(r.accountId) && (folder === "all" ? r.kind !== "sent" : r.kind === folder)
+        && (!address || !!r.recipients?.some((to) => to.address === address))).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
       return { total: all.length, items: all.slice(offset, offset + limit) };
     },
     mailBody: async (id) => read(id).text,

@@ -406,3 +406,15 @@ export interface MailRow {
 export interface InlineMailImage { cid: string; dataUrl: string }
 export interface MailContent { inlineImages?: InlineMailImage[]; text: string; html: string | null; complete: boolean; legacy: boolean }
 export interface MailPage { items: MailRow[]; total: number }
+/** 邮件列表的搜索与筛选条件，几项同时生效。 */
+export interface MailQuery {
+  /** 用空白分开的搜索词，每个词都要出现在发件人、主题、收件地址或所属邮箱里 */
+  text: string;
+  /** 只看寄给这些地址之一的邮件；写的是已添加的邮箱时，这个邮箱里的邮件都算。空数组表示不限 */
+  addresses: string[];
+  unread: boolean;
+  /** 只看邮件时间不早于它的（毫秒时间戳） */
+  since: number | null;
+  /** 只看认出了验证码或验证链接的 */
+  verification: boolean;
+}

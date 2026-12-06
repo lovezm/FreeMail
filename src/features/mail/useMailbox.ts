@@ -7,6 +7,7 @@ import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { api, type MailPage, type MailRow, type MailScope, type MailFolder, type ReceiveFolders, type ReceiveJob, type ReceiveMode } from "@/ipc";
 import { showError } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
+import { NO_SEARCH, type MailSearch } from "./mailSearch";
 
 export const RECEIVE_SETTINGS_KEY = ["receive-settings"];
 /** 收发设置。阅读窗格据此决定打开邮件时是否标为已读。 */
@@ -24,9 +25,12 @@ export function useMailScope(): MailScope {
 export interface RecipientFilter { accountId: number; address: string }
 export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFolder): void;
   recipient: RecipientFilter | null; setRecipient(recipient: RecipientFilter | null): void;
+  search: MailSearch; setSearch(change: Partial<MailSearch>): void; clearSearch(): void;
   selected: { scope: string; row: MailRow } | null; select(scope: string, row: MailRow | null): void }>((set) => ({
   folder: "all", setFolder: (folder) => set({ folder, selected: null }),
   recipient: null, setRecipient: (recipient) => set({ recipient, selected: null }),
+  // 搜索与筛选跟着列表走，换范围、换文件夹都保留；打开着的邮件不在结果里时由列表自己取消
+  search: NO_SEARCH, setSearch: (change) => set((s) => ({ search: { ...s.search, ...change } })), clearSearch: () => set({ search: NO_SEARCH }),
   selected: null, select: (scope, row) => set({ selected: row ? { scope, row } : null }),
 }));
 

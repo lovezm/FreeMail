@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -58,6 +58,10 @@ fn parse_kind(kind: &str) -> Result<FolderKind> {
 }
 
 /// 邮件列表一行要取的列，顺序和 `sealed_row` 对应。
+/// 搜索内容最多这么多个字、这么多个词；批量筛选最多这么多个收件地址。
+const SEARCH_TEXT: usize = 200;
+const SEARCH_TERMS: usize = 8;
+const SEARCH_ADDRESSES: usize = 5000;
 const MAIL_ROW_COLUMNS: &str = "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients,m.remote_id,m.verification";
 
 /// 一封还没识别过验证码的旧邮件，连同解开正文要用的东西。
@@ -429,14 +433,43 @@ impl Store {
         let has = filter.has.map(|wanted| match wanted {
             Wanted::Code => 1,
             Wanted::Link => 2,
+            Wanted::Any => 3,
         });
+        let terms = match given(filter.text) {
+            None => None,
+            Some(text) => {
+                if text.chars().count() > SEARCH_TEXT {
+                    return Err(Error::Invalid(format!("搜索内容最多 {SEARCH_TEXT} 个字")));
+                }
+                let terms: BTreeSet<String> = text.split_whitespace().map(str::to_ascii_lowercase).collect();
+                if terms.len() > SEARCH_TERMS {
+                    return Err(Error::Invalid(format!("搜索词最多 {SEARCH_TERMS} 个")));
+                }
+                Some(serde_json::json!(terms).to_string())
+            }
+        };
+        let addresses: BTreeSet<String> =
+            filter.addresses.iter().map(|address| address.trim().to_lowercase()).filter(|address| !address.is_empty()).collect();
+        if addresses.len() > SEARCH_ADDRESSES {
+            return Err(Error::Invalid(format!("一次最多按 {SEARCH_ADDRESSES} 个收件地址筛选")));
+        }
+        let addresses = (!addresses.is_empty()).then(|| serde_json::json!(addresses).to_string());
+        let unseen = filter.unseen.then_some(1);
         let base = format!(
             " FROM received_mail m JOIN accounts a ON a.id=m.account_id WHERE {scope_filter} AND {kind_filter} AND {recipient_filter}
               AND (?3 IS NULL OR instr(lower(m.sender), ?3) > 0)
               AND (?4 IS NULL OR instr(lower(m.subject), ?4) > 0)
               AND (?5 IS NULL OR m.received_at > ?5)
               AND (?6 IS NULL OR m.id > ?6)
-              AND (?7 IS NULL OR (m.verification_kind & ?7) <> 0)"
+              AND (?7 IS NULL OR (m.verification_kind & ?7) <> 0)
+              AND (?8 IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(?8) term
+                     WHERE instr(lower(m.sender), term.value) = 0 AND instr(lower(m.subject), term.value) = 0
+                       AND instr(lower(a.email), term.value) = 0
+                       AND NOT EXISTS (SELECT 1 FROM mail_recipients r
+                                       WHERE r.mail_id = m.id AND instr(lower(r.address), term.value) > 0)))
+              AND (?9 IS NULL OR lower(a.email) IN (SELECT value FROM json_each(?9))
+                     OR m.id IN (SELECT mail_id FROM mail_recipients WHERE address IN (SELECT value FROM json_each(?9))))
+              AND (?10 IS NULL OR m.seen = 0)"
         );
         let sealed: Vec<SealedRow>;
         let total: u32;
@@ -444,12 +477,12 @@ impl Store {
             let conn = self.conn();
             total = conn.query_row(
                 &format!("SELECT count(*){base}"),
-                params![arg, recipient, sender, subject, filter.after, filter.newer_than, has],
+                params![arg, recipient, sender, subject, filter.after, filter.newer_than, has, terms, addresses, unseen],
                 |r| r.get(0),
             )?;
             let sql = format!(
                 "SELECT {MAIL_ROW_COLUMNS}{base}
-                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?8 OFFSET ?9"
+                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?11 OFFSET ?12"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             sealed = stmt
@@ -462,6 +495,9 @@ impl Store {
                         filter.after,
                         filter.newer_than,
                         has,
+                        terms,
+                        addresses,
+                        unseen,
                         limit as i64,
                         i64::try_from(offset).unwrap_or(i64::MAX)
                     ],
@@ -827,6 +863,7 @@ mod tests {
     use super::*;
     use crate::{
         model::NewAccount,
+        receive::MailQuery,
         secrets::{Cipher, MemoryKeyStore},
         store::tests::memory_store,
     };
@@ -1755,6 +1792,95 @@ mod tests {
         let page = db.mail_search(&MailScope::All, FolderView::All, &MailFilter { has: Some(Wanted::Code), ..Default::default() }, 0, 1)?;
         assert_eq!((page.total, page.items.len(), page.items[0].code.as_deref()), (3, 1, Some("555666")));
         assert_eq!(memory_store().last_mail_id()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn 按搜索词批量收件地址和未读筛选() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "Anna@example.test");
+        let b = add(&db, "bob@other.test");
+        let mail = |uid: &str, stamp: i64, sender: &str, subject: &str, recipients: &[&str]| FetchedMail {
+            sender: sender.into(),
+            subject: subject.into(),
+            recipients: recipients.iter().map(|address| to(address)).collect(),
+            ..message(FolderKind::Inbox, uid, stamp)
+        };
+        db.save_mail_page(&a, "r", "fixture", &[
+            mail("1", 10, "GitHub <noreply@github.test>", "Your sign-in code", &["anna@example.test"]),
+            mail("2", 20, "商店 <shop@store.test>", "订单已发货 100%", &["alias-one@icloud.test", "anna@example.test"]),
+            FetchedMail { seen: true, ..mail("3", 30, "GitHub <noreply@github.test>", "Weekly digest", &["alias-two@icloud.test"]) },
+            code_mail("4", 40, "482913"),
+        ])?;
+        db.save_mail_page(&b, "r", "fixture", &[
+            mail("5", 50, "Team <team@github.test>", "Welcome, Bob", &["bob@other.test"]),
+            FetchedMail { kind: FolderKind::Sent, folder: "sent".into(), ..mail("6", 60, "bob@other.test", "Re: code", &["anna@example.test"]) },
+        ])?;
+        // 每封邮件用它的序号指代，序号就是时间除以十
+        let names = |page: MailPage| page.items.iter().map(|r| (r.received_at / 10).to_string()).collect::<Vec<_>>();
+        let find = |filter: MailFilter| -> Result<Vec<String>> {
+            Ok(names(db.mail_search(&MailScope::All, FolderView::All, &filter, 0, 10)?))
+        };
+        let text = |text| MailFilter { text: Some(text), ..Default::default() };
+
+        // 一个词：发件人、主题、收件地址、收下它的邮箱，有一处出现就算；英文字母不分大小写
+        assert_eq!(find(text("GITHUB"))?, ["5", "3", "1"]);
+        assert_eq!(find(text("发货"))?, ["2"]);
+        assert_eq!(find(text("alias-"))?, ["3", "2"]);
+        // 第 4 封没有记收件人，靠它所在的邮箱也搜得到；别的邮箱里的不混进来
+        assert_eq!(find(text("anna@"))?, ["4", "3", "2", "1"]);
+        assert_eq!(find(text("bob@other"))?, ["5"]);
+        // 几个词要同时满足，各自可以落在不同的地方；重复的词和多余的空白不影响
+        assert_eq!(find(text("github  code"))?, ["1"]);
+        assert_eq!(find(text(" github alias-two github "))?, ["3"]);
+        assert_eq!(find(text("github 发货"))?, Vec::<String>::new());
+        // 空白等于没填；通配符没有特殊含义
+        assert_eq!(find(text("   "))?.len(), 5);
+        assert_eq!(find(text("100%"))?, ["2"]);
+        assert_eq!(find(text("%"))?, ["2"]);
+        assert_eq!(find(text("_"))?, Vec::<String>::new());
+        // 和文件夹、范围、别的条件一起用
+        assert_eq!(names(db.mail_search(&MailScope::All, FolderView::Sent, &text("anna"), 0, 10)?), ["6"]);
+        let only_b = MailScope::Accounts { ids: vec![b.id] };
+        assert_eq!(names(db.mail_search(&only_b, FolderView::All, &text("github"), 0, 10)?), ["5"]);
+        assert_eq!(find(MailFilter { text: Some("github"), unseen: true, ..Default::default() })?, ["5", "1"]);
+        assert_eq!(find(MailFilter { unseen: true, after: Some(10), ..Default::default() })?, ["5", "4", "2"]);
+        assert_eq!(find(MailFilter { has: Some(Wanted::Any), ..Default::default() })?, ["4"]);
+
+        // 批量收件地址：命中其中一个就算；写的是某个邮箱本身时，这个邮箱里的邮件都算
+        let list = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        let aliases = list(&[" Alias-One@iCloud.test ", "alias-two@icloud.test", "nobody@example.test", ""]);
+        assert_eq!(find(MailFilter { addresses: &aliases, ..Default::default() })?, ["3", "2"]);
+        let mailbox = list(&["BOB@other.test"]);
+        assert_eq!(find(MailFilter { addresses: &mailbox, ..Default::default() })?, ["5"]);
+        let mixed = list(&["bob@other.test", "alias-one@icloud.test"]);
+        assert_eq!(find(MailFilter { addresses: &mixed, ..Default::default() })?, ["5", "2"]);
+        assert_eq!(find(MailFilter { addresses: &mixed, text: Some("welcome"), ..Default::default() })?, ["5"]);
+        // 只写了空白的清单等于没填；地址要整个相同，不是包含
+        assert_eq!(find(MailFilter { addresses: &list(&["", "  "]), ..Default::default() })?.len(), 5);
+        assert_eq!(find(MailFilter { addresses: &list(&["alias-one"]), ..Default::default() })?, Vec::<String>::new());
+        // 总数跟着条件走
+        let page = db.mail_search(&MailScope::All, FolderView::All, &text("github"), 1, 1)?;
+        assert_eq!((page.total, names(page)), (3, vec!["3".to_string()]));
+
+        // 界面传来的条件：零点整收到的也算今天的
+        let query = MailQuery { since: Some(40), unread: true, ..Default::default() };
+        assert_eq!(find(query.filter(None))?, ["5", "4"]);
+        let query = MailQuery { text: "github".into(), verification: false, ..Default::default() };
+        assert_eq!(find(query.filter(Some("alias-two@icloud.test")))?, ["3"]);
+        assert_eq!(find(MailQuery { verification: true, ..Default::default() }.filter(None))?, ["4"]);
+        assert_eq!(find(MailQuery::default().filter(None))?.len(), 5);
+
+        // 太长、太多的条件直接拒绝，不悄悄截断
+        let invalid = |filter: MailFilter| matches!(find(filter), Err(Error::Invalid(_)));
+        let (fits, long) = ("字".repeat(SEARCH_TEXT), "字".repeat(SEARCH_TEXT + 1));
+        assert!(invalid(text(&long)));
+        assert!(!invalid(text(&fits)));
+        assert!(invalid(text("a b c d e f g h i")));
+        assert!(!invalid(text("a b c d e f g h h")));
+        let many: Vec<String> = (0..=SEARCH_ADDRESSES).map(|n| format!("u{n}@example.test")).collect();
+        assert!(invalid(MailFilter { addresses: &many, ..Default::default() }));
+        assert!(!invalid(MailFilter { addresses: &many[1..], ..Default::default() }));
         Ok(())
     }
 

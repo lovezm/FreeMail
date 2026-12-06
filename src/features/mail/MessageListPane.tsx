@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, RefreshCcw, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, RefreshCcw, SearchX, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -13,13 +13,15 @@ import { StatusDot } from "@/features/accounts/StatusDot";
 import { useAppleAliases } from "@/features/apple-mail/AppleAliases";
 import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
-import { api, type AccountDto, type MailFolder, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
+import { api, type AccountDto, type MailFolder, type MailQuery, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
 import { accountLabel, statusOf } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { errorMessage } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
 import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
+import { MailSearchBar } from "./MailSearchBar";
+import { toMailQuery } from "./mailSearch";
 import { RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
 import { useJobStatus, useMailScope, useMarkSeen, useReader, useStartReceive } from "./useMailbox";
@@ -55,6 +57,10 @@ export function MessageListPane() {
     const owned = (aliases ?? []).filter((a) => a.accountId === single.id).map((a) => a.address.toLowerCase());
     return [...new Set(recipient ? [...owned, recipient] : owned)].sort();
   }, [aliases, single, recipient]);
+  const search = useReader((s) => s.search);
+  // 「今天」从当天零点算起；程序开过了夜，下一次刷新界面时跟着换
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  const query = useMemo(() => toMailQuery(search, midnight), [search, midnight]);
   const title = scope.kind === "group" ? (groups?.find((g) => g.id === scope.groupId)?.name ?? t("groups.ungrouped"))
     : scope.kind === "accounts" ? (single ? accountLabel(single) : t("list.multiTitle", { count: members.length })) : t("accounts.allInboxes");
 
@@ -128,9 +134,10 @@ export function MessageListPane() {
         {addresses.map((address) => <option key={address} value={address}>{address}</option>)}
       </select>
     </label>}
+    <MailSearchBar />
     {job && <JobStrip key={job.id} job={job} />}
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
-    <MailList key={JSON.stringify([scope, folder, recipient])} scope={scope} folder={folder} recipient={recipient} members={members} pending={accountQuery.isPending} />
+    <MailList key={JSON.stringify([scope, folder, recipient, query])} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => setSettingsOpen(false)} onReturnFocus={() => settingsButton.current?.focus()} />}
   </div>;
 }
@@ -153,7 +160,7 @@ function JobStrip({ job }: { job: ReceiveJob }) {
   </div>;
 }
 
-function MailList({ scope, folder, recipient, members, pending }: { scope: MailScope; folder: MailFolder; recipient: string | null; members: AccountDto[]; pending: boolean }) {
+function MailList({ scope, folder, recipient, query: filter, members, pending }: { scope: MailScope; folder: MailFolder; recipient: string | null; query: MailQuery | null; members: AccountDto[]; pending: boolean }) {
   const { t } = useTranslation();
   const [page, setPage] = useState(0);
   const [marked, setMarked] = useState(emptyMailSelection);
@@ -171,7 +178,7 @@ function MailList({ scope, folder, recipient, members, pending }: { scope: MailS
   const selected = useReader((s) => s.selected);
   const select = useReader((s) => s.select);
   const markSeen = useMarkSeen();
-  const query = useQuery({ queryKey: ["mail-list", scope, folder, recipient, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE, recipient),
+  const query = useQuery({ queryKey: ["mail-list", scope, folder, recipient, filter, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE, recipient, filter),
     staleTime: 0, gcTime: 60000 });
   // 寄给已登记隐藏地址的邮件，在列表里标出是寄给哪个别名的
   const aliases = useAppleAliases().data;
@@ -222,6 +229,10 @@ function MailList({ scope, folder, recipient, members, pending }: { scope: MailS
   if (query.isError) body = <EmptyState tone="danger" icon={<TriangleAlert />} title={t("mail.listError")} description={errorMessage(query.error)}
     actions={<Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("common.retry")}</Button>} />;
   else if (query.isPending || pending) body = <EmptyState icon={<LoaderCircle className="animate-spin" />} title={t("mail.loading")} />;
+  else if (total === 0 && filter && members.length) body = <EmptyState icon={<SearchX />} title={t("mail.search.emptyTitle")}
+    description={t(scope.kind === "all" ? "mail.search.emptyHint" : "mail.search.emptyHintScoped")}
+    actions={<><Button size="sm" variant="outline" onClick={() => useReader.getState().clearSearch()}>{t("mail.search.clear")}</Button>
+      {scope.kind !== "all" && <Button size="sm" onClick={() => useUi.getState().showAllInboxes()}>{t("mail.search.everywhere")}</Button>}</>} />;
   else if (total === 0 && recipient) body = <EmptyState icon={<Inbox />} title={t("mail.recipientEmpty")} description={t("mail.recipientEmptyHint")} />;
   else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length === 1) body = <AccountState account={members[0]} />;
   else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length > 1) body = <MultiSelectionState accounts={members} />;

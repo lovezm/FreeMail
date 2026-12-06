@@ -38,7 +38,7 @@ export const tauriApi: Api = {
   localApiSave: (settings) => invoke("local_api_save", { settings }),
   localApiNewKey: () => invoke("local_api_new_key"),
   localApiToken: (key, email) => invoke("local_api_token", { key, email }),
-  mailList: (scope, folder, offset, limit, recipient) => invoke("mail_list", { scope, folder, offset, limit, recipient: recipient ?? null }),
+  mailList: (scope, folder, offset, limit, recipient, query) => invoke("mail_list", { scope, folder, offset, limit, recipient: recipient ?? null, query: query ?? null }),
   mailSend: (draft) => invoke("mail_send", { ...draft }),
   mailContent: (id) => invoke("mail_content", { id }),
   mailImage: (url, publicDns = false) => invoke("mail_image", { url, publicDns }),

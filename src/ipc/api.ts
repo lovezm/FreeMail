@@ -22,6 +22,7 @@ import type {
   MailContent,
   MailFolder,
   MailPage,
+  MailQuery,
   MailScope,
   MsLoginFinishedEvent,
   MsLoginStartOptions,
@@ -81,7 +82,7 @@ export interface Api {
   /** 某个邮箱的单独令牌：小写十六进制的 HMAC-SHA256(访问密钥, 小写邮箱) */
   localApiToken(key: string, email: string): Promise<string>;
   /** 给出 recipient 时只返回邮件头里有这个收件地址的邮件 */
-  mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null): Promise<MailPage>;
+  mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null, query?: MailQuery | null): Promise<MailPage>;
   mailSend(draft: OutgoingMail): Promise<void>;
   mailContent(id: number): Promise<MailContent>;
   mailImage(url: string, publicDns?: boolean): Promise<string>;

@@ -236,6 +236,8 @@ pub struct MailRow {
 pub enum Wanted {
     Code,
     Link,
+    /// 验证码或验证链接，有一样就算
+    Any,
 }
 
 /// 查邮件列表时的附加条件；都不填就是不筛选。
@@ -253,6 +255,41 @@ pub struct MailFilter<'a> {
     pub newer_than: Option<i64>,
     /// 只要认出了验证码（或验证链接）的
     pub has: Option<Wanted>,
+    /// 搜索词，用空白分开。每个词都要出现在发件人、主题、收件地址或收下这封邮件的邮箱里（英文字母不分大小写）
+    pub text: Option<&'a str>,
+    /// 只要寄给这些地址之一的邮件：邮件头里有它，或者它就是收下这封邮件的邮箱。空表示不限
+    pub addresses: &'a [String],
+    /// 只要未读的
+    pub unseen: bool,
+}
+
+/// 界面上的搜索与筛选条件，随邮件列表命令传进来；都不填就是不筛选。
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MailQuery {
+    pub text: String,
+    pub addresses: Vec<String>,
+    pub unread: bool,
+    /// 只要邮件时间不早于这个毫秒时间戳的，界面上的"今天"传的是当天零点
+    pub since: Option<i64>,
+    /// 只要认出了验证码或验证链接的
+    pub verification: bool,
+}
+
+impl MailQuery {
+    /// 换成查询条件。`recipient` 是另外那个"只看寄给某个隐藏地址"的筛选，两边同时生效。
+    pub fn filter<'a>(&'a self, recipient: Option<&'a str>) -> MailFilter<'a> {
+        MailFilter {
+            recipient,
+            text: Some(&self.text),
+            addresses: &self.addresses,
+            unseen: self.unread,
+            // 查询条件是"晚于"，零点整收到的邮件也算今天的
+            after: self.since.map(|since| since.saturating_sub(1)),
+            has: self.verification.then_some(Wanted::Any),
+            ..MailFilter::default()
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -4,7 +4,7 @@ use crate::{
     state::{AppState, EVENT_ACCOUNTS_CHANGED},
 };
 use freemail_core::receive::{
-    self, FolderView, MailContent, MailPage, MailScope, ReceiveFolders, ReceiveMode,
+    self, FolderView, MailContent, MailPage, MailQuery, MailScope, ReceiveFolders, ReceiveMode,
     ReceiveSettings,
 };
 use freemail_core::service::SeenOutcome;
@@ -163,10 +163,11 @@ pub async fn mail_list(
     offset: usize,
     limit: usize,
     recipient: Option<String>,
+    query: Option<MailQuery>,
 ) -> CommandResult<MailPage> {
-    Ok(state
-        .core
-        .mail_list_for(&scope, folder, recipient.as_deref(), offset, limit)?)
+    let query = query.unwrap_or_default();
+    let filter = query.filter(recipient.as_deref());
+    Ok(state.core.mail_search(&scope, folder, &filter, offset, limit)?)
 }
 #[tauri::command]
 pub async fn mail_body(state: Shared<'_>, id: i64) -> CommandResult<String> {

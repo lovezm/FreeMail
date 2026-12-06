@@ -102,11 +102,22 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       void Promise.all(Array.from({ length: Math.min(settings.concurrency, targets.length) }, worker)).then(() => { current.running = false; });
       return structuredClone(current);
     },
-    mailList: async (scope, folder, offset, limit, recipient) => {
+    mailList: async (scope, folder, offset, limit, recipient, query) => {
       const owners = new Set(members(scope).map((a) => a.id));
       const address = recipient?.trim().toLowerCase();
+      // 搜索与筛选照后端的规则做：每个词出现在发件人、主题、收件地址或所属邮箱里；批量地址命中一个就算
+      const terms = [...new Set((query?.text ?? "").toLowerCase().split(/\s+/).filter(Boolean))];
+      const wanted = new Set((query?.addresses ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean));
+      const matches = (r: MailRow) => {
+        const to = (r.recipients ?? []).map((x) => x.address);
+        const fields = [r.sender.toLowerCase(), r.subject.toLowerCase(), r.email.toLowerCase(), ...to];
+        return terms.every((term) => fields.some((field) => field.includes(term)))
+          && (!wanted.size || wanted.has(r.email.toLowerCase()) || to.some((x) => wanted.has(x)))
+          && (!query?.unread || !r.seen) && (query?.since == null || r.receivedAt >= query.since)
+          && (!query?.verification || !!r.code || !!r.link);
+      };
       const all = [...rows.values()].filter((r) => owners.has(r.accountId) && (folder === "all" ? r.kind !== "sent" : r.kind === folder)
-        && (!address || !!r.recipients?.some((to) => to.address === address))).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
+        && (!address || !!r.recipients?.some((to) => to.address === address)) && matches(r)).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
       return { total: all.length, items: all.slice(offset, offset + limit) };
     },
     mailBody: async (id) => read(id).text,

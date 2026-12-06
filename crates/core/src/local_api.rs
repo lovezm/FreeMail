@@ -519,6 +519,7 @@ impl LocalApi {
                     after: since,
                     newer_than: None,
                     has,
+                    ..MailFilter::default()
                 };
 
                 if path == "/api/mails" {

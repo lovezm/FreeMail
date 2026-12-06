@@ -49,6 +49,31 @@ fn parse_kind(kind: &str) -> Result<FolderKind> {
     }
 }
 
+/// 邮件列表一行要取的列，顺序和 `mail_row` 对应。
+const MAIL_ROW_COLUMNS: &str =
+    "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients";
+
+fn mail_row(r: &rusqlite::Row) -> rusqlite::Result<MailRow> {
+    Ok(MailRow {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        email: r.get(2)?,
+        folder: r.get(3)?,
+        subject: r.get(4)?,
+        sender: r.get(5)?,
+        received_at: r.get(6)?,
+        seen: r.get(7)?,
+        kind: match r.get::<_, String>(8)?.as_str() {
+            "sent" => FolderKind::Sent,
+            "junk" => FolderKind::Junk,
+            _ => FolderKind::Inbox,
+        },
+        recipients: r
+            .get::<_, Option<String>>(9)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+    })
+}
+
 // FK 可以防止删除后的写入；身份检查还防止另一个邮箱复用已删除账号的行号。
 fn check_owner(conn: &Connection, account: &Account) -> Result<()> {
     let found: bool = conn.query_row(
@@ -246,36 +271,35 @@ impl Store {
             params![arg, recipient],
             |r| r.get(0),
         )?;
-        let sql = format!("SELECT m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients{base}
+        let sql = format!("SELECT {MAIL_ROW_COLUMNS}{base}
                            ORDER BY m.received_at DESC,m.id DESC LIMIT ?3 OFFSET ?4");
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(
             params![arg, recipient, limit as i64, i64::try_from(offset).unwrap_or(i64::MAX)],
-            |r| {
-                Ok(MailRow {
-                    id: r.get(0)?,
-                    account_id: r.get(1)?,
-                    email: r.get(2)?,
-                    folder: r.get(3)?,
-                    subject: r.get(4)?,
-                    sender: r.get(5)?,
-                    received_at: r.get(6)?,
-                    seen: r.get(7)?,
-                    kind: match r.get::<_, String>(8)?.as_str() {
-                        "sent" => FolderKind::Sent,
-                        "junk" => FolderKind::Junk,
-                        _ => FolderKind::Inbox,
-                    },
-                    recipients: r
-                        .get::<_, Option<String>>(9)?
-                        .and_then(|json| serde_json::from_str(&json).ok()),
-                })
-            },
+            mail_row,
         )?;
         Ok(MailPage {
             total: total as usize,
             items: rows.collect::<rusqlite::Result<_>>()?,
         })
+    }
+
+    /// 按编号取一封邮件的列表信息，但只在它属于 `account_id` 时才给。
+    /// 给出 `recipient` 时还要求这封邮件是寄给这个地址的。
+    pub fn mail_row_for(&self, account_id: i64, recipient: Option<&str>, id: i64) -> Result<Option<MailRow>> {
+        let recipient = recipient.map(|address| address.trim().to_lowercase());
+        Ok(self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {MAIL_ROW_COLUMNS} FROM received_mail m JOIN accounts a ON a.id=m.account_id
+                     WHERE m.id=?1 AND m.account_id=?2
+                       AND (?3 IS NULL OR m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?3))"
+                ),
+                params![id, account_id, recipient],
+                mail_row,
+            )
+            .optional()?)
     }
 
     pub fn mail_body(&self, id: i64) -> Result<String> {

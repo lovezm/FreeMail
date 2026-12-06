@@ -14,7 +14,7 @@ use crate::model::{
     Account, AccountState, AccountUpdate, AuthKind, Channel, Group, ImapSecurity, MailServer,
     MailServerInput, NewAccount, Provider, SecretKind, SmtpEndpoint, clean_server_host, now_ms,
 };
-use crate::secrets::{Cipher, Sealed};
+use crate::secrets::{Cipher, Sealed, hex, unhex};
 
 /// 按顺序执行的结构脚本。已经随程序发出去的脚本不能再改，只能在末尾追加新的。
 const MIGRATIONS: &[Migration] = &[
@@ -816,6 +816,46 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// 读一项加密保存的设置。没保存过时返回 `None`。
+    pub(crate) fn sealed_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let Some(text) = self.get_setting(key)? else {
+            return Ok(None);
+        };
+        let sealed = text
+            .split_once('.')
+            .and_then(|(nonce, ciphertext)| Some(Sealed { nonce: unhex(nonce)?, ciphertext: unhex(ciphertext)? }))
+            .ok_or(Error::Crypto)?;
+        let plain = self.cipher.open(&sealed_setting_context(key), &sealed)?;
+        serde_json::from_slice(&plain).map(Some).map_err(|_| Error::Crypto)
+    }
+
+    /// 用本机主密钥加密后保存一项设置。内容里有密钥、令牌这类不该明文落盘的东西时用它。
+    /// 存进 `settings` 表的是"随机数.密文"两段十六进制。
+    pub(crate) fn save_sealed_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let plain = serde_json::to_vec(value).map_err(|_| Error::Invalid("设置内容无法保存".into()))?;
+        let sealed = self.cipher.seal(&sealed_setting_context(key), &plain)?;
+        self.set_setting(key, &format!("{}.{}", hex(&sealed.nonce), hex(&sealed.ciphertext)))
+    }
+
+    /// 这项设置还没有时才保存，返回库里最终的那一份：几处同时初始化时，大家拿到的是同一份。
+    pub(crate) fn init_sealed_setting<T>(&self, key: &str, value: &T) -> Result<T>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let plain = serde_json::to_vec(value).map_err(|_| Error::Invalid("设置内容无法保存".into()))?;
+        let sealed = self.cipher.seal(&sealed_setting_context(key), &plain)?;
+        self.conn().execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![key, format!("{}.{}", hex(&sealed.nonce), hex(&sealed.ciphertext))],
+        )?;
+        self.sealed_setting(key)?.ok_or(Error::NotFound)
+    }
+}
+
+/// 加密设置的关联数据：密文和设置名绑在一起，挪到别的设置名下解不开。
+fn sealed_setting_context(key: &str) -> Vec<u8> {
+    format!("freemail:setting:{key}:1").into_bytes()
 }
 
 /// 把数据库升级到最新结构。`user_version` 记录已经执行到第几个脚本。
@@ -1656,6 +1696,22 @@ pub(crate) mod tests {
         store.set_setting("k", "1").unwrap();
         store.set_setting("k", "2").unwrap();
         assert_eq!(store.get_setting("k").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn 加密保存的设置读得回来而库里没有明文() {
+        let store = memory_store();
+        assert_eq!(store.sealed_setting::<Vec<String>>("secret").unwrap(), None);
+        store.save_sealed_setting("secret", &vec!["top-secret-value".to_string()]).unwrap();
+        assert_eq!(store.sealed_setting::<Vec<String>>("secret").unwrap().unwrap(), ["top-secret-value"]);
+        let raw = store.get_setting("secret").unwrap().unwrap();
+        assert!(!raw.contains("top-secret-value"));
+
+        // 密文和设置名绑定：挪到别的名字下、或者被改坏了，都读不出来
+        store.set_setting("other", &raw).unwrap();
+        assert!(matches!(store.sealed_setting::<Vec<String>>("other"), Err(Error::Crypto)));
+        store.set_setting("secret", "not-a-sealed-value").unwrap();
+        assert!(matches!(store.sealed_setting::<Vec<String>>("secret"), Err(Error::Crypto)));
     }
 
     #[test]

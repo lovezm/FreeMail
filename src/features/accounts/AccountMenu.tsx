@@ -2,7 +2,7 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { useQuery } from "@tanstack/react-query";
 import { useReader, useStartReceive } from "@/features/mail/useMailbox";
 import { api, type MailScope } from "@/ipc";
-import { Download, MailOpen, Check, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, PencilLine, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
+import { Download, MailOpen, Check, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
 import { copyEmails, moveToGroup, reloginAccount, reprobeAccounts, switchAccountToGraph } from "./actions";
 import { copyFourPart } from "./accountExport";
+import { copyLocalApiUrl } from "@/features/local-api/localApi";
 
 interface AccountMenuItemsProps {
   /** 这次操作针对的账号（单个或多个） */
@@ -110,6 +111,10 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
         <Copy />
         {t("accounts.menu.copy")}
       </ContextMenuItem>
+      {single && <ContextMenuItem onSelect={() => void copyLocalApiUrl(single.email)}>
+        <Plug />
+        {t("localApi.menuCopy")}
+      </ContextMenuItem>}
       {single?.provider === "microsoft" && <ContextMenuItem onSelect={() => void copyFourPart(single)}
         title="将本机最新保存的四段式明文凭据复制到系统剪贴板">
         <KeyRound />复制四段式

@@ -86,6 +86,10 @@ impl Core {
         self.store
             .mail_list_for(scope, folder, recipient, offset, limit)
     }
+    /// 按编号取一封邮件的列表信息；不属于这个账号（或不是寄给 `recipient` 的）时返回 `None`。
+    pub fn mail_row_for(&self, account_id: i64, recipient: Option<&str>, id: i64) -> Result<Option<crate::receive::MailRow>> {
+        self.store.mail_row_for(account_id, recipient, id)
+    }
     pub fn mail_body(&self, id: i64) -> Result<String> {
         self.store.mail_body(id)
     }

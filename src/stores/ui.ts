@@ -57,6 +57,8 @@ interface UiState {
   groupDialog: GroupDialogState | null;
   /** 等待二次确认的待删除分组 */
   removeGroupTarget: GroupDto | null;
+  /** 本地 API 服务的设置窗口；侧栏按钮和账号右键的提示都能打开它 */
+  localApiOpen: boolean;
   /** 折叠起来的分组（groupKey），记在本机 */
   collapsedGroups: string[];
 
@@ -91,6 +93,8 @@ interface UiState {
   closeGroupDialog(): void;
   requestRemoveGroup(group: GroupDto): void;
   clearRemoveGroup(): void;
+  openLocalApi(): void;
+  closeLocalApi(): void;
   setGroupCollapsed(key: string, collapsed: boolean): void;
 
   setSidebarWidth(width: number): void;
@@ -121,6 +125,7 @@ export const useUi = create<UiState>()(
       editingAccountId: null,
       groupDialog: null,
       removeGroupTarget: null,
+      localApiOpen: false,
       collapsedGroups: [],
       sidebarWidth: SIDEBAR_WIDTH.initial,
       listWidth: LIST_WIDTH.initial,
@@ -207,6 +212,8 @@ export const useUi = create<UiState>()(
       closeGroupDialog: () => set({ groupDialog: null }),
       requestRemoveGroup: (group) => set({ removeGroupTarget: group }),
       clearRemoveGroup: () => set({ removeGroupTarget: null }),
+      openLocalApi: () => set({ localApiOpen: true }),
+      closeLocalApi: () => set({ localApiOpen: false }),
       setGroupCollapsed: (key, collapsed) =>
         set((state) => {
           const has = state.collapsedGroups.includes(key);

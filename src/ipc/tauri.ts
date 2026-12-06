@@ -19,6 +19,25 @@ export const tauriApi: Api = {
   receiveStatus: () => invoke("receive_status"),
   receiveSettings: () => invoke("receive_settings"),
   receiveSettingsSave: (settings) => invoke("receive_settings_save", { settings }),
+  async copySensitive(text) {
+    // macOS 的网页视图只在点击的当下允许写剪贴板，等过后端就写不进去了，所以交给原生代码写
+    if (isMac) return invoke("copy_sensitive_text", { text: await text });
+    const clipboard = navigator.clipboard;
+    if (!clipboard) throw new Error("当前网页视图未开放系统剪贴板");
+    if (typeof text !== "string" && typeof ClipboardItem !== "undefined" && clipboard.write) {
+      // 在点击处理期间就调用 write，内容算出来之后再交付
+      const content = text.then((value) => new Blob([value], { type: "text/plain" }));
+      const [value, written] = await Promise.allSettled([text, clipboard.write([new ClipboardItem({ "text/plain": content })])] as const);
+      if (value.status === "rejected") throw value.reason;
+      if (written.status === "rejected") throw written.reason;
+      return;
+    }
+    await clipboard.writeText(await text);
+  },
+  localApiState: () => invoke("local_api_state"),
+  localApiSave: (settings) => invoke("local_api_save", { settings }),
+  localApiNewKey: () => invoke("local_api_new_key"),
+  localApiToken: (key, email) => invoke("local_api_token", { key, email }),
   mailList: (scope, folder, offset, limit, recipient) => invoke("mail_list", { scope, folder, offset, limit, recipient: recipient ?? null }),
   mailSend: (draft) => invoke("mail_send", { ...draft }),
   mailContent: (id) => invoke("mail_content", { id }),

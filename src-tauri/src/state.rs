@@ -29,6 +29,8 @@ pub const EVENT_MS_LOGIN_FINISHED: &str = "auth://ms-finished";
 pub struct AppState {
     pub core: Core,
     pub(crate) receive_job: Mutex<Option<crate::receive::ReceiveJob>>,
+    /// 本地 API 服务：监听任务和运行状态
+    pub(crate) local_api: crate::local_api::Server,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
@@ -41,6 +43,7 @@ impl AppState {
         Ok(Arc::new(Self {
             core: open_core(data_dir, keychain_service)?,
             receive_job: Mutex::new(None),
+            local_api: Default::default(),
             probing: Mutex::new(HashSet::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),

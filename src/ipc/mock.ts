@@ -11,6 +11,7 @@
 //   · 自定义 IMAP 的密码为 "wrong"：登录这一步失败
 
 import { createMockReceive } from "./mockReceive";
+import { createMockLocalApi } from "./mockLocalApi";
 import builtins from "../../shared/mail-providers.json";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { applePrivateMailHint, isApplePrivateDomain, normalizeHiddenAddress } from "@/lib/applePrivateMail";
@@ -1000,6 +1001,8 @@ export const mockApi: Api = {
     if (account?.provider !== "microsoft" || !account.refreshToken) return;
     if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
   }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort()),
+  copySensitive: async (text) => navigator.clipboard.writeText(await text),
+  ...createMockLocalApi(),
   async appleAliasList() {
     return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
   },

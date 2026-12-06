@@ -1,12 +1,14 @@
 import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { FolderPlus, Inbox, Plus, RotateCw, Search, SearchX, Server, X } from "lucide-react";
+import { FolderPlus, Inbox, Plug, Plus, RotateCw, Search, SearchX, Server, X } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { Logo } from "@/components/brand/Logo";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
-import type { AccountDto, GroupDto } from "@/ipc";
+import { api, type AccountDto, type GroupDto } from "@/ipc";
+import { LOCAL_API_KEY } from "@/features/local-api/localApi";
 import { formatUnread, groupOf, matchesQuery, type StatusGroup } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
@@ -21,6 +23,7 @@ import { SidebarEmpty } from "./SidebarEmpty";
 type Filter = "all" | StatusGroup;
 
 const ServerManager = lazy(() => import("@/features/servers/ServerManager").then((m) => ({ default: m.ServerManager })));
+const LocalApiDialog = lazy(() => import("@/features/local-api/LocalApiDialog").then((m) => ({ default: m.LocalApiDialog })));
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_GROUPS: GroupDto[] = [];
@@ -34,6 +37,7 @@ export function AccountSidebar() {
   const groups = groupQuery.data ?? NO_GROUPS;
   const [serverManagerOpen, setServerManagerOpen] = useState(false);
   const serverButtonRef = useRef<HTMLButtonElement>(null);
+  const localApiButtonRef = useRef<HTMLButtonElement>(null);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -45,6 +49,8 @@ export function AccountSidebar() {
   const selectedCount = useUi((state) => state.selectedIds.size);
   const revealId = useUi((state) => state.revealId);
   const openAddDialog = useUi((state) => state.openAddDialog);
+  const localApiOpen = useUi((state) => state.localApiOpen);
+  const localApi = useQuery({ queryKey: LOCAL_API_KEY, queryFn: () => api.localApiState() }).data?.status;
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
   const counts = useMemo(() => {
@@ -141,6 +147,23 @@ export function AccountSidebar() {
           onClick={() => setServerManagerOpen(true)}
         >
           <Server />
+        </Button>
+        <Button
+          ref={localApiButtonRef}
+          variant="ghost"
+          size="icon-sm"
+          className="relative"
+          aria-label={t("localApi.title")}
+          title={localApi?.running ? t("localApi.entryRunning", { address: localApi.address ?? "" })
+            : localApi?.error ? t("localApi.entryFailed", { reason: localApi.error }) : t("localApi.title")}
+          data-local-api-entry={localApi?.running ? "running" : localApi?.error ? "error" : "stopped"}
+          aria-haspopup="dialog"
+          aria-expanded={localApiOpen}
+          onClick={() => useUi.getState().openLocalApi()}
+        >
+          <Plug />
+          {/* 开着或者没起来时在按钮上留个记号：启动时端口被占用，不打开窗口也看得到 */}
+          {(localApi?.running || localApi?.error) && <span aria-hidden className={cn("absolute right-1 top-1 size-1.5 rounded-full", localApi.running ? "bg-emerald-500" : "bg-destructive")} />}
         </Button>
         <Button size="sm" aria-label={t("accounts.add")} title={t("accounts.add")} onClick={() => openAddDialog()}>
           <Plus data-icon="inline-start" />
@@ -248,6 +271,9 @@ export function AccountSidebar() {
       <ReleaseFooter />
       {serverManagerOpen && <Suspense fallback={null}>
         <ServerManager onClose={() => setServerManagerOpen(false)} onReturnFocus={() => serverButtonRef.current?.focus()} />
+      </Suspense>}
+      {localApiOpen && <Suspense fallback={null}>
+        <LocalApiDialog onClose={() => useUi.getState().closeLocalApi()} onReturnFocus={() => localApiButtonRef.current?.focus()} />
       </Suspense>}
     </div>
   );

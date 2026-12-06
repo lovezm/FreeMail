@@ -138,6 +138,9 @@ pub struct ProbeReport {
     pub outcome: ProbeOutcome,
 }
 
+/// 本地 API 设置在 `settings` 表里的名字。
+const LOCAL_API_SETTING: &str = "local-api";
+
 pub struct Core {
     store: Arc<Store>,
     tokens: TokenManager,
@@ -188,6 +191,40 @@ impl Core {
 
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
         self.store.list_accounts()
+    }
+
+    /// 按邮箱地址找账号，不分大小写。
+    pub fn find_account_by_email(&self, email: &str) -> Result<Option<Account>> {
+        self.store.find_account_by_email(email)
+    }
+
+    // ---------- 本地 API 服务的设置 ----------
+
+    /// 读取本地 API 的设置。第一次读取时生成一把访问密钥并保存，之后每次读到的都是同一把。
+    pub fn local_api_settings(&self) -> Result<crate::local_api::LocalApiSettings> {
+        let fresh = crate::local_api::LocalApiSettings::fresh;
+        match self.store.sealed_setting(LOCAL_API_SETTING) {
+            Ok(Some(saved)) => Ok(saved),
+            Ok(None) => self.store.init_sealed_setting(LOCAL_API_SETTING, &fresh()?),
+            // 换了主密钥，或者这一行坏了：留着也读不出来。换成一份新的默认设置，
+            // 服务是关着的，访问密钥也是新的，用户在设置窗口里重新开启即可
+            Err(Error::Crypto) => {
+                let fresh = fresh()?;
+                self.store.save_sealed_setting(LOCAL_API_SETTING, &fresh)?;
+                Ok(fresh)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 检查并保存本地 API 的设置，返回整理后的结果。访问密钥等同于全部邮箱的读取权限，所以加密保存。
+    pub fn save_local_api_settings(
+        &self,
+        settings: crate::local_api::LocalApiSettings,
+    ) -> Result<crate::local_api::LocalApiSettings> {
+        let settings = settings.validated()?;
+        self.store.save_sealed_setting(LOCAL_API_SETTING, &settings)?;
+        Ok(settings)
     }
 
     pub fn get_account(&self, id: i64) -> Result<Account> {

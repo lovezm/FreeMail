@@ -11,6 +11,7 @@ pub mod netroute;
 pub mod receive;
 pub mod imap;
 pub mod import;
+pub mod local_api;
 pub mod model;
 pub mod probe;
 pub mod secrets;

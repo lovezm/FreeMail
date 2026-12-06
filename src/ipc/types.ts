@@ -346,6 +346,25 @@ export interface ReceiveSettings {
   /** 打开未读邮件时标为已读并写回服务器 */
   markReadOnOpen: boolean;
 }
+/** token：要求令牌；none：不验证，能连上端口的都能读 */
+export type LocalApiAuth = "token" | "none";
+export interface LocalApiSettings {
+  enabled: boolean;
+  /** 监听地址，只能是 IP；0.0.0.0 表示所有网卡 */
+  host: string;
+  port: number;
+  auth: LocalApiAuth;
+  /** 访问密钥：本身能读所有邮箱，也用来算每个邮箱的单独令牌 */
+  key: string;
+}
+export interface LocalApiStatus {
+  running: boolean;
+  /** 实际监听的地址，例如 0.0.0.0:18765 */
+  address: string | null;
+  /** 没能开始监听的原因 */
+  error: string | null;
+}
+export interface LocalApiState { settings: LocalApiSettings; status: LocalApiStatus }
 /** 标记已读或未读之后写回服务器的情况。本机的状态无论如何都已经改好。 */
 export interface SeenOutcome {
   /** 这次已经写到服务器的邮件数 */

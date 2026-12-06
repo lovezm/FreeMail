@@ -37,28 +37,62 @@ pub fn mail_copy_link(url: String) -> Result<(), AppError> {
     }
 }
 
+/// 写入一段敏感内容：不经通用剪贴板同步到其他设备，并向支持该约定的剪贴板管理器标记为敏感。
+#[cfg(target_os = "macos")]
+fn write_concealed(board: &objc2_app_kit::NSPasteboard, text: &str) -> bool {
+    use objc2_app_kit::{NSPasteboardContentsOptions, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+    board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    board.setString_forType(
+        &NSString::from_str(""),
+        &NSString::from_str("org.nspasteboard.ConcealedType"),
+    );
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
+/// 能交给 `copy_sensitive_text` 的内容：一行以内的短文本（访问密钥、令牌、带令牌的地址）。
+fn sensitive_text(text: &str) -> Result<&str, AppError> {
+    if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
+        return Err(AppError::new("invalid", "要复制的内容不合法"));
+    }
+    Ok(text)
+}
+
+/// 复制访问密钥、令牌这类敏感的短文本。只在 macOS 上由原生代码写：
+/// 那里的网页视图要求在点击的当下写剪贴板，等过后端的计算结果就写不进去了。
+#[tauri::command]
+pub fn copy_sensitive_text(text: String) -> Result<(), AppError> {
+    let text = sensitive_text(&text)?;
+    #[cfg(target_os = "macos")]
+    {
+        if write_concealed(&objc2_app_kit::NSPasteboard::generalPasteboard(), text) {
+            Ok(())
+        } else {
+            Err(AppError::new("clipboard_write", "系统剪贴板未接受这段内容，请再试一次"))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err(AppError::new(
+            "clipboard_unavailable",
+            "当前平台使用网页视图复制",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn copy_export(
     data: freemail_core::export::Exported,
     board: &objc2_app_kit::NSPasteboard,
 ) -> Result<crate::dto::ExportCopyDto, AppError> {
-    use objc2_app_kit::{NSPasteboardContentsOptions, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-
-    if data.exported > 0 {
-        // 禁止通过通用剪贴板同步到其他设备；向支持该约定的剪贴板管理器标记敏感内容。
-        board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-        let text = NSString::from_str(data.text.strip_suffix('\n').unwrap_or(&data.text));
-        board.setString_forType(
-            &NSString::from_str(""),
-            &NSString::from_str("org.nspasteboard.ConcealedType"),
-        );
-        if !board.setString_forType(&text, unsafe { NSPasteboardTypeString }) {
-            return Err(AppError::new(
-                "clipboard_write",
-                "系统剪贴板未接受凭据，请重试",
-            ));
-        }
+    if data.exported > 0
+        && !write_concealed(board, data.text.strip_suffix('\n').unwrap_or(&data.text))
+    {
+        return Err(AppError::new(
+            "clipboard_write",
+            "系统剪贴板未接受凭据，请重试",
+        ));
     }
     Ok(crate::dto::ExportCopyDto {
         exported: data.exported,
@@ -117,6 +151,31 @@ mod tests {
                 .is_some_and(|text| text.to_string() == "test-fixture")
         );
         board.clearContents();
+    }
+
+    #[test]
+    fn 敏感内容写进命名板时带着敏感标记而不合法的内容不收() {
+        use objc2_foundation::NSString;
+        // 只操作全新命名的测试板；绝不访问通用剪贴板。
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let url = "http://127.0.0.1:18765/api/mails/latest?email=user@example.com&token=fixture";
+        assert!(write_concealed(&board, sensitive_text(url).unwrap()));
+        assert!(
+            board
+                .stringForType(&NSString::from_str("org.nspasteboard.ConcealedType"))
+                .is_some()
+        );
+        assert_eq!(
+            board
+                .stringForType(unsafe { NSPasteboardTypeString })
+                .unwrap()
+                .to_string(),
+            url
+        );
+        board.clearContents();
+        for bad in ["", "two\nlines", "tab\there", &"x".repeat(4097)] {
+            assert_eq!(sensitive_text(bad).unwrap_err().code, "invalid");
+        }
     }
 
     #[test]

@@ -95,6 +95,23 @@ impl KeyStore for FileKeyStore {
     }
 }
 
+/// 小写十六进制。
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 把十六进制文本还原成字节，大小写都接受；不是合法的十六进制时返回 `None`。
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
+    // 逐个字符检查：标准库的十六进制解析会接受前面带加号的写法
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
 /// 加密后的一段数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sealed {
@@ -256,6 +273,17 @@ mod tests {
         store.save(&[7u8; 32]).unwrap();
         assert_eq!(store.load().unwrap(), Some(vec![7u8; 32]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 十六进制只认十六进制字符() {
+        assert_eq!(unhex(&hex(&[0, 15, 16, 255])).unwrap(), [0, 15, 16, 255]);
+        assert_eq!(unhex("0F").unwrap(), [15], "大小写都认");
+        assert_eq!(unhex("").unwrap(), Vec::<u8>::new());
+        // 带符号的写法、奇数位、别的字符都不是
+        for bad in ["+f", "-1", "abc", "zz", "0x", "é9", " 0f"] {
+            assert_eq!(unhex(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -17,6 +17,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 freemail-core = { path = "../crates/core" }
+# 本地 API 服务的监听。这三个库本来就随 reqwest 在依赖树里，这里只是直接用到它们的服务端部分
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 reqwest = "0.13.5"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,7 +29,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tempfile = "3"
 tauri-plugin-opener = "2"
-tokio = { version = "1", features = ["sync", "macros", "time"] }
+tokio = { version = "1", features = ["sync", "macros", "time", "net", "rt"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard"] }

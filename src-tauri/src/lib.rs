@@ -5,6 +5,7 @@ mod mail_clipboard;
 mod translation;
 mod receive;
 mod dto;
+mod local_api;
 mod state;
 mod updates;
 
@@ -36,8 +37,10 @@ pub fn run() {
                 .map(|account| account.id)
                 .collect();
             if !unprobed.is_empty() {
-                start_probe_job(app.handle().clone(), state, unprobed);
+                start_probe_job(app.handle().clone(), state.clone(), unprobed);
             }
+            // 本地 API 服务：设置里开着就开始监听。端口被占用之类的问题只记在状态里，不影响启动
+            local_api::start(app.handle(), state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -56,11 +59,16 @@ pub fn run() {
             receive::mail_open_link,
             mail_clipboard::mail_copy_link,
             mail_clipboard::account_export_copy,
+            mail_clipboard::copy_sensitive_text,
             translation::mail_translate,
             translation::mail_translation_settings,
             receive::mail_image,
             receive::mail_translate_local,
             receive::mail_send,
+            local_api::local_api_state,
+            local_api::local_api_save,
+            local_api::local_api_new_key,
+            local_api::local_api_token,
             commands::apple_alias_list,
             commands::apple_alias_save,
             commands::apple_alias_remove,

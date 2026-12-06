@@ -17,6 +17,8 @@ import type {
   ImportOptions,
   ImportPreview,
   ImportRunResult,
+  LocalApiSettings,
+  LocalApiState,
   MailContent,
   MailFolder,
   MailPage,
@@ -67,6 +69,17 @@ export interface Api {
   receiveStatus(): Promise<ReceiveJob | null>;
   receiveSettings(): Promise<ReceiveSettings>;
   receiveSettingsSave(settings: ReceiveSettings): Promise<ReceiveSettings>;
+  /**
+   * 把访问密钥、令牌这类敏感的短文本写进剪贴板。内容要等后端算出来时传一个 Promise：
+   * 有的网页视图只允许在点击的当下写剪贴板，实现会处理好这一点。
+   */
+  copySensitive(text: string | Promise<string>): Promise<void>;
+  localApiState(): Promise<LocalApiState>;
+  /** 保存后立即按新设置重新监听；监听失败不算保存失败，原因在返回的 status.error 里 */
+  localApiSave(settings: LocalApiSettings): Promise<LocalApiState>;
+  localApiNewKey(): Promise<string>;
+  /** 某个邮箱的单独令牌：小写十六进制的 HMAC-SHA256(访问密钥, 小写邮箱) */
+  localApiToken(key: string, email: string): Promise<string>;
   /** 给出 recipient 时只返回邮件头里有这个收件地址的邮件 */
   mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null): Promise<MailPage>;
   mailSend(draft: OutgoingMail): Promise<void>;

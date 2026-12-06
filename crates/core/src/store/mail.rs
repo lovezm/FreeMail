@@ -5,10 +5,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::Store;
 use crate::model::{Account, now_ms};
 use crate::receive::{
-    FetchedMail, FolderKind, FolderView, LocalState, MailContent, MailLocator, MailPage, MailRow,
-    MailScope, ReceiveFolders, ReceiveSettings, SyncPlan,
+    FetchedMail, FolderKind, FolderView, LocalState, MailContent, MailFilter, MailLocator, MailPage, MailRow,
+    MailScope, ReceiveFolders, ReceiveSettings, SyncPlan, Wanted,
 };
 use crate::secrets::Sealed;
+use crate::verification::{self, Verification};
 use crate::{Error, Result};
 
 const SETTINGS_CONTEXT: &[u8] = b"freemail:receive-settings:1";
@@ -26,6 +27,13 @@ fn body_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
 fn content_context(account_id: i64, folder: &str, remote: &str, source: &str) -> Vec<u8> {
     let mut ctx = format!("mail-content-v2:{}:{source}:", source.len()).into_bytes();
     ctx.extend(body_context(account_id, folder, remote));
+    ctx
+}
+
+/// 识别结果的关联数据：和账号、文件夹、远端标识绑在一起，挪到别的邮件上解不开。
+fn verification_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
+    let mut ctx = b"mail-verification:1:".to_vec();
+    ctx.extend(body_context(account_id, folder, remote_id));
     ctx
 }
 
@@ -49,12 +57,30 @@ fn parse_kind(kind: &str) -> Result<FolderKind> {
     }
 }
 
-/// 邮件列表一行要取的列，顺序和 `mail_row` 对应。
-const MAIL_ROW_COLUMNS: &str =
-    "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients";
+/// 邮件列表一行要取的列，顺序和 `sealed_row` 对应。
+const MAIL_ROW_COLUMNS: &str = "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients,m.remote_id,m.verification";
 
-fn mail_row(r: &rusqlite::Row) -> rusqlite::Result<MailRow> {
-    Ok(MailRow {
+/// 一封还没识别过验证码的旧邮件，连同解开正文要用的东西。
+struct Unscanned {
+    id: i64,
+    account_id: i64,
+    folder: String,
+    remote_id: String,
+    sent: bool,
+    subject: String,
+    sealed: Sealed,
+    source: Option<String>,
+}
+
+/// 列表里的一行，识别结果还是密文。解开它要用到远端标识。
+struct SealedRow {
+    row: MailRow,
+    remote_id: String,
+    verification: Option<String>,
+}
+
+fn sealed_row(r: &rusqlite::Row) -> rusqlite::Result<SealedRow> {
+    let row = MailRow {
         id: r.get(0)?,
         account_id: r.get(1)?,
         email: r.get(2)?,
@@ -71,7 +97,10 @@ fn mail_row(r: &rusqlite::Row) -> rusqlite::Result<MailRow> {
         recipients: r
             .get::<_, Option<String>>(9)?
             .and_then(|json| serde_json::from_str(&json).ok()),
-    })
+        code: None,
+        link: None,
+    };
+    Ok(SealedRow { row, remote_id: r.get(10)?, verification: r.get(11)? })
 }
 
 // FK 可以防止删除后的写入；身份检查还防止另一个邮箱复用已删除账号的行号。
@@ -151,6 +180,17 @@ impl Store {
             .iter()
             .map(|m| serde_json::to_string(&m.recipients).map_err(|_| Error::Invalid("收件人格式不正确".into())))
             .collect::<Result<Vec<_>>>()?;
+        let verifications = messages
+            .iter()
+            .map(|m| {
+                // 自己发出去的邮件里没有要用的验证码
+                let found = match m.kind {
+                    FolderKind::Sent => Verification::default(),
+                    _ => verification::detect(&m.subject, &m.body, m.html.as_deref()),
+                };
+                self.seal_verification(account.id, &m.folder, &m.remote_id, &found)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         check_owner(&tx, account)?;
@@ -160,8 +200,8 @@ impl Store {
                 "DELETE FROM received_mail WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND source_key IS NOT ?4"
             )?;
             let mut statement = tx.prepare_cached(
-                "INSERT INTO received_mail(account_id,folder,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,kind,source_key,recipients)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13
+                "INSERT INTO received_mail(account_id,folder,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,kind,source_key,recipients,verification_kind,verification)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15
                  WHERE NOT EXISTS (SELECT 1 FROM local_mail_deletions
                      WHERE account_id=?1 AND source_key=?12 AND folder=?2 AND remote_id=?3)
                  ON CONFLICT(account_id,folder,remote_id) DO UPDATE SET subject=excluded.subject,
@@ -171,8 +211,11 @@ impl Store {
                       THEN received_mail.seen ELSE excluded.seen END,
                  body_nonce=excluded.body_nonce,
                  body_ciphertext=excluded.body_ciphertext,round=excluded.round,kind=excluded.kind,
-                 recipients=excluded.recipients")?;
-            for ((m, sealed), recipients) in messages.iter().zip(encrypted).zip(recipients) {
+                 recipients=excluded.recipients,
+                 verification_kind=excluded.verification_kind,verification=excluded.verification")?;
+            for (((m, sealed), recipients), (found, verification)) in
+                messages.iter().zip(encrypted).zip(recipients).zip(verifications)
+            {
                 replace_identity.execute(params![account.id, m.folder, m.remote_id, source])?;
                 statement.execute(params![
                     account.id,
@@ -188,11 +231,116 @@ impl Store {
                     m.kind.as_str(),
                     source,
                     recipients,
+                    found,
+                    verification,
                 ])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// 把识别结果变成要写进库里的两列：认出了哪几样（见升级脚本 0012），以及加密后的内容。
+    fn seal_verification(
+        &self,
+        account_id: i64,
+        folder: &str,
+        remote_id: &str,
+        found: &Verification,
+    ) -> Result<(i64, Option<String>)> {
+        let kind = i64::from(found.code.is_some()) | i64::from(found.link.is_some()) << 1;
+        if kind == 0 {
+            return Ok((0, None));
+        }
+        let plain = serde_json::to_vec(found).map_err(|_| Error::Crypto)?;
+        let sealed = self.cipher.seal(&verification_context(account_id, folder, remote_id), &plain)?;
+        Ok((kind, Some(sealed.to_text())))
+    }
+
+    /// 解开一行的识别结果。解不开时当作什么都没认出：列表不该因为一行坏数据打不开。
+    fn reveal(&self, sealed: SealedRow) -> MailRow {
+        let SealedRow { mut row, remote_id, verification } = sealed;
+        let found = verification
+            .as_deref()
+            .and_then(Sealed::from_text)
+            .and_then(|sealed| self.cipher.open(&verification_context(row.account_id, &row.folder, &remote_id), &sealed).ok())
+            .and_then(|plain| serde_json::from_slice::<Verification>(&plain).ok());
+        if let Some(found) = found {
+            row.code = found.code;
+            row.link = found.link;
+        }
+        row
+    }
+
+    /// 给升级前收下来的旧邮件补上识别结果，一次最多处理 `limit` 封，从新到旧。
+    /// 返回这次处理了几封；返回 0 说明已经全部补完。
+    pub(crate) fn scan_verifications(&self, limit: usize) -> Result<usize> {
+        let pending = self.unscanned_mail(limit)?;
+        // 解密和识别不占着数据库
+        let found = self.detect_unscanned(&pending)?;
+        self.record_scanned(&pending, found)?;
+        Ok(pending.len())
+    }
+
+    /// 还没识别过的邮件，从新到旧取最多 `limit` 封。
+    fn unscanned_mail(&self, limit: usize) -> Result<Vec<Unscanned>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare_cached(
+            "SELECT id,account_id,folder,remote_id,kind,subject,body_nonce,body_ciphertext,source_key
+             FROM received_mail WHERE verification_kind IS NULL ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            Ok(Unscanned {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                folder: r.get(2)?,
+                remote_id: r.get(3)?,
+                sent: r.get::<_, String>(4)? == "sent",
+                subject: r.get(5)?,
+                sealed: Sealed { nonce: r.get(6)?, ciphertext: r.get(7)? },
+                source: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 逐封解开正文、识别，给出要写回的两列。
+    fn detect_unscanned(&self, pending: &[Unscanned]) -> Result<Vec<(i64, Option<String>)>> {
+        pending
+            .iter()
+            .map(|p| {
+                let found = if p.sent {
+                    Verification::default()
+                } else {
+                    // 正文解不开的邮件也记成"没有"，否则每次启动都会重来
+                    self.open_content(p.account_id, &p.folder, &p.remote_id, &p.sealed, p.source.as_deref())
+                        .map(|content| verification::detect(&p.subject, &content.text, content.html.as_deref()))
+                        .unwrap_or_default()
+                };
+                self.seal_verification(p.account_id, &p.folder, &p.remote_id, &found)
+            })
+            .collect()
+    }
+
+    /// 把识别结果写回去。读出来之后又被重新收下来的邮件已经带着新的结果，不去动它。
+    fn record_scanned(&self, pending: &[Unscanned], found: Vec<(i64, Option<String>)>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "UPDATE received_mail SET verification_kind=?2,verification=?3 WHERE id=?1 AND verification_kind IS NULL",
+            )?;
+            for (p, (kind, sealed)) in pending.iter().zip(found) {
+                statement.execute(params![p.id, kind, sealed])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 目前最大的邮件编号；一封都没有时是 0。
+    pub fn last_mail_id(&self) -> Result<i64> {
+        Ok(self.conn().query_row("SELECT coalesce(max(id),0) FROM received_mail", [], |r| r.get(0))?)
     }
 
     // 只有成功遍历本次指定的每个远端文件夹后才对账；限流、断线或退出均保留未遍历的旧邮件。
@@ -233,11 +381,23 @@ impl Store {
         offset: usize,
         limit: usize,
     ) -> Result<MailPage> {
+        self.mail_search(scope, folder, &MailFilter { recipient, ..MailFilter::default() }, offset, limit)
+    }
+
+    /// 按范围、文件夹和附加条件查邮件，从新到旧。
+    pub fn mail_search(
+        &self,
+        scope: &MailScope,
+        folder: FolderView,
+        filter: &MailFilter,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MailPage> {
         if !(1..=200).contains(&limit) {
             return Err(Error::Invalid("每页可查看 1 到 200 封邮件".into()));
         }
         // WHERE 片段完全由枚举确定；账号集合通过参数一次性传递，不受 IN 占位符数量限制。
-        let (filter, arg): (&str, Option<String>) = match scope {
+        let (scope_filter, arg): (&str, Option<String>) = match scope {
             MailScope::All => ("?1 IS NULL", None),
             MailScope::Accounts { ids } => (
                 "m.account_id IN (SELECT value FROM json_each(?1))",
@@ -254,41 +414,69 @@ impl Store {
             FolderView::Junk => "m.kind='junk'",
             FolderView::Sent => "m.kind='sent'",
         };
-        // 空白当作没有给出收件地址
-        let recipient = recipient
-            .map(|address| address.trim().to_lowercase())
-            .filter(|address| !address.is_empty());
+        // 空白当作没有给出这个条件
+        fn given(text: Option<&str>) -> Option<&str> {
+            text.map(str::trim).filter(|text| !text.is_empty())
+        }
+        let recipient = given(filter.recipient).map(str::to_lowercase);
         let recipient_filter = match recipient {
             Some(_) => "m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?2)",
             None => "?2 IS NULL",
         };
+        // 数据库自带的 lower 只管英文字母，要找的文字也只把英文字母转成小写，两边才对得上
+        let sender = given(filter.sender).map(str::to_ascii_lowercase);
+        let subject = given(filter.subject).map(str::to_ascii_lowercase);
+        let has = filter.has.map(|wanted| match wanted {
+            Wanted::Code => 1,
+            Wanted::Link => 2,
+        });
         let base = format!(
-            " FROM received_mail m JOIN accounts a ON a.id=m.account_id WHERE {filter} AND {kind_filter} AND {recipient_filter}"
+            " FROM received_mail m JOIN accounts a ON a.id=m.account_id WHERE {scope_filter} AND {kind_filter} AND {recipient_filter}
+              AND (?3 IS NULL OR instr(lower(m.sender), ?3) > 0)
+              AND (?4 IS NULL OR instr(lower(m.subject), ?4) > 0)
+              AND (?5 IS NULL OR m.received_at > ?5)
+              AND (?6 IS NULL OR m.id > ?6)
+              AND (?7 IS NULL OR (m.verification_kind & ?7) <> 0)"
         );
-        let conn = self.conn();
-        let total: u32 = conn.query_row(
-            &format!("SELECT count(*){base}"),
-            params![arg, recipient],
-            |r| r.get(0),
-        )?;
-        let sql = format!("SELECT {MAIL_ROW_COLUMNS}{base}
-                           ORDER BY m.received_at DESC,m.id DESC LIMIT ?3 OFFSET ?4");
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(
-            params![arg, recipient, limit as i64, i64::try_from(offset).unwrap_or(i64::MAX)],
-            mail_row,
-        )?;
-        Ok(MailPage {
-            total: total as usize,
-            items: rows.collect::<rusqlite::Result<_>>()?,
-        })
+        let sealed: Vec<SealedRow>;
+        let total: u32;
+        {
+            let conn = self.conn();
+            total = conn.query_row(
+                &format!("SELECT count(*){base}"),
+                params![arg, recipient, sender, subject, filter.after, filter.newer_than, has],
+                |r| r.get(0),
+            )?;
+            let sql = format!(
+                "SELECT {MAIL_ROW_COLUMNS}{base}
+                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?8 OFFSET ?9"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            sealed = stmt
+                .query_map(
+                    params![
+                        arg,
+                        recipient,
+                        sender,
+                        subject,
+                        filter.after,
+                        filter.newer_than,
+                        has,
+                        limit as i64,
+                        i64::try_from(offset).unwrap_or(i64::MAX)
+                    ],
+                    sealed_row,
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(MailPage { total: total as usize, items: sealed.into_iter().map(|row| self.reveal(row)).collect() })
     }
 
     /// 按编号取一封邮件的列表信息，但只在它属于 `account_id` 时才给。
     /// 给出 `recipient` 时还要求这封邮件是寄给这个地址的。
     pub fn mail_row_for(&self, account_id: i64, recipient: Option<&str>, id: i64) -> Result<Option<MailRow>> {
         let recipient = recipient.map(|address| address.trim().to_lowercase());
-        Ok(self
+        let sealed = self
             .conn()
             .query_row(
                 &format!(
@@ -297,9 +485,10 @@ impl Store {
                        AND (?3 IS NULL OR m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?3))"
                 ),
                 params![id, account_id, recipient],
-                mail_row,
+                sealed_row,
             )
-            .optional()?)
+            .optional()?;
+        Ok(sealed.map(|row| self.reveal(row)))
     }
 
     pub fn mail_body(&self, id: i64) -> Result<String> {
@@ -311,10 +500,22 @@ impl Store {
             "SELECT account_id, folder, remote_id, body_nonce, body_ciphertext, source_key FROM received_mail WHERE id=?1",
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,Sealed { nonce:r.get(3)?,ciphertext:r.get(4)? },r.get(5)?))
         ).optional()?.ok_or(Error::NotFound)?;
+        self.open_content(aid, &folder, &remote, &sealed, source.as_deref())
+    }
+
+    /// 解开一封邮件的正文。`source` 为空的是很早的版本存下的纯文本。
+    fn open_content(
+        &self,
+        aid: i64,
+        folder: &str,
+        remote: &str,
+        sealed: &Sealed,
+        source: Option<&str>,
+    ) -> Result<MailContent> {
         if let Some(source) = source {
             let payload = self
                 .cipher
-                .open(&content_context(aid, &folder, &remote, &source), &sealed)?;
+                .open(&content_context(aid, folder, remote, source), sealed)?;
             // v7 最初的三项密文依然可离线读取，新增图片项缺省为空。
             #[derive(serde::Deserialize)]
             struct Contents(
@@ -335,7 +536,7 @@ impl Store {
         } else {
             let bytes = self
                 .cipher
-                .open(&body_context(aid, &folder, &remote), &sealed)?;
+                .open(&body_context(aid, folder, remote), sealed)?;
             let text = String::from_utf8(bytes).map_err(|_| Error::Crypto)?;
             Ok(MailContent {
                 text,
@@ -1410,6 +1611,259 @@ mod tests {
         let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
         assert_eq!(by_alias(&store)?, 1);
         drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    // ---------- 验证码与验证链接 ----------
+
+    /// 一封带验证码和验证链接的邮件。验证码只写在正文里，主题里没有。
+    fn code_mail(uid: &str, stamp: i64, code: &str) -> FetchedMail {
+        FetchedMail {
+            subject: "请验证你的邮箱".into(),
+            sender: "Example 账号 <no-reply@example.test>".into(),
+            body: format!("你的验证码是 {code}，10 分钟内有效。"),
+            html: Some(format!(
+                r#"<p>你的验证码是 <b>{code}</b></p><a href="https://example.test/verify?t=tok-{uid}">验证邮箱</a>"#
+            )),
+            ..message(FolderKind::Inbox, uid, stamp)
+        }
+    }
+
+    fn kinds(db: &Store) -> Vec<(String, Option<i64>)> {
+        let conn = db.conn();
+        let mut statement =
+            conn.prepare("SELECT remote_id, verification_kind FROM received_mail ORDER BY remote_id").unwrap();
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn 收信时认出验证码和验证链接而且不明文落盘() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-code-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let keys = MemoryKeyStore::default();
+        let db = Store::open(&dir.join("test.db"), Cipher::load_or_create(&keys)?)?;
+        let a = add(&db, "a@example.test");
+        let link_only = FetchedMail {
+            subject: "欢迎".into(),
+            body: "点击下面的按钮完成注册".into(),
+            html: Some(r#"<a href="https://example.test/activate?k=only-link">激活账号</a>"#.into()),
+            ..message(FolderKind::Inbox, "link", 2)
+        };
+        // 自己发出去的邮件不识别
+        let sent = FetchedMail { folder: "sent".into(), kind: FolderKind::Sent, ..code_mail("sent", 4, "771204") };
+        db.save_mail_page(&a, "r", "fixture", &[code_mail("both", 3, "482913"), link_only, message(FolderKind::Inbox, "none", 1)])?;
+        db.save_mail_page(&a, "s", "fixture", &[sent])?;
+
+        let rows = db.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items;
+        let found: Vec<_> = rows.iter().map(|r| (r.subject.as_str(), r.code.as_deref(), r.link.as_deref())).collect();
+        assert_eq!(
+            found,
+            [
+                ("请验证你的邮箱", Some("482913"), Some("https://example.test/verify?t=tok-both")),
+                ("欢迎", None, Some("https://example.test/activate?k=only-link")),
+                ("none", None, None),
+            ]
+        );
+        let sent_row = &db.mail_list(&MailScope::All, FolderView::Sent, 0, 10)?.items[0];
+        assert_eq!((sent_row.code.as_deref(), sent_row.link.as_deref()), (None, None));
+        assert_eq!(
+            kinds(&db),
+            [("both".into(), Some(3)), ("link".into(), Some(2)), ("none".into(), Some(0)), ("sent".into(), Some(0))]
+        );
+        // 单独取一行时也带着
+        let row = db.mail_row_for(a.id, None, rows[0].id)?.unwrap();
+        assert_eq!(row.code.as_deref(), Some("482913"));
+
+        // 重新收下来内容变了：识别结果跟着变，没有了就清掉
+        let changed = FetchedMail { remote_id: "both".into(), ..message(FolderKind::Inbox, "x", 3) };
+        db.save_mail_page(&a, "r2", "fixture", &[code_mail("link", 2, "900155"), changed])?;
+        let rows = db.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items;
+        let codes: Vec<_> = rows.iter().map(|r| (r.received_at, r.code.as_deref())).collect();
+        assert_eq!(codes, [(3, None), (2, Some("900155")), (1, None)]);
+        let raw: Option<String> =
+            db.conn().query_row("SELECT verification FROM received_mail WHERE remote_id='both'", [], |r| r.get(0))?;
+        assert_eq!(raw, None);
+
+        // 把一封邮件的密文挪到另一封上解不开，当作什么都没认出；列表照常打开
+        db.conn().execute(
+            "UPDATE received_mail SET verification=(SELECT verification FROM received_mail WHERE remote_id='link') WHERE remote_id='none'",
+            [],
+        )?;
+        let rows = db.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items;
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[2].code.as_deref(), rows[2].link.as_deref()), (None, None));
+        db.conn().execute("UPDATE received_mail SET verification='不是密文' WHERE remote_id='none'", [])?;
+        assert_eq!(db.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items[2].code, None);
+        drop(db);
+
+        for entry in std::fs::read_dir(&dir)? {
+            let raw = std::fs::read(entry?.path())?;
+            for s in ["482913", "900155", "771204", "tok-both", "only-link"] {
+                assert!(!raw.windows(s.len()).any(|v| v == s.as_bytes()), "{s} 明文出现在数据库文件里");
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn 按识别结果发件人主题时间和编号筛选() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        let link_only = FetchedMail {
+            subject: "Welcome to Example".into(),
+            sender: "Team <hello@other.test>".into(),
+            body: "Confirm your address".into(),
+            html: Some(r#"<a href="https://other.test/confirm?k=1">Confirm email</a>"#.into()),
+            ..message(FolderKind::Inbox, "link", 30)
+        };
+        db.save_mail_page(&a, "r", "fixture", &[code_mail("c1", 10, "111222"), message(FolderKind::Inbox, "plain", 20), link_only])?;
+        let floor = db.last_mail_id()?;
+        db.save_mail_page(&a, "r", "fixture", &[code_mail("c2", 40, "333444")])?;
+        db.save_mail_page(&b, "r", "fixture", &[code_mail("c3", 50, "555666")])?;
+
+        let only_a = MailScope::Accounts { ids: vec![a.id] };
+        let search = |filter: MailFilter| -> Result<Vec<String>> {
+            Ok(db.mail_search(&only_a, FolderView::All, &filter, 0, 10)?.items.into_iter().map(|r| r.subject + "@" + &r.received_at.to_string()).collect())
+        };
+        let code = "请验证你的邮箱";
+        assert_eq!(search(MailFilter::default())?.len(), 4);
+        assert_eq!(search(MailFilter { has: Some(Wanted::Code), ..Default::default() })?, [format!("{code}@40"), format!("{code}@10")]);
+        // 两样都有的邮件，要验证码或要链接时都算
+        assert_eq!(
+            search(MailFilter { has: Some(Wanted::Link), ..Default::default() })?,
+            [format!("{code}@40"), "Welcome to Example@30".into(), format!("{code}@10")]
+        );
+        // 发件人和主题：包含即可，英文字母不分大小写，前后空白不算，空白等于没填
+        assert_eq!(search(MailFilter { sender: Some(" OTHER.test "), ..Default::default() })?, ["Welcome to Example@30"]);
+        assert_eq!(search(MailFilter { sender: Some("example 账号"), ..Default::default() })?.len(), 2);
+        assert_eq!(search(MailFilter { subject: Some("welcome TO"), ..Default::default() })?, ["Welcome to Example@30"]);
+        assert_eq!(search(MailFilter { subject: Some("验证"), has: Some(Wanted::Code), ..Default::default() })?.len(), 2);
+        assert_eq!(search(MailFilter { subject: Some("  "), sender: Some(""), ..Default::default() })?.len(), 4);
+        // 通配符没有特殊含义
+        assert_eq!(search(MailFilter { subject: Some("%"), ..Default::default() })?.len(), 0);
+        assert_eq!(search(MailFilter { subject: Some("_"), ..Default::default() })?.len(), 0);
+        // 时间是"晚于"，不含等于
+        assert_eq!(search(MailFilter { after: Some(30), ..Default::default() })?, [format!("{code}@40")]);
+        assert_eq!(search(MailFilter { after: Some(29), has: Some(Wanted::Code), ..Default::default() })?, [format!("{code}@40")]);
+        // 编号大于某个时刻的最大编号，就是之后才入库的
+        assert_eq!(search(MailFilter { newer_than: Some(floor), ..Default::default() })?, [format!("{code}@40")]);
+        assert_eq!(search(MailFilter { newer_than: Some(db.last_mail_id()?), ..Default::default() })?.len(), 0);
+        // 总数跟着条件走，范围照旧隔离
+        let page = db.mail_search(&MailScope::All, FolderView::All, &MailFilter { has: Some(Wanted::Code), ..Default::default() }, 0, 1)?;
+        assert_eq!((page.total, page.items.len(), page.items[0].code.as_deref()), (3, 1, Some("555666")));
+        assert_eq!(memory_store().last_mail_id()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn 从第十一版升级后旧邮件分批补上识别结果() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-v11-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.db");
+        let keys = MemoryKeyStore::default();
+        let cipher = Cipher::load_or_create(&keys)?;
+        {
+            let mut old = Connection::open(&path)?;
+            old.pragma_update(None, "foreign_keys", true)?;
+            crate::store::migrate(&mut old, &crate::store::MIGRATIONS[..11])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,created_at,updated_at) VALUES(1,'old@example.test','microsoft','oauth2','ok',1,1)", [])?;
+            let insert = |remote: &str, kind: &str, subject: &str, stamp: i64, sealed: &Sealed, source: Option<&str>| {
+                old.execute(
+                    "INSERT INTO received_mail(account_id,folder,kind,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,source_key)
+                     VALUES(1,?1,?1,?2,?3,'s@example.test',?4,0,?5,?6,'r',?7)",
+                    params![kind, remote, subject, stamp, sealed.nonce, sealed.ciphertext, source],
+                )
+            };
+            let content = |kind: &str, remote: &str, text: &str, html: Option<&str>| {
+                cipher.seal(
+                    &content_context(1, kind, remote, "fixture"),
+                    &serde_json::to_vec(&(text, html, true, Vec::<crate::receive::InlineImage>::new())).unwrap(),
+                )
+            };
+            insert("code", "inbox", "登录验证", 1, &content("inbox", "code", "验证码：604815，请勿告诉他人。", None)?, Some("fixture"))?;
+            insert(
+                "link",
+                "junk",
+                "Confirm",
+                2,
+                &content("junk", "link", "", Some(r#"<a href="https://example.test/confirm?k=v11">Confirm your email</a>"#))?,
+                Some("fixture"),
+            )?;
+            insert("plain", "inbox", "周报", 3, &content("inbox", "plain", "本周没有新的事项。", None)?, Some("fixture"))?;
+            insert("sent", "sent", "转发", 4, &content("sent", "sent", "验证码：990077", None)?, Some("fixture"))?;
+            // 很早的版本只存了纯文本，没有来源标识
+            insert("legacy", "inbox", "Your code", 5, &cipher.seal(&body_context(1, "inbox", "legacy"), "Your verification code is 250931.".as_bytes())?, None)?;
+            // 正文解不开的坏数据
+            insert("broken", "inbox", "验证码", 6, &content("inbox", "other", "验证码：123123", None)?, Some("fixture"))?;
+        }
+
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        let version: i64 = store.conn().pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version as usize, crate::store::MIGRATIONS.len());
+        // 升级后旧邮件都在，只是还没识别
+        assert!(kinds(&store).iter().all(|(_, kind)| kind.is_none()));
+        type Found = (String, Option<String>, Option<String>);
+        let codes = |store: &Store| -> Result<Vec<Found>> {
+            let mut rows = store.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items;
+            rows.extend(store.mail_list(&MailScope::All, FolderView::Sent, 0, 10)?.items);
+            Ok(rows.into_iter().map(|r| (r.subject, r.code, r.link)).collect())
+        };
+        assert!(codes(&store)?.iter().all(|(_, code, link)| code.is_none() && link.is_none()));
+        let by_code = MailFilter { has: Some(Wanted::Code), ..Default::default() };
+        assert_eq!(store.mail_search(&MailScope::All, FolderView::All, &by_code, 0, 10)?.total, 0);
+
+        // 分批补，从新到旧
+        assert_eq!(store.scan_verifications(2)?, 2);
+        assert_eq!(kinds(&store).iter().filter(|(_, kind)| kind.is_some()).map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["broken", "legacy"]);
+        // 下一批读出来、算好了，还没写回的时候，其中一封被重新收了下来（内容也变了）：
+        // 写回时不能拿按旧正文算的结果把新结果盖掉
+        let pending = store.unscanned_mail(2)?;
+        assert_eq!(pending.iter().map(|p| p.remote_id.as_str()).collect::<Vec<_>>(), ["sent", "plain"]);
+        let found = store.detect_unscanned(&pending)?;
+        let account = store.get_account(1)?;
+        let fresh = FetchedMail { folder: "inbox".into(), remote_id: "plain".into(), ..code_mail("x", 3, "318642") };
+        store.save_mail_page(&account, "r2", "fixture", &[fresh])?;
+        store.record_scanned(&pending, found)?;
+        assert_eq!(kinds(&store).iter().find(|(id, _)| id == "plain").unwrap().1, Some(3), "重新收下来的结果应当保留");
+        assert_eq!(store.scan_verifications(2)?, 2);
+        assert_eq!(store.scan_verifications(2)?, 0);
+        assert_eq!(
+            kinds(&store),
+            [
+                ("broken".into(), Some(0)),
+                ("code".into(), Some(1)),
+                ("legacy".into(), Some(1)),
+                ("link".into(), Some(2)),
+                ("plain".into(), Some(3)),
+                ("sent".into(), Some(0)),
+            ]
+        );
+        let expected = [
+            ("验证码".to_string(), None, None),
+            ("Your code".into(), Some("250931".to_string()), None),
+            ("请验证你的邮箱".into(), Some("318642".into()), Some("https://example.test/verify?t=tok-x".to_string())),
+            ("Confirm".into(), None, Some("https://example.test/confirm?k=v11".into())),
+            ("登录验证".into(), Some("604815".into()), None),
+            ("转发".into(), None, None),
+        ];
+        assert_eq!(codes(&store)?, expected);
+        assert_eq!(store.mail_search(&MailScope::All, FolderView::All, &by_code, 0, 10)?.total, 3);
+        drop(store);
+
+        // 重启后结果还在，也不再重复补
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        assert_eq!(store.scan_verifications(50)?, 0);
+        assert_eq!(codes(&store)?, expected);
+        drop(store);
+        for entry in std::fs::read_dir(&dir)? {
+            let raw = std::fs::read(entry?.path())?;
+            for s in ["604815", "250931", "318642", "confirm?k=v11"] {
+                assert!(!raw.windows(s.len()).any(|v| v == s.as_bytes()), "{s} 明文出现在数据库文件里");
+            }
+        }
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -55,7 +55,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
               if (serverPurged.has(m.id) || locallyHidden.has(m.id)) continue;
               current.messages++;
               if (rows.has(m.id)) continue;
-              rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true });
+              rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true, code: null, link: null });
               bodies.set(m.id, { text: m.body, html: null, complete: true, legacy: false });
             }
             const aliases = getAliases(a.id);
@@ -74,8 +74,22 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
                 ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
                 : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
               if (known) { rows.set(id, { ...known, recipients }); continue; }
+              const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 } as const;
+              // 来信里每六封有一封带验证码（其中一半还带验证链接），另有少数只带验证链接；真实程序里这些是后端收信时认出来的
+              const verification = folders === "sent" ? null : i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
+              if (verification) {
+                const code = verification === "code" ? String(100000 + (id * 7919) % 900000) : null;
+                const link = verification === "link" || i % 12 === 2 ? `https://example.invalid/verify?t=demo${id}` : null;
+                const subject = (code ? "你的登录验证码" : "请确认你的邮箱地址") + " · " + (i + 1);
+                rows.set(id, { ...base, sender: "Example 账号 <no-reply@example.invalid>", subject, code, link });
+                const text = [subject, "", code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "点击下面的链接完成邮箱验证。", ...(link ? [link] : [])].join("\n");
+                const html = `<!doctype html><html><body><p>${code ? `你的验证码是 <strong style="font-size:20px;letter-spacing:2px">${code}</strong>，10 分钟内有效。` : "点击下面的按钮完成邮箱验证。"}</p>${link ? `<p><a href="${link}">验证邮箱地址</a></p>` : ""}</body></html>`;
+                bodies.set(id, { text, html, complete: true, legacy: false });
+                if (i % 3 !== 0) a.unread++;
+                continue;
+              }
               const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
-              rows.set(id, { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", sender: "示例通讯 <news@example.invalid>", recipients, subject, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 });
+              rows.set(id, { ...base, sender: "示例通讯 <news@example.invalid>", subject, code: null, link: null });
               const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
               const html = i % 4 === 3 ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记"></body></html>`;
               bodies.set(id, { text, html, complete: true, legacy: false });

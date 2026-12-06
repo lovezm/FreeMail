@@ -225,6 +225,34 @@ pub struct MailRow {
     pub recipients: Option<Vec<Recipient>>,
     pub received_at: i64,
     pub seen: bool,
+    /// 从这封邮件里认出的验证码；没有认出时为空。
+    pub code: Option<String>,
+    /// 从这封邮件里认出的验证链接。
+    pub link: Option<String>,
+}
+
+/// 只要认出了哪一样的邮件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    Code,
+    Link,
+}
+
+/// 查邮件列表时的附加条件；都不填就是不筛选。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MailFilter<'a> {
+    /// 邮件头里有这个收件地址（收件人、抄送或投递地址，不分大小写）。旧缓存不知道收件人，不会被选中。
+    pub recipient: Option<&'a str>,
+    /// 发件人里有这段文字（英文字母不分大小写）
+    pub sender: Option<&'a str>,
+    /// 主题里有这段文字（英文字母不分大小写）
+    pub subject: Option<&'a str>,
+    /// 邮件时间晚于这个毫秒时间戳
+    pub after: Option<i64>,
+    /// 邮件编号大于它。编号按入库先后递增、不复用，所以这就是"某个时刻以后才收下来的"
+    pub newer_than: Option<i64>,
+    /// 只要认出了验证码（或验证链接）的
+    pub has: Option<Wanted>,
 }
 
 #[derive(Debug, Serialize)]

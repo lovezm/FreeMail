@@ -34,9 +34,10 @@ use crate::state::{AppState, EVENT_ACCOUNTS_CHANGED};
 const MAX_CONNECTIONS: usize = 64;
 /// 连上之后这么久还没把请求头发完，就断开。
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// 一个连接从连上到应答发完最多占这么久。先收取再返回的请求最多等 20 秒，这里留足余量；
+/// 一个连接从连上到应答发完最多占这么久。带 `wait` 的请求最多等 60 秒新邮件，
+/// 带 `refresh=1` 的还要先等最多 20 秒的收取，这里留足余量；
 /// 没有它的话，收了大应答却不读的客户端能一直占着名额。
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(100);
 /// 停止监听时，给正在处理的请求留的收尾时间。保存设置要等它，所以不能长。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -347,10 +348,14 @@ mod tests {
     }
 
     impl Fixture {
+        /// 一个密码登录的账号，邮局指向本机一个没人监听的端口：收取会立刻失败，不出本机。
         fn new() -> Self {
+            Self::with_mail_port(1)
+        }
+
+        fn with_mail_port(mail_port: u16) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let state = AppState::open(dir.path(), "freemail-local-api-test").unwrap();
-            // 一个密码登录的账号，邮局指向本机一个没人监听的端口：收取会立刻失败，不出本机
             state
                 .core
                 .save_server(&MailServerInput {
@@ -358,7 +363,7 @@ mod tests {
                     id: None,
                     name: "测试邮局".into(),
                     host: "127.0.0.1".into(),
-                    port: 1,
+                    port: mail_port,
                     security: ImapSecurity::Tls,
                     accept_invalid_certs: false,
                     domains: vec!["api.test".into()],
@@ -524,6 +529,49 @@ mod tests {
         assert!(reply.body["refresh"]["error"].as_str().is_some_and(|e| !e.is_empty()));
         assert_eq!(reply.body["mail"], serde_json::Value::Null);
         assert_eq!(f.changed.load(Ordering::SeqCst), 1, "收取结束后应通知界面刷新");
+
+        // 等新邮件：没带 refresh 也会自己去收取，收取失败时不干等，立刻返回并说明原因。
+        // 换一个文件夹来等：收件箱刚才那次失败还记着，再问只会拿到那次的结果，走不到这里的收取。
+        let started = std::time::Instant::now();
+        let token = mailbox_token(KEY, EMAIL);
+        let code = get(port, &format!("/api/code?email={EMAIL}&folder=sent&wait=30&token={token}")).await;
+        assert_eq!(code.status, 200);
+        assert_eq!((&code.body["code"], &code.body["link"], &code.body["mail"]), (&serde_json::Value::Null, &serde_json::Value::Null, &serde_json::Value::Null));
+        assert_eq!(code.body["refresh"]["status"], "failed", "{}", code.body);
+        assert!(started.elapsed() < Duration::from_secs(10), "收取失败后不应继续等");
+        assert_eq!(f.changed.load(Ordering::SeqCst), 2, "等待期间确实又收取了一次");
+    }
+
+    #[tokio::test]
+    async fn 有请求在等新邮件时停止服务不会被拖住() {
+        // 邮局接了连接却一直不说话：收取迟迟不结束，请求就一直等着
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mail_port = silent.local_addr().unwrap().port();
+        let holding = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let f = Fixture::with_mail_port(mail_port);
+        let port = free_port().await;
+        assert!(f.apply(true, port, LocalApiAuth::Token).await.running);
+
+        let mut waiting = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("GET /api/code?email={EMAIL}&wait=30&token={KEY} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        waiting.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let early = tokio::time::timeout(Duration::from_millis(1500), waiting.read_to_end(&mut raw)).await;
+        assert!(early.is_err(), "请求应当还在等新邮件：{}", String::from_utf8_lossy(&raw));
+
+        let started = std::time::Instant::now();
+        assert_eq!(f.apply(false, port, LocalApiAuth::Token).await, LocalApiStatus::default());
+        assert!(started.elapsed() < DRAIN_TIMEOUT + Duration::from_secs(3), "停止监听被等待中的请求拖住了：{:?}", started.elapsed());
+        // 等着的那个连接被关掉，端口放开
+        let closed = tokio::time::timeout(Duration::from_secs(5), waiting.read_to_end(&mut raw)).await;
+        assert!(closed.is_ok(), "停止之后连接应当被关闭");
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        holding.abort();
     }
 
     #[tokio::test]

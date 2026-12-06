@@ -20,6 +20,7 @@ import { errorMessage } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
 import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
+import { RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
 import { useJobStatus, useMailScope, useMarkSeen, useReader, useStartReceive } from "./useMailbox";
 
@@ -264,7 +265,7 @@ function MailList({ scope, folder, recipient, members, pending }: { scope: MailS
           <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
           <span title={row.folder} className="block truncate text-[11px] text-faint">{via && <><span data-mail-alias className="text-primary/80">{t("mail.viaAlias", { address: via })}</span> · </>}{row.email} · {t("mail.folder." + row.kind)}</span>
         </span>
-      </button></li>;
+      </button><RowVerification row={row} /></li>;
     })}
   </ul></ContextMenuTrigger>
     <ContextMenuContent onCloseAutoFocus={(e) => {

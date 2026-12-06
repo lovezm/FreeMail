@@ -14,7 +14,7 @@ use crate::model::{
     Account, AccountState, AccountUpdate, AuthKind, Channel, Group, ImapSecurity, MailServer,
     MailServerInput, NewAccount, Provider, SecretKind, SmtpEndpoint, clean_server_host, now_ms,
 };
-use crate::secrets::{Cipher, Sealed, hex, unhex};
+use crate::secrets::{Cipher, Sealed};
 
 /// 按顺序执行的结构脚本。已经随程序发出去的脚本不能再改，只能在末尾追加新的。
 const MIGRATIONS: &[Migration] = &[
@@ -29,6 +29,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0009_refresh_history.sql")),
     Migration::Schema(include_str!("../migrations/0010_pending_seen.sql")),
     Migration::Schema(include_str!("../migrations/0011_mail_recipients.sql")),
+    Migration::Schema(include_str!("../migrations/0012_mail_verification.sql")),
 ];
 
 enum Migration {
@@ -822,10 +823,7 @@ impl Store {
         let Some(text) = self.get_setting(key)? else {
             return Ok(None);
         };
-        let sealed = text
-            .split_once('.')
-            .and_then(|(nonce, ciphertext)| Some(Sealed { nonce: unhex(nonce)?, ciphertext: unhex(ciphertext)? }))
-            .ok_or(Error::Crypto)?;
+        let sealed = Sealed::from_text(&text).ok_or(Error::Crypto)?;
         let plain = self.cipher.open(&sealed_setting_context(key), &sealed)?;
         serde_json::from_slice(&plain).map(Some).map_err(|_| Error::Crypto)
     }
@@ -835,7 +833,7 @@ impl Store {
     pub(crate) fn save_sealed_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> Result<()> {
         let plain = serde_json::to_vec(value).map_err(|_| Error::Invalid("设置内容无法保存".into()))?;
         let sealed = self.cipher.seal(&sealed_setting_context(key), &plain)?;
-        self.set_setting(key, &format!("{}.{}", hex(&sealed.nonce), hex(&sealed.ciphertext)))
+        self.set_setting(key, &sealed.to_text())
     }
 
     /// 这项设置还没有时才保存，返回库里最终的那一份：几处同时初始化时，大家拿到的是同一份。
@@ -847,7 +845,7 @@ impl Store {
         let sealed = self.cipher.seal(&sealed_setting_context(key), &plain)?;
         self.conn().execute(
             "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
-            params![key, format!("{}.{}", hex(&sealed.nonce), hex(&sealed.ciphertext))],
+            params![key, sealed.to_text()],
         )?;
         self.sealed_setting(key)?.ok_or(Error::NotFound)
     }

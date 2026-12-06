@@ -39,6 +39,8 @@ pub fn run() {
             if !unprobed.is_empty() {
                 start_probe_job(app.handle().clone(), state.clone(), unprobed);
             }
+            // 升级前收下来的旧邮件还没识别过验证码，在后台补上
+            receive::backfill_verifications(app.handle().clone(), state.clone());
             // 本地 API 服务：设置里开着就开始监听。端口被占用之类的问题只记在状态里，不影响启动
             local_api::start(app.handle(), state);
             Ok(())

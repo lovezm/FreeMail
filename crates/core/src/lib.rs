@@ -18,5 +18,6 @@ pub mod secrets;
 pub mod service;
 pub mod smtp;
 pub mod store;
+pub mod verification;
 
 pub use error::{Error, Result};

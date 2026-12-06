@@ -2,7 +2,7 @@
 
 # Local API service
 
-When enabled, scripts on this computer or on the same network can read the mail FreeMail has already fetched with a single GET request: all they pass is the mailbox address. It is meant for automation, such as picking up verification codes or feeding mail into your own tools. [Back to the user guide](../README.en.md)
+When enabled, scripts on this computer or on the same network can read the mail FreeMail has already fetched with a single GET request: all they pass is the mailbox address. It is meant for automation, such as picking up verification codes or feeding mail into your own tools. FreeMail recognizes verification codes and verification links on its own and the API returns them directly, so a script does not have to parse message bodies; a request can also wait until new mail arrives before it answers. [Back to the user guide](../README.en.md)
 
 - Read-only: the API cannot send or delete mail and never changes read status.
 - Off by default. It listens on `0.0.0.0:18765` and requires a token unless you change that.
@@ -91,21 +91,28 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `/api/mails?email=` | Message list, without bodies |
 | `/api/mails/latest?email=` | The newest message, with its body |
 | `/api/mail?email=&id=` | One specific message, with its body |
+| `/api/code?email=` | The verification code from the newest message that has one |
+| `/api/link?email=` | The verification link from the newest message that has one |
 | `/api/accounts` | The mailbox list. Accepts only the access key itself |
 
 ### Parameters
 
 | Parameter | Used by | Meaning |
 | --- | --- | --- |
-| `email` | The three mail endpoints; required | A mailbox address, or a linked Hide My Email address. Case-insensitive. A plus sign in the address may be written as `+` or `%2B`. |
+| `email` | Every mail endpoint; required | A mailbox address, or a linked Hide My Email address. Case-insensitive. A plus sign in the address may be written as `+` or `%2B`. |
 | `token` | Required when authentication is on | The access key, or this mailbox's token |
-| `folder` | List, latest | `all` (default: Inbox plus Junk), `inbox`, `junk`, or `sent` |
+| `folder` | All but "one specific message" | `all` (default: Inbox plus Junk), `inbox`, `junk`, or `sent` |
 | `limit` | List | Messages per page, 1 to 100, default 20 |
 | `offset` | List | How many messages to skip, default 0 |
-| `refresh` | List, latest | `1` fetches new mail from the mail server before answering; see below |
+| `refresh` | All but "one specific message" | `1` fetches new mail from the mail server before answering; see below |
 | `id` | One specific message; required | The message number, taken from `id` in a list |
+| `from` | All but "one specific message" | Only messages whose sender contains this text (name or address; ASCII letters are case-insensitive) |
+| `subject` | All but "one specific message" | Only messages whose subject contains this text |
+| `since` | All but "one specific message" | Only messages dated after it; a message dated exactly at it does not count. A millisecond timestamp; seconds are accepted too |
+| `has` | List, latest | `code` keeps only messages with a recognized verification code, `link` only those with a verification link |
+| `wait` | Latest, code, link | How many seconds to wait when nothing matches, 0 to 60, where `0` means no waiting; see "Waiting for new mail" |
 
-Messages are ordered newest first.
+Messages are ordered newest first. Filters can be combined; a message must satisfy all of them.
 
 ### Message list
 
@@ -133,7 +140,9 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=TOKE
       "cc": [],
       "date": "2026-12-06T02:20:00Z",
       "timestamp": 1796523600000,
-      "seen": false
+      "seen": false,
+      "code": "482913",
+      "link": null
     }
   ]
 }
@@ -146,8 +155,10 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=TOKE
 | `folder` | `inbox`, `junk`, or `sent` |
 | `from`, `fromAddress` | The sender as written, and the address inside it |
 | `to`, `cc` | Recipients. Both are `null` for messages cached before the upgrade whose recipients have not been filled in yet |
-| `date`, `timestamp` | Message time as ISO 8601 in UTC, and as a millisecond timestamp. `date` is `null` when the message has no usable time |
+| `date`, `timestamp` | Message time, meaning when the mail server received the message, to the second: as ISO 8601 in UTC, and as a millisecond timestamp. `date` is `null` when the message has no usable time |
 | `seen` | Whether the message is read |
+| `code` | The verification code recognized in this message, or `null`. See "Verification codes and links" |
+| `link` | The verification link recognized in this message, or `null` |
 
 ### Latest message and one specific message
 
@@ -174,10 +185,79 @@ The API reads what FreeMail has already fetched. With `refresh=1` it first runs 
 | `done` | The fetch finished; the answer is up to date |
 | `recent` | This mailbox was fetched within the last 10 seconds, so it was not fetched again |
 | `timeout` | The fetch was still running after 20 seconds. The answer holds what is cached; the fetch continues in the background, so ask again shortly |
-| `busy` | Four API-triggered fetches were already running, so this one did not start |
+| `busy` | Sixteen API-triggered fetches were already running, so this one did not start |
 | `failed` | The fetch failed; the reason is in `refresh.error`. The answer holds what is cached |
 
-In every case the HTTP status is 200 and the mail data is returned as usual. A script waiting for a verification code can request the latest message with `refresh=1` every few seconds until the message it wants arrives.
+In every case the HTTP status is 200 and the mail data is returned as usual.
+
+### Verification codes and links
+
+While fetching, FreeMail recognizes verification codes and verification links in the subject and body on its own; there are no rules to configure. Every message in the list, latest, and single-message answers carries `code` and `link`. When the code is all you want, the dedicated endpoint is simpler:
+
+```bash
+curl 'http://127.0.0.1:18765/api/code?email=user@example.com&token=TOKEN'
+```
+
+```json
+{
+  "ok": true,
+  "email": "user@example.com",
+  "account": "user@example.com",
+  "code": "482913",
+  "link": "https://example.org/verify?t=abc",
+  "mail": { "id": 412, "subject": "Your verification code", "from": "Example <no-reply@example.org>", "timestamp": 1796523600000 }
+}
+```
+
+- `/api/code` returns the newest message **with a recognized code**; `/api/link` returns the newest message **with a recognized verification link**. Both answer in the same shape: that message's `code` and `link` (whichever it lacks is `null`) and the message itself (`mail`, with the same fields as a list entry and no body).
+- When nothing matches, the answer is still 200 and `code`, `link`, and `mail` are all `null`.
+- `from`, `subject`, `since`, and `folder` narrow the search. For example, `&from=example.org` accepts codes only from that sender.
+
+After you upgrade to a version with recognition, FreeMail scans the mail it fetched earlier in the background when it starts. Until that finishes, `has`, `/api/code`, and `/api/link` may miss codes and links in old messages. Newly fetched mail is not affected.
+
+#### How recognition works
+
+Verification codes:
+
+- It looks for a cue, then takes the number attached to it: 4 to 8 digits, or a group of capital letters that includes digits. Grouped forms such as `123 456`, `123-456`, and `4 8 2 9 1 3` are joined into one code.
+- Four layouts are recognized: the code follows the cue ("Verification code: 482913"); the code opens the sentence and the cue follows ("482913 is your verification code"); the code sits alone on the line below the cue; the cue is only in the subject and the body has one number on a line of its own. A code in the subject wins over the body.
+- Cues come in three strengths. Explicit ones such as "verification code", "OTP", or 验证码 always count. "Confirmation code", "security code", "access code", and the like do not count in order, booking, meeting, or receipt mail. A bare "code" or "PIN" counts only when the message is about verifying or signing in and speaks of your code; a discount code in a promotion does not count. Common wordings are covered in English, Chinese (Simplified and Traditional), Japanese, Korean, Spanish, Portuguese, French, German, Italian, Dutch, Russian, Polish, Turkish, Vietnamese, Indonesian, Arabic, and Thai.
+- What does not count: numbers without a cue; amounts, dates, times, phone numbers, years; order numbers, ticket numbers, card endings, masked numbers; digits inside URLs and email addresses. A long run of grouped digits is never cut down to one of its parts.
+
+Verification links:
+
+- The link text decides. Text that names both the action and its object counts, for example "Confirm your email", "Activate account", or 验证邮箱. A button that says only "Verify" or "Confirm" counts when the message as a whole asks you to verify. For "click here", an image button, or a bare URL, the sentence it sits in must ask you to verify.
+- In plain-text mail, the sentence before the URL decides. A long URL folded onto two lines is joined back together.
+- Unsubscribe, cancel, help, and "this wasn't me" links do not count, and neither do links in order or event confirmations. `verify`, `confirm`, or `activate` in the address is used only when none of the above settles it.
+
+A message with only an HTML body is read as laid-out text; text hidden from view is ignored. Mail you sent is not scanned.
+
+Recognition can be wrong: when in doubt, read the body with `/api/mail` and decide yourself.
+
+### Waiting for new mail
+
+`/api/mails/latest`, `/api/code`, and `/api/link` accept `wait=SECONDS` (60 at most). When no cached message matches, the request does not answer at once. It fetches from the mail server every 5 seconds and answers as soon as a matching message arrives. If none arrives in time, `mail` (and `code`, `link`) is `null`. The answer gains `waited`, the number of milliseconds actually spent waiting.
+
+```bash
+curl 'http://127.0.0.1:18765/api/code?email=user@example.com&since=1796523590000&wait=60&token=TOKEN'
+```
+
+What counts as a match depends on `since`:
+
+- **With `since`**: messages dated after `since`, including ones already cached, which are returned at once. The most reliable pattern is to note the current time **before** you trigger the sender, then pass it as `since`: nothing is missed even if the message was fetched before your request went out. Message times are set by the mail server, are precise only to the second, and can differ from your clock by a few seconds. Because a message dated exactly at `since` does not count, set `since` a few seconds early.
+- **Without `since`**: only messages that were fetched after this request arrived and are dated no earlier than 5 minutes before it arrived. An old code that was already cached is not returned, and neither is backlog mail that happens to be downloaded now. If the wait ends with nothing while messages that match your other conditions but are dated too early were fetched meanwhile, the answer gains `skipped`, the number of such messages. If those were in fact new, this computer's clock is fast; use `since` to get them.
+
+When a request without `since` runs out of time, sending the same request again misses any message fetched between the two. Pass `since` when you retry.
+
+If a fetch ran during the wait, `refresh` describes how fetching went over that time:
+
+| `refresh.status` | Meaning |
+| --- | --- |
+| `done` | At least one fetch succeeded during the wait |
+| `failed` | A fetch failed (for example, the login was rejected); the reason is in `refresh.error`. The request does not keep waiting and answers at once |
+| `recent`, `timeout`, `busy` | No fetch finished during the wait: another request had just fetched, the fetch was too slow, or this mailbox did not get a turn |
+
+One mailbox can have at most 4 requests waiting at once; further ones get 429. Set your client's timeout somewhat longer than `wait`.
 
 ### Hide My Email addresses
 
@@ -202,6 +282,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
 | 403 | `forbidden` | The request was made from a web page; or, without authentication, it used a domain name or asked for the mailbox list |
 | 404 | `not_found` | No such mailbox, message, or endpoint |
 | 405 | `method_not_allowed` | A method other than GET |
+| 429 | `too_many_requests` | This mailbox already has 4 requests with `wait` pending. Try again when one of them ends |
 | 500 | `internal` | Reading local data failed |
 
 ## Security notes
@@ -209,10 +290,11 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
 - The API speaks plain HTTP with no encryption. Across a network, others on that network may see the token and the mail. If you need access across networks, wrap it in an encrypted channel of your own, such as an SSH tunnel.
 - A token written in the URL can end up in shell history and logs. Use the `Authorization: Bearer` header if that matters.
 - The service sends no cross-origin response headers and refuses requests made from a web page (those that carry `Origin`, or whose `Sec-Fetch-Site` header names another site). A web page can neither read mail through it nor quietly trigger a fetch. Opening an API address directly in the browser's address bar still works.
-- Each connection serves one request and lasts at most 60 seconds. At most 64 connections are open at once; any beyond that are dropped.
+- Each connection serves one request and lasts at most 100 seconds. At most 64 connections are open at once; any beyond that are dropped. A request with `wait` holds its connection for as long as it waits.
+- Codes and links recognized in a message body are stored encrypted with the local master key, the same as the body; they are never written to disk in plain text. Subjects have always been stored in plain text, so a code written in the subject is stored there as part of it.
 - The access key is stored in the database encrypted with the local master key.
 
-## Example: wait for a new message
+## Example: trigger a message, then get the code
 
 ```python
 import time, requests
@@ -221,16 +303,29 @@ BASE = "http://127.0.0.1:18765"
 EMAIL = "user@example.com"
 TOKEN = "this mailbox's token"
 
-def latest():
-    r = requests.get(f"{BASE}/api/mails/latest", params={"email": EMAIL, "refresh": 1}, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=30)
-    r.raise_for_status()
-    return r.json()["mail"]
+started = int(time.time() * 1000) - 5000   # a moment before triggering the sender, with 5 seconds of slack
+# ... make the website send a code to EMAIL here ...
 
-seen = (latest() or {}).get("id")
-for _ in range(30):
-    time.sleep(5)
-    mail = latest()
-    if mail and mail["id"] != seen:
-        print(mail["subject"], mail["text"])
-        break
+r = requests.get(
+    f"{BASE}/api/code",
+    params={"email": EMAIL, "since": started, "wait": 60},
+    headers={"Authorization": f"Bearer {TOKEN}"},
+    timeout=75,
+)
+r.raise_for_status()
+result = r.json()
+if result["code"]:
+    print("code:", result["code"])
+else:
+    print("no code within a minute", result.get("refresh"))
+```
+
+With curl it takes two lines. Note the time first, then trigger the sender:
+
+```bash
+SINCE=$(( $(date +%s) - 5 ))
+```
+
+```bash
+curl -s "http://127.0.0.1:18765/api/code?email=user@example.com&since=$SINCE&wait=60&token=TOKEN" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])'
 ```

@@ -398,6 +398,10 @@ export interface MailRow {
   recipients: MailRecipient[] | null;
   receivedAt: number;
   seen: boolean;
+  /** 从主题和正文里认出的验证码；没认出是 null */
+  code: string | null;
+  /** 从正文里认出的验证链接 */
+  link: string | null;
 }
 export interface InlineMailImage { cid: string; dataUrl: string }
 export interface MailContent { inlineImages?: InlineMailImage[]; text: string; html: string | null; complete: boolean; legacy: boolean }

@@ -119,6 +119,18 @@ pub struct Sealed {
     pub ciphertext: Vec<u8>,
 }
 
+impl Sealed {
+    /// 写成能放进文本列的样子："随机数.密文"两段十六进制。
+    pub(crate) fn to_text(&self) -> String {
+        format!("{}.{}", hex(&self.nonce), hex(&self.ciphertext))
+    }
+
+    pub(crate) fn from_text(text: &str) -> Option<Self> {
+        let (nonce, ciphertext) = text.split_once('.')?;
+        Some(Self { nonce: unhex(nonce)?, ciphertext: unhex(ciphertext)? })
+    }
+}
+
 /// 持有主密钥的加解密器。
 pub struct Cipher {
     cipher: XChaCha20Poly1305,

@@ -86,6 +86,26 @@ impl Core {
         self.store
             .mail_list_for(scope, folder, recipient, offset, limit)
     }
+    /// 按范围、文件夹和附加条件查邮件，从新到旧。
+    pub fn mail_search(
+        &self,
+        scope: &MailScope,
+        folder: FolderView,
+        filter: &crate::receive::MailFilter,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MailPage> {
+        self.store.mail_search(scope, folder, filter, offset, limit)
+    }
+    /// 目前最大的邮件编号。编号按入库先后递增、不复用，比它大的就是之后才收下来的邮件。
+    pub fn last_mail_id(&self) -> Result<i64> {
+        self.store.last_mail_id()
+    }
+    /// 给升级前收下来的旧邮件补上验证码和验证链接的识别结果，一次最多 `limit` 封。
+    /// 返回这次处理了几封；返回 0 说明已经全部补完。
+    pub fn scan_verifications(&self, limit: usize) -> Result<usize> {
+        self.store.scan_verifications(limit)
+    }
     /// 按编号取一封邮件的列表信息；不属于这个账号（或不是寄给 `recipient` 的）时返回 `None`。
     pub fn mail_row_for(&self, account_id: i64, recipient: Option<&str>, id: i64) -> Result<Option<crate::receive::MailRow>> {
         self.store.mail_row_for(account_id, recipient, id)

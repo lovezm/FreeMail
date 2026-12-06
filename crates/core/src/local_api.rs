@@ -25,8 +25,8 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use crate::model::Account;
-use crate::receive::{FolderKind, FolderView, MailRow, MailScope, ReceiveFolders, RecipientKind};
+use crate::model::{Account, now_ms};
+use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted};
 use crate::secrets::{hex, unhex};
 use crate::service::Core;
 use crate::{Error, Result};
@@ -42,8 +42,19 @@ const LIST_DEFAULT: usize = 20;
 const REFRESH_WAIT: Duration = Duration::from_secs(20);
 /// 同一个邮箱在这段时间内收取过，就不再重复收取。
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-/// 由接口触发、同时进行的收取数上限。
-const REFRESH_PARALLEL: usize = 4;
+/// 由接口触发、同时进行的收取数上限。批量脚本会同时等几十个邮箱的验证码，太小了轮不过来。
+const REFRESH_PARALLEL: usize = 16;
+/// 带 `wait` 的请求最多等这么多秒。
+pub const WAIT_LIMIT: usize = 60;
+/// 同一个邮箱同时最多这么多个请求在等新邮件。等待的请求一直占着连接，不限的话一个邮箱的令牌就能把连接名额占满。
+const WAITERS_PER_MAILBOX: usize = 4;
+/// 等新邮件又没说从什么时候算起时，只认邮件时间在请求到达前这么久以内的。
+/// 没有它的话，邮箱有积压时第一次收取下载下来的旧验证码也会被当成新的。留出几分钟是为了容忍本机时钟不准。
+const WAIT_LOOKBACK_MS: i64 = 5 * 60 * 1000;
+/// 等新邮件期间，同一个邮箱每隔这么久收取一次。
+const WAIT_POLL: Duration = Duration::from_secs(5);
+/// 等新邮件期间，每隔这么久看一眼本机有没有（别处触发的收取也可能把它收下来）。
+const WAIT_TICK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,7 +313,16 @@ fn mail_json(row: &MailRow) -> Value {
         "date": date,
         "timestamp": row.received_at,
         "seen": row.seen,
+        // 从主题和正文里认出的验证码、验证链接；没认出是 null
+        "code": row.code,
+        "link": row.link,
     })
+}
+
+/// `since` 参数：毫秒时间戳。小于 1e11 的数按秒算（秒到公元 5138 年才有这么大，毫秒在 1973 年就超过了）。
+fn since_ms(text: &str) -> Option<i64> {
+    let stamp: i64 = text.parse().ok().filter(|stamp| *stamp >= 0)?;
+    Some(if stamp < 100_000_000_000 { stamp * 1000 } else { stamp })
 }
 
 /// 一封邮件连同正文。
@@ -334,11 +354,38 @@ pub struct LocalApi {
     /// 键是账号编号加"是不是已发送"
     slots: Arc<Mutex<HashMap<(i64, bool), Slot>>>,
     permits: Arc<Semaphore>,
+    /// 每个账号有几个请求正在等新邮件
+    waiting: Arc<Mutex<HashMap<i64, usize>>>,
+    /// 现在的毫秒时间戳。测试里换成固定的时间
+    now: fn() -> i64,
 }
 
 impl Default for LocalApi {
     fn default() -> Self {
-        Self { slots: Arc::default(), permits: Arc::new(Semaphore::new(REFRESH_PARALLEL)) }
+        Self {
+            slots: Arc::default(),
+            permits: Arc::new(Semaphore::new(REFRESH_PARALLEL)),
+            waiting: Arc::default(),
+            now: now_ms,
+        }
+    }
+}
+
+/// 一个正在等新邮件的请求占着的名额；请求结束或被中断时放开。
+struct Waiting {
+    counts: Arc<Mutex<HashMap<i64, usize>>>,
+    account: i64,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.account) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.account);
+            }
+        }
     }
 }
 
@@ -413,7 +460,7 @@ impl LocalApi {
                     .collect();
                 Ok(done(json!({ "accounts": accounts })))
             }
-            path @ ("/api/mails" | "/api/mails/latest" | "/api/mail") => {
+            path @ ("/api/mails" | "/api/mails/latest" | "/api/mail" | "/api/code" | "/api/link") => {
                 // 先验令牌，再看邮箱在不在：没有令牌的人探不出本机有哪些邮箱
                 if !open && check_token(&settings.key, token, email.as_deref()).is_none() {
                     return Ok(denied());
@@ -451,41 +498,146 @@ impl LocalApi {
                     return Ok(done(body));
                 }
 
+                let started = Instant::now();
+                let since = match query.get("since") {
+                    None => None,
+                    Some(text) => Some(since_ms(text).ok_or_else(|| bad("since 要是毫秒时间戳"))?),
+                };
+                // 两个专门的接口要什么是定死的，has 只对列表和最新一封起作用
+                let has = match (path, query.get("has")) {
+                    ("/api/code", _) => Some(Wanted::Code),
+                    ("/api/link", _) => Some(Wanted::Link),
+                    (_, None) => None,
+                    (_, Some("code")) => Some(Wanted::Code),
+                    (_, Some("link")) => Some(Wanted::Link),
+                    _ => return Ok(bad("has 只能是 code 或 link")),
+                };
+                let mut filter = MailFilter {
+                    recipient: alias,
+                    sender: query.get("from"),
+                    subject: query.get("subject"),
+                    after: since,
+                    newer_than: None,
+                    has,
+                };
+
+                if path == "/api/mails" {
+                    if query.flag("refresh")? {
+                        body["refresh"] = self.refresh(&mailbox.account, folders, refresher, REFRESH_INTERVAL, REFRESH_WAIT).await;
+                    }
+                    let limit = query.number("limit", LIST_DEFAULT, 1..=LIST_LIMIT)?;
+                    let offset = query.number("offset", 0, 0..=i32::MAX as usize)?;
+                    let page = core.mail_search(&scope, view, &filter, offset, limit)?;
+                    body["total"] = json!(page.total);
+                    body["offset"] = json!(offset);
+                    body["limit"] = json!(limit);
+                    body["mails"] = page.items.iter().map(mail_json).collect();
+                    return Ok(done(body));
+                }
+
+                // 余下三个接口都是"取符合条件的最新一封"，可以用 wait 等它出现
+                let wait = Duration::from_secs(query.number("wait", 0, 0..=WAIT_LIMIT)? as u64);
+                let _waiting = match wait.is_zero() {
+                    true => None,
+                    false => Some(self.wait_slot(mailbox.account.id).ok_or_else(|| {
+                        fail(429, "too_many_requests", "这个邮箱已经有好几个请求在等新邮件，请等它们结束再试")
+                    })?),
+                };
+                // 没说从什么时候算起：只认这个请求到达以后才收下来的新邮件。
+                // "以后才收下来"看编号；"新"看邮件时间，否则积压的旧邮件这时候下载下来也会被当成新的
+                let unanchored = !wait.is_zero() && since.is_none();
+                if unanchored {
+                    filter.newer_than = Some(core.last_mail_id()?);
+                    filter.after = Some((self.now)() - WAIT_LOOKBACK_MS);
+                }
                 if query.flag("refresh")? {
-                    body["refresh"] = self.refresh(&mailbox.account, folders, refresher).await;
+                    // 要等新邮件时，先收取的这一次也不能超出等待的时限
+                    let patience = if wait.is_zero() { REFRESH_WAIT } else { REFRESH_WAIT.min(wait) };
+                    body["refresh"] = self.refresh(&mailbox.account, folders, refresher, REFRESH_INTERVAL, patience).await;
+                }
+                let deadline = started + wait;
+                let mut gave_up = false;
+                let newest = loop {
+                    if let Some(row) = core.mail_search(&scope, view, &filter, 0, 1)?.items.into_iter().next() {
+                        break Some(row);
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() || gave_up {
+                        break None;
+                    }
+                    // 收取可能很慢，而要等的那封邮件往往在它结束之前就已经存进来了：
+                    // 所以每次最多陪它等一拍，然后回到开头看一眼本机
+                    let report = self.refresh(&mailbox.account, folders, refresher, WAIT_POLL, left.min(WAIT_TICK)).await;
+                    match report["status"].as_str() {
+                        Some("done" | "timeout") => {}
+                        // 登录不上这类问题重试也没用，反复登录还可能让服务器把账号锁住：看最后一眼就返回
+                        Some("failed") => gave_up = true,
+                        // 刚收过，或者同时收取的邮箱太多轮不到：过一拍再说
+                        _ => tokio::time::sleep(WAIT_TICK.min(left)).await,
+                    }
+                    // 应答里说的是这段时间里收取得怎么样：成功收过一次以后，
+                    // 后面那些"刚收过""还没收完"的状态不把它盖掉
+                    let settled = body.get("refresh").is_some_and(|last| last["status"] == "done");
+                    if !settled || matches!(report["status"].as_str(), Some("done" | "failed")) {
+                        body["refresh"] = report;
+                    }
+                };
+                if !wait.is_zero() {
+                    body["waited"] = json!(started.elapsed().as_millis() as u64);
+                }
+                if unanchored && newest.is_none() {
+                    // 这段时间收下来了符合条件、但时间太早的邮件：告诉调用方，免得它以为什么都没收到。
+                    // 那些如果其实是新邮件，说明这台电脑的时钟快了，改用 since 可以绕开
+                    let skipped = core.mail_search(&scope, view, &MailFilter { after: None, ..filter }, 0, 1)?.total;
+                    if skipped > 0 {
+                        body["skipped"] = json!(skipped);
+                    }
                 }
                 if path == "/api/mails/latest" {
-                    let newest = core.mail_list_for(&scope, view, alias, 0, 1)?.items.into_iter().next();
                     body["mail"] = match newest {
                         Some(row) => full_mail_json(core, &row)?,
                         None => Value::Null,
                     };
-                    return Ok(done(body));
+                } else {
+                    body["code"] = json!(newest.as_ref().and_then(|row| row.code.as_deref()));
+                    body["link"] = json!(newest.as_ref().and_then(|row| row.link.as_deref()));
+                    body["mail"] = newest.as_ref().map_or(Value::Null, mail_json);
                 }
-                let limit = query.number("limit", LIST_DEFAULT, 1..=LIST_LIMIT)?;
-                let offset = query.number("offset", 0, 0..=i32::MAX as usize)?;
-                let page = core.mail_list_for(&scope, view, alias, offset, limit)?;
-                body["total"] = json!(page.total);
-                body["offset"] = json!(offset);
-                body["limit"] = json!(limit);
-                body["mails"] = page.items.iter().map(mail_json).collect();
                 Ok(done(body))
             }
             _ => Ok(fail(404, "not_found", "没有这个接口，可用的接口见 docs/local-api.md")),
         }
     }
 
+    /// 给一个要等新邮件的请求占一个名额；这个邮箱等着的请求已经太多时返回 `None`。
+    fn wait_slot(&self, account: i64) -> Option<Waiting> {
+        let mut counts = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(account).or_default();
+        if *count >= WAITERS_PER_MAILBOX {
+            return None;
+        }
+        *count += 1;
+        Some(Waiting { counts: self.waiting.clone(), account })
+    }
+
     /// 对这个账号做一次增量收取，返回要写进应答的结果。
     ///
-    /// 同一个邮箱正在收取时等那一次的结果；刚收取过就不再收；同时进行的收取太多时也不收。
-    /// 这几种情况都照常返回本机已有的邮件，只是在 `refresh.status` 里说明。
-    async fn refresh(&self, account: &Account, folders: ReceiveFolders, refresher: &dyn MailRefresher) -> Value {
+    /// 同一个邮箱正在收取时等那一次的结果；`interval` 之内收取过就不再收；同时进行的收取太多时也不收。
+    /// 这几种情况都照常返回本机已有的邮件，只是在 `refresh.status` 里说明。最多等 `patience` 这么久。
+    async fn refresh(
+        &self,
+        account: &Account,
+        folders: ReceiveFolders,
+        refresher: &dyn MailRefresher,
+        interval: Duration,
+        patience: Duration,
+    ) -> Value {
         let key = (account.id, folders == ReceiveFolders::Sent);
         let running = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             match slots.get(&key) {
                 Some(Slot::Running(running)) => running.clone(),
-                Some(Slot::Finished { at, outcome }) if at.elapsed() < REFRESH_INTERVAL => {
+                Some(Slot::Finished { at, outcome }) if at.elapsed() < interval => {
                     return match outcome {
                         Ok(()) => json!({ "status": "recent" }),
                         Err(error) => json!({ "status": "failed", "error": error }),
@@ -515,7 +667,7 @@ impl LocalApi {
                 }
             }
         };
-        match tokio::time::timeout(REFRESH_WAIT, running).await {
+        match tokio::time::timeout(patience, running).await {
             Ok(Ok(())) => json!({ "status": "done" }),
             Ok(Err(error)) => json!({ "status": "failed", "error": error }),
             Err(_) => json!({ "status": "timeout" }),

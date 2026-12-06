@@ -18,16 +18,22 @@ struct FakeRefresher {
     folders: Arc<Mutex<Vec<ReceiveFolders>>>,
     error: Option<String>,
     gate: Option<Arc<tokio::sync::Notify>>,
+    /// 第几次被叫时顺手做点什么，比如让一封新邮件"到达"
+    on_call: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl MailRefresher for FakeRefresher {
     fn refresh(&self, _account: Account, folders: ReceiveFolders) -> BoxFuture<'static, std::result::Result<(), String>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.folders.lock().unwrap().push(folders);
-        let (error, gate, finished) = (self.error.clone(), self.gate.clone(), self.finished.clone());
+        let (error, gate, finished, on_call) =
+            (self.error.clone(), self.gate.clone(), self.finished.clone(), self.on_call.clone());
         async move {
             if let Some(gate) = gate {
                 gate.notified().await;
+            }
+            if let Some(on_call) = on_call {
+                on_call(call);
             }
             finished.fetch_add(1, Ordering::SeqCst);
             error.map_or(Ok(()), Err)
@@ -71,6 +77,19 @@ fn mail_in(kind: FolderKind, uid: &str, stamp: i64, to: &[&str]) -> FetchedMail 
     }
 }
 
+/// 一封带验证码和验证链接的邮件。
+fn code_mail(uid: &str, stamp: i64, to: &[&str], code: &str) -> FetchedMail {
+    FetchedMail {
+        subject: format!("登录验证 {uid}"),
+        sender: "Example 账号 <no-reply@accounts.example.test>".into(),
+        body: format!("你的验证码是 {code}，10 分钟内有效。"),
+        html: Some(format!(
+            r#"<p>你的验证码是 <b>{code}</b></p><a href="https://example.test/verify?t={uid}">验证邮箱</a>"#
+        )),
+        ..mail(uid, stamp, to)
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let store = Arc::new(memory_store());
@@ -107,7 +126,9 @@ impl Fixture {
             auth: LocalApiAuth::Token,
             key: KEY.into(),
         };
-        Self { core, store, api: LocalApi::default(), settings, refresher: FakeRefresher::default(), owner, other }
+        // 时钟固定在示例邮件之后一分钟，等待时"邮件够不够新"的判断才有确定的结果
+        let api = LocalApi { now: || NOW, ..LocalApi::default() };
+        Self { core, store, api, settings, refresher: FakeRefresher::default(), owner, other }
     }
 
     async fn call(&self, request: ApiRequest) -> ApiResponse {
@@ -630,3 +651,321 @@ async fn 同时进行的收取有上限() {
     assert!(futures::poll!(retry.as_mut()).is_pending(), "这次应当真的开始收取");
     assert_eq!(refresher.calls.load(Ordering::SeqCst), REFRESH_PARALLEL + 1);
 }
+
+// ---------- 验证码、验证链接与等待 ----------
+
+const T0: i64 = 1_767_226_000_000;
+/// 测试里"现在"的时间
+const NOW: i64 = T0 + 60_000;
+const MINUTE: i64 = 60_000;
+
+#[tokio::test]
+async fn 邮件里认出的验证码和验证链接随邮件一起返回() {
+    let f = Fixture::new();
+    f.deliver(&f.owner, &[code_mail("c1", T0, &["owner@example.test"], "482913")]);
+    let list = f.get(&format!("/api/mails?email=owner@example.test&token={KEY}")).await;
+    let mails = list.body["mails"].as_array().unwrap();
+    assert_eq!(mails[0]["code"], json!("482913"));
+    assert_eq!(mails[0]["link"], json!("https://example.test/verify?t=c1"));
+    // 没认出东西的邮件是 null，字段照样在
+    assert_eq!((&mails[1]["code"], &mails[1]["link"]), (&Value::Null, &Value::Null));
+    assert!(mails[1].as_object().unwrap().contains_key("code"));
+
+    let latest = f.get(&format!("/api/mails/latest?email=owner@example.test&token={KEY}")).await;
+    assert_eq!(latest.body["mail"]["code"], json!("482913"));
+    assert!(latest.body["mail"]["text"].as_str().unwrap().contains("482913"));
+    let id = f.id_of(&f.owner, "登录验证 c1");
+    let one = f.get(&format!("/api/mail?email=owner@example.test&id={id}&token={KEY}")).await;
+    assert_eq!(one.body["mail"]["link"], json!("https://example.test/verify?t=c1"));
+
+    // 列表可以只要认出了验证码或验证链接的
+    for has in ["code", "link"] {
+        let only = f.get(&format!("/api/mails?email=owner@example.test&has={has}&token={KEY}")).await;
+        assert_eq!((subjects(&only), &only.body["total"]), (vec!["登录验证 c1"], &json!(1)));
+    }
+    assert_eq!(f.get(&format!("/api/mails?email=owner@example.test&has=image&token={KEY}")).await.status, 400);
+}
+
+#[tokio::test]
+async fn 取验证码的接口返回最新一封带验证码的邮件() {
+    let f = Fixture::new();
+    let url = format!("/api/code?email=owner@example.test&token={KEY}");
+    // 还没有带验证码的邮件：不是错误，只是都为空
+    let none = f.get(&url).await;
+    assert_eq!(none.status, 200);
+    assert_eq!(none.body["ok"], json!(true));
+    assert_eq!((&none.body["code"], &none.body["link"], &none.body["mail"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert!(none.body.get("waited").is_none() && none.body.get("refresh").is_none());
+
+    let link_only = FetchedMail {
+        subject: "Welcome".into(),
+        sender: "Team <hello@other.test>".into(),
+        body: "Confirm your address".into(),
+        html: Some(r#"<a href="https://other.test/confirm?k=1">Confirm email</a>"#.into()),
+        ..mail("welcome", T0 + 3000, &["owner@example.test"])
+    };
+    f.deliver(
+        &f.owner,
+        &[
+            code_mail("c1", T0, &["owner@example.test"], "111222"),
+            code_mail("c2", T0 + 1000, &[ALIAS], "333444"),
+            code_mail("c3", T0 + 2000, &["owner@example.test"], "555666"),
+            link_only,
+        ],
+    );
+    f.deliver(&f.other, &[code_mail("c9", T0 + 9000, &["other@example.test"], "999000")]);
+
+    // 最新的一封邮件只有链接，取验证码时跳过它
+    let found = f.get(&url).await;
+    assert_eq!(found.body["code"], json!("555666"));
+    assert_eq!(found.body["link"], json!("https://example.test/verify?t=c3"));
+    assert_eq!(found.body["mail"]["subject"], json!("登录验证 c3"));
+    assert_eq!(found.body["mail"]["timestamp"], json!(T0 + 2000));
+    // 只给邮件头，不带正文
+    assert!(found.body["mail"].get("text").is_none());
+    // 取验证链接时它才是最新的
+    let link = f.get(&format!("/api/link?email=owner@example.test&token={KEY}")).await;
+    assert_eq!((&link.body["code"], &link.body["link"]), (&Value::Null, &json!("https://other.test/confirm?k=1")));
+    assert_eq!(link.body["mail"]["subject"], json!("Welcome"));
+
+    // 隐藏地址：只看寄给它的
+    let alias = f.get(&format!("/api/code?email={ALIAS}&token={}", mailbox_token(KEY, ALIAS))).await;
+    assert_eq!(alias.body["code"], json!("333444"));
+    assert_eq!(alias.body["account"], json!("owner@example.test"));
+    // 单独令牌照样只管自己的邮箱
+    let stolen = f.get(&format!("/api/code?email=other@example.test&token={}", mailbox_token(KEY, "owner@example.test"))).await;
+    assert_eq!(stolen.status, 401);
+    assert_eq!(f.get("/api/code?email=owner@example.test").await.status, 401);
+
+    // 按时间、发件人、主题筛选
+    let since = |stamp: i64| format!("{url}&since={stamp}");
+    assert_eq!(f.get(&since(T0 + 1999)).await.body["code"], json!("555666"));
+    assert_eq!(f.get(&since(T0 + 2000)).await.body["code"], Value::Null, "since 是晚于，不含等于");
+    // 也可以给秒
+    assert_eq!(f.get(&since(T0 / 1000)).await.body["code"], json!("555666"));
+    assert_eq!(f.get(&since(T0 / 1000 + 2)).await.body["code"], Value::Null);
+    assert_eq!(f.get(&format!("{url}&subject=c1")).await.body["code"], json!("111222"));
+    assert_eq!(f.get(&format!("{url}&from=ACCOUNTS.example")).await.body["code"], json!("555666"));
+    assert_eq!(f.get(&format!("{url}&from=nobody")).await.body["code"], Value::Null);
+    let link = f.get(&format!("/api/link?email=owner@example.test&from=accounts.example&token={KEY}")).await;
+    assert_eq!(link.body["link"], json!("https://example.test/verify?t=c3"));
+    // 垃圾箱里的也算在内，可以单独指定文件夹
+    assert_eq!(f.get(&format!("{url}&folder=junk")).await.body["code"], Value::Null);
+    // 这两个接口要什么是定死的，has 参数不起作用，也不会让它们互相变成对方
+    let link = f.get(&format!("/api/link?email=owner@example.test&has=code&token={KEY}")).await;
+    assert_eq!(link.body["mail"]["subject"], json!("Welcome"));
+    assert_eq!(f.get(&format!("{url}&has=link")).await.body["code"], json!("555666"));
+    // 这些都不触发收取
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0);
+
+    for bad in ["since=昨天", "since=-5", "wait=61", "wait=abc", "wait=-1"] {
+        let response = f.get(&format!("{url}&{bad}")).await;
+        assert_eq!((response.status, error_code(&response)), (400, "bad_request"), "{bad}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn 等验证码时定期收取_新邮件一到就返回() {
+    let mut f = Fixture::new();
+    // 本机早就有一封带验证码的旧邮件：没说从什么时候算起，它不算
+    f.deliver(&f.owner, &[code_mail("old", T0, &["owner@example.test"], "100001")]);
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    f.refresher.on_call = Some(Arc::new(move |call| {
+        // 第二次收取收到一封不相干的邮件，第三次才是验证码
+        let arrived = match call {
+            2 => mail("notice", T0 + 5000, &["owner@example.test"]),
+            3 => code_mail("fresh", T0 + 9000, &["owner@example.test"], "246810"),
+            _ => return,
+        };
+        store.save_mail_page(&owner, "round", "source", &[arrived]).unwrap();
+    }));
+    let started = Instant::now();
+    let found = f.get(&format!("/api/code?email=owner@example.test&wait=30&token={KEY}")).await;
+    assert_eq!(found.status, 200);
+    assert_eq!(found.body["code"], json!("246810"));
+    assert_eq!(found.body["mail"]["subject"], json!("登录验证 fresh"));
+    assert_eq!(found.body["refresh"], json!({ "status": "done" }));
+    // 每五秒收取一次：第 0、5、10 秒
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(found.body["waited"], json!(10_000));
+
+    // 等"任意一封新邮件"：最新一封接口同样能等，并带着正文
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    f.refresher.on_call = Some(Arc::new(move |call| {
+        if call == 5 {
+            store.save_mail_page(&owner, "round", "source", &[mail("hello", T0 + 20_000, &["owner@example.test"])]).unwrap();
+        }
+    }));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let latest = f.get(&format!("/api/mails/latest?email=owner@example.test&wait=30&token={KEY}")).await;
+    assert_eq!(latest.body["mail"]["subject"], json!("主题 hello"));
+    assert_eq!(latest.body["mail"]["text"], json!("正文 hello"));
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 等不到就到点返回空_收取失败则不再等() {
+    let mut f = Fixture::new();
+    let url = format!("/api/code?email=owner@example.test&wait=12&token={KEY}");
+    let started = Instant::now();
+    let none = f.get(&url).await;
+    assert_eq!(none.status, 200);
+    assert_eq!((&none.body["code"], &none.body["mail"]), (&Value::Null, &Value::Null));
+    assert_eq!(started.elapsed(), Duration::from_secs(12));
+    assert_eq!(none.body["waited"], json!(12_000));
+    // 第 0、5、10 秒各收取一次
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 3);
+    // 说的是这段时间收取得怎么样，而不是最后一拍碰巧的"刚收过"
+    assert_eq!(none.body["refresh"], json!({ "status": "done" }));
+    assert!(none.body.get("skipped").is_none());
+
+    // 登录不上这类失败：重试没有意义，立刻返回并说明原因
+    tokio::time::advance(Duration::from_secs(60)).await;
+    f.refresher.error = Some("示例：密码不对".into());
+    let started = Instant::now();
+    let failed = f.get(&url).await;
+    assert_eq!(failed.status, 200);
+    assert_eq!(failed.body["code"], Value::Null);
+    assert_eq!(failed.body["refresh"], json!({ "status": "failed", "error": "示例：密码不对" }));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 给了起始时间时本机已有的直接返回_别处收下来的也能等到() {
+    let mut f = Fixture::new();
+    f.deliver(&f.owner, &[code_mail("c1", T0, &["owner@example.test"], "135790")]);
+    // 起始时间之后的邮件已经在本机：不用等，也不用收取
+    let started = Instant::now();
+    let ready = f.get(&format!("/api/code?email=owner@example.test&wait=30&since={}&token={KEY}", T0 - 1)).await;
+    assert_eq!(ready.body["code"], json!("135790"));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ready.body["waited"], json!(0));
+
+    // 接口自己的收取一直卡着，邮件是别处（比如界面上点了收取）收下来的：下一秒看本机时就发现了
+    f.refresher.gate = Some(Arc::new(tokio::sync::Notify::new()));
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(7_500)).await;
+        store.save_mail_page(&owner, "round", "source", &[code_mail("c2", T0 + 60_000, &["owner@example.test"], "864200")]).unwrap();
+    });
+    let started = Instant::now();
+    let found = f.get(&format!("/api/code?email=owner@example.test&wait=40&since={T0}&token={KEY}")).await;
+    assert_eq!(found.body["code"], json!("864200"));
+    // 收取没结束也每秒看一眼本机，不用等它收完
+    assert_eq!(started.elapsed(), Duration::from_secs(8));
+    assert_eq!(found.body["refresh"], json!({ "status": "timeout" }));
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
+
+    // 带 refresh=1 时先收取一次再看，哪怕本机已经有符合条件的
+    let mut f = Fixture::new();
+    f.deliver(&f.owner, &[code_mail("c1", T0, &["owner@example.test"], "135790")]);
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    f.refresher.on_call = Some(Arc::new(move |_| {
+        store.save_mail_page(&owner, "round", "source", &[code_mail("c2", T0 + 1000, &["owner@example.test"], "975310")]).unwrap();
+    }));
+    let newest = f.get(&format!("/api/code?email=owner@example.test&refresh=1&since={}&token={KEY}", T0 - 1)).await;
+    assert_eq!(newest.body["code"], json!("975310"));
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 没说起始时间时_刚下载下来的旧邮件不算新邮件() {
+    let mut f = Fixture::new();
+    let url = format!("/api/code?email=owner@example.test&wait=12&token={KEY}");
+    // 邮箱有积压：第一次收取下载下来的是一周前和六分钟前的验证码，第二次才是刚到的
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    f.refresher.on_call = Some(Arc::new(move |call| {
+        let arrived = match call {
+            1 => vec![
+                code_mail("last-week", NOW - 7 * 24 * 60 * MINUTE, &["owner@example.test"], "700001"),
+                code_mail("stale", NOW - 6 * MINUTE, &["owner@example.test"], "700002"),
+            ],
+            2 => vec![code_mail("fresh", NOW + 3000, &["owner@example.test"], "700003")],
+            _ => return,
+        };
+        store.save_mail_page(&owner, "round", "source", &arrived).unwrap();
+    }));
+    let started = Instant::now();
+    let found = f.get(&url).await;
+    assert_eq!(found.body["code"], json!("700003"), "{}", found.body);
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert!(found.body.get("skipped").is_none());
+
+    // 一直没有新的：到点返回空，并说明期间收下来过几封太旧的
+    let mut f = Fixture::new();
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    f.refresher.on_call = Some(Arc::new(move |call| {
+        if call == 1 {
+            let old = [
+                code_mail("last-week", NOW - 7 * 24 * 60 * MINUTE, &["owner@example.test"], "700001"),
+                code_mail("stale", NOW - 6 * MINUTE, &["owner@example.test"], "700002"),
+                // 不带验证码的旧邮件和别的条件对不上，不计入
+                mail("old-notice", NOW - 9 * MINUTE, &["owner@example.test"]),
+            ];
+            store.save_mail_page(&owner, "round", "source", &old).unwrap();
+        }
+    }));
+    let none = f.get(&url).await;
+    assert_eq!((&none.body["code"], &none.body["mail"]), (&Value::Null, &Value::Null));
+    assert_eq!(none.body["skipped"], json!(2));
+    // 给了 since 就按 since 算，不受这条限制
+    let since = f.get(&format!("{url}&since={}", NOW - 10 * MINUTE)).await;
+    assert_eq!(since.body["code"], json!("700002"));
+    assert!(since.body.get("skipped").is_none());
+
+    // 本机时钟和邮箱服务器差几分钟也认：四分钟前的算新邮件
+    let mut f = Fixture::new();
+    let (store, owner) = (f.store.clone(), f.owner.clone());
+    f.refresher.on_call = Some(Arc::new(move |_| {
+        store.save_mail_page(&owner, "round", "source", &[code_mail("skewed", NOW - 4 * MINUTE, &["owner@example.test"], "700004")]).unwrap();
+    }));
+    assert_eq!(f.get(&url).await.body["code"], json!("700004"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn 同一个邮箱同时等待的请求有上限() {
+    let mut f = Fixture::new();
+    // 收取一直卡着，等待的请求都停在那里
+    f.refresher.gate = Some(Arc::new(tokio::sync::Notify::new()));
+    let url = format!("/api/code?email=owner@example.test&wait=30&token={KEY}");
+    {
+        let waiting: Vec<_> = (0..WAITERS_PER_MAILBOX).map(|_| Box::pin(f.get(&url))).collect();
+        let mut waiting = waiting;
+        for request in waiting.iter_mut() {
+            assert!(futures::poll!(request.as_mut()).is_pending());
+        }
+        let extra = f.get(&url).await;
+        assert_eq!((extra.status, error_code(&extra)), (429, "too_many_requests"));
+        // 隐藏地址和账号本身算同一个邮箱；别的邮箱不受影响；不等待的请求也不受影响
+        let alias = f.get(&format!("/api/code?email={ALIAS}&wait=30&token={KEY}")).await;
+        assert_eq!(alias.status, 429);
+        let other = f.get(&format!("/api/code?email=other@example.test&wait=1&token={KEY}")).await;
+        assert_eq!(other.status, 200);
+        assert_eq!(f.get(&format!("/api/code?email=owner@example.test&token={KEY}")).await.status, 200);
+        // 令牌不对的请求在占名额之前就被挡掉
+        assert_eq!(f.get("/api/code?email=owner@example.test&wait=30&token=wrong").await.status, 401);
+    }
+    // 那几个请求被中断（客户端断开）以后，名额放开
+    let again = f.get(&format!("/api/code?email=owner@example.test&wait=1&token={KEY}")).await;
+    assert_eq!(again.status, 200);
+    assert!(f.api.waiting.lock().unwrap().is_empty(), "等待结束后不应留下计数");
+}
+
+#[tokio::test(start_paused = true)]
+async fn 先收取再等待时总时长不超过等待的时限() {
+    let mut f = Fixture::new();
+    f.refresher.gate = Some(Arc::new(tokio::sync::Notify::new()));
+    let started = Instant::now();
+    let none = f.get(&format!("/api/code?email=owner@example.test&wait=3&refresh=1&token={KEY}")).await;
+    assert_eq!(none.status, 200);
+    assert_eq!(none.body["code"], Value::Null);
+    // 先收取的那一次卡住了：只陪它等到时限，而不是平时的二十秒
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert_eq!(none.body["waited"], json!(3000));
+    assert_eq!(none.body["refresh"], json!({ "status": "timeout" }));
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
+}
+

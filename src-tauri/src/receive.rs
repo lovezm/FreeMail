@@ -15,6 +15,37 @@ use tauri::{AppHandle, Emitter, State};
 type Shared<'a> = State<'a, Arc<AppState>>;
 type CommandResult<T> = Result<T, AppError>;
 
+/// 补识别旧邮件时一批处理多少封。每批之间放开数据库，界面照常读写。
+const BACKFILL_BATCH: usize = 20;
+/// 第一批补完就通知界面，之后每隔这么多批再通知一次：邮件多的时候列表不用等全部补完才出现标签。
+const BACKFILL_NOTIFY_EVERY: usize = 10;
+
+/// 程序启动时调用：给升级前收下来的旧邮件补上验证码和验证链接的识别结果。在后台分批做。
+pub fn backfill_verifications(app: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut batches = 0usize;
+        loop {
+            match state.core.scan_verifications(BACKFILL_BATCH) {
+                Ok(0) => break,
+                Ok(_) => {
+                    batches += 1;
+                    if batches % BACKFILL_NOTIFY_EVERY == 1 {
+                        let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+                    }
+                }
+                Err(error) => {
+                    eprintln!("给旧邮件补识别验证码时出错：{error}");
+                    break;
+                }
+            }
+        }
+        // 最后一批补完以后再通知一次；什么都没补就不打扰界面
+        if batches > 0 {
+            let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+        }
+    });
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiveFailure {

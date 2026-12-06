@@ -46,7 +46,8 @@ async (p) => {
   const singleItem = group => group.getByRole("menuitem", { name: /右键这封邮件/ });
   const batchItem = group => group.getByRole("menuitem", { name: /所有选中邮件/ });
   const cancel = () => dialog.getByRole("button", { name: "取消", exact: true }).click();
-  const right = async x => { await row(x).click({ button: "right" }); await p.getByRole("menu").waitFor(); };
+  // 上一个菜单还在收起、确认窗口的焦点还没交还时就右键，新菜单会被刚交还的焦点关掉；人点不了这么快，脚本要等一下
+  const right = async x => { await p.getByRole("menu").waitFor({ state: "hidden" }); await row(x).click({ button: "right" }); await p.getByRole("menu").waitFor(); };
   const results = [];
   try {
     assert(data.length >= 10, "请使用模拟账号的「全部收件箱 / 全部邮件」第一页");

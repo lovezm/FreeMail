@@ -5,6 +5,7 @@ pub mod error;
 pub mod export;
 pub mod http;
 pub mod graph;
+mod html;
 pub mod mail_images;
 pub mod local_translate;
 pub mod netroute;

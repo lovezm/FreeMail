@@ -1,16 +1,10 @@
 //! 离线正文只嵌入已经验证的位图，不按文件名、文本片段或模糊前缀匹配 Content-ID。
 //! Graph 和 IMAP 共用这些规则；原始 HTML 始终保持不变。
+use crate::html::{self, Piece};
 use crate::receive::InlineImage;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use html5ever::tokenizer::{
-    BufferQueue, EndTag, StartTag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer,
-    states::RawKind,
-};
 use imagesize::ImageType;
-use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeSet,
-};
+use std::collections::BTreeSet;
 
 pub(crate) const MAX_IMAGES: usize = 12;
 pub(crate) const MAX_IMAGE_BYTES: usize = 512 * 1024;
@@ -30,62 +24,40 @@ pub(crate) fn normalize_cid(raw: &str) -> Option<&str> {
     .then_some(cid)
 }
 
-#[derive(Default)]
-struct RefSink {
-    ids: RefCell<BTreeSet<String>>,
-    template: Cell<usize>,
-}
-impl TokenSink for RefSink {
-    type Handle = ();
-    fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
-        if let TagToken(tag) = token {
-            let name = tag.name.as_ref();
-            if tag.kind == EndTag && name == "template" {
-                self.template.set(self.template.get().saturating_sub(1));
-            }
-            if tag.kind == StartTag {
-                match name {
-                    "template" => self.template.set(self.template.get() + 1),
-                    "script" => return TokenSinkResult::RawData(RawKind::ScriptData),
-                    "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
-                        return TokenSinkResult::RawData(RawKind::Rawtext);
+/// 内容不是标记的元素：里面写着的 `<img>` 不是图片。
+const RAW_TEXT: &[&str] = &[
+    "script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "textarea", "title",
+];
+
+/// 正文里用 `cid:` 引用的图片编号。模板里的、脚本和样式里写着的不算。
+pub(crate) fn references(html: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if html.len() > 4 * 1024 * 1024 {
+        return ids;
+    }
+    let mut template = 0usize;
+    html::scan(html, RAW_TEXT, |piece| {
+        let Piece::Tag(tag) = piece else { return };
+        match (tag.name, tag.closing) {
+            ("template", false) => template += 1,
+            ("template", true) => template = template.saturating_sub(1),
+            ("img", false) if template == 0 && ids.len() < MAX_IMAGES => {
+                if let Some(src) = tag.attr("src") {
+                    let src = src.trim();
+                    if let Some(rest) = src.get(4..)
+                        && src[..4].eq_ignore_ascii_case("cid:")
+                        && rest.len() <= 3 * 255
+                        && let Ok(id) = percent_encoding::percent_decode_str(rest).decode_utf8()
+                        && let Some(id) = normalize_cid(&id)
+                    {
+                        ids.insert(id.to_owned());
                     }
-                    "textarea" | "title" => return TokenSinkResult::RawData(RawKind::Rcdata),
-                    "plaintext" => return TokenSinkResult::Plaintext,
-                    "img" if self.template.get() == 0 && self.ids.borrow().len() < MAX_IMAGES => {
-                        if let Some(attr) =
-                            tag.attrs.iter().find(|a| a.name.local.as_ref() == "src")
-                        {
-                            let src = attr.value.trim();
-                            if let Some(rest) = src.get(4..)
-                                && src[..4].eq_ignore_ascii_case("cid:")
-                                && rest.len() <= 3 * 255
-                                && let Ok(id) =
-                                    percent_encoding::percent_decode_str(rest).decode_utf8()
-                                && let Some(id) = normalize_cid(&id)
-                            {
-                                self.ids.borrow_mut().insert(id.to_owned());
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
+            _ => {}
         }
-        TokenSinkResult::Continue
-    }
-}
-
-pub(crate) fn references(html: &str) -> BTreeSet<String> {
-    if html.len() > 4 * 1024 * 1024 {
-        return BTreeSet::new();
-    }
-    let queue = BufferQueue::default();
-    queue.push_back(html.into());
-    let tok = Tokenizer::new(RefSink::default(), Default::default());
-    let _ = tok.feed(&queue);
-    tok.end();
-    tok.sink.ids.into_inner()
+    });
+    ids
 }
 
 pub(crate) fn allowed_mime(mime: &str) -> Option<&'static str> {

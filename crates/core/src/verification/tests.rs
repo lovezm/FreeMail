@@ -1,3 +1,5 @@
+mod samples;
+
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -366,6 +368,27 @@ fn 只有网页正文的邮件按排版分行() {
 }
 
 #[test]
+fn 看不见的内容不算正文() {
+    for (html, wanted) in [
+        // 字号设成 0 只是让文字看不见，里层重新设了字号的又看得见
+        (r#"<table><tr><td style="font-size:0px;padding:10px"><div style="font-size:13px">shown</div>gone</td></tr></table>"#, "shown"),
+        (r#"<div style="font-size:0">gone<span style="font-size:1em">shown</span><span style="font-size:0.0em">gone</span></div>"#, "shown"),
+        // 藏起来的段落、单元格、列表项没写结束标签：到下一个同类标签为止
+        (r#"<p style="display:none">preview<p>shown</p>"#, "shown"),
+        (r#"<table><tr><td style="display:none">preview<td>shown</td></tr></table>"#, "shown"),
+        (r#"<ul><li style="display:none">gone<li>shown</ul><p hidden>gone</p>"#, "shown"),
+        // 同一个属性写了两次时后写的算数
+        (r#"<div style="display:none;display:block">shown</div><div style="display:block;display:none">gone</div>"#, "shown"),
+        (
+            r#"<span style="visibility:hidden">gone</span><span style="opacity:0">gone</span><span style="max-height:0;overflow:hidden">gone</span>shown"#,
+            "shown",
+        ),
+    ] {
+        assert_eq!(Page::read(html).text, wanted, "{html}");
+    }
+}
+
+#[test]
 fn 很长或刻意构造的内容也很快返回() {
     let mut long = "x".repeat(SCAN_LIMIT + 10);
     long.push_str(" 验证码 482913");
@@ -383,6 +406,11 @@ fn 很长或刻意构造的内容也很快返回() {
         format!("{}482913", "\n".repeat(19_000)),
         "Your verification code was requested. Ticket 482913 and 771204 and 55120394 are pending review today. ".repeat(200),
         "<a href=\"https://example.com/verify\">Verify email</a><div>".repeat(3000),
+        // 链接的 title 当文字用时也有长度上限
+        format!("<a href=\"https://example.com/t\" title=\"{}\"><img src=x></a>", "verify ".repeat(500_000)),
+        format!("<a href=\"https://example.com/t\" title=\"{}\"><img src=x></a>", "verify ".repeat(2_500)).repeat(200),
+        // 一行里很多网址：每个网址只往前看一小段
+        format!("verify {}", format!("{}http://a.b ", "验证 ".repeat(30)).repeat(200)),
     ];
     for text in &heavy {
         let started = Instant::now();

@@ -106,11 +106,15 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       const owners = new Set(members(scope).map((a) => a.id));
       const address = recipient?.trim().toLowerCase();
       // 搜索与筛选照后端的规则做：每个词出现在发件人、主题、收件地址或所属邮箱里；批量地址命中一个就算
-      const terms = [...new Set((query?.text ?? "").toLowerCase().split(/\s+/).filter(Boolean))];
+      // 后端的数据库只会把英文字母转成小写，这里照做，免得预览里搜得到、真实程序里搜不到
+      const lower = (text: string) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+      if ([...(query?.text ?? "").trim()].length > 200) throw new Error("搜索内容最多 200 个字");
+      const terms = [...new Set(lower(query?.text ?? "").split(/\s+/).filter(Boolean))];
       const wanted = new Set((query?.addresses ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean));
+      if (wanted.size > 5000) throw new Error("一次最多按 5000 个收件地址筛选");
       const matches = (r: MailRow) => {
         const to = (r.recipients ?? []).map((x) => x.address);
-        const fields = [r.sender.toLowerCase(), r.subject.toLowerCase(), r.email.toLowerCase(), ...to];
+        const fields = [lower(r.sender), lower(r.subject), lower(r.email), ...to.map(lower)];
         return terms.every((term) => fields.some((field) => field.includes(term)))
           && (!wanted.size || wanted.has(r.email.toLowerCase()) || to.some((x) => wanted.has(x)))
           && (!query?.unread || !r.seen) && (query?.since == null || r.receivedAt >= query.since)

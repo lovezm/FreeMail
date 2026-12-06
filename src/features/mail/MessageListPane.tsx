@@ -196,12 +196,14 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     if (page >= pageCount) {
       setMarked(emptyMailSelection()); setTarget(null); setPage(pageCount - 1);
     }
-    if (selected?.scope === key && !query.data.items.some((r) => r.id === selected.row.id)) select(key, null);
+    // 打开着的邮件不在列表里了：没有筛选时说明它被删了，取消选中。
+    // 有筛选时多半只是不再符合条件（开着「未读」读了一封未读邮件），留着让人读完；真被删掉的在 onRemoved 里取消
+    if (selected?.scope === key && !query.data.items.some((r) => r.id === selected.row.id)) { if (!filter) select(key, null); }
     else if (selected?.scope === key) {
       const fresh = query.data.items.find((r) => r.id === selected.row.id);
       if (fresh && fresh !== selected.row) select(key, fresh);
     }
-  }, [key, query.data, selected, select, page, pageCount, visibleIds]);
+  }, [key, query.data, selected, select, page, pageCount, visibleIds, filter]);
   function go(next: number) {
     select(key, null); setTarget(null); setMarked(emptyMailSelection()); setPage(next);
   }
@@ -220,6 +222,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   function markPage() { setMarked({ ids: new Set(pageIds), anchor: pageIds[0] ?? null }); }
   function onRemoved(removed: number[]) {
     const completed = new Set(removed);
+    if (selected?.scope === key && completed.has(selected.row.id)) select(key, null);
     setMarked(prev => ({
       ids: new Set([...prev.ids].filter(id => !completed.has(id))),
       anchor: prev.anchor !== null && completed.has(prev.anchor) ? null : prev.anchor,
@@ -347,7 +350,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
       }
     }} className="scroll-thin min-h-0 flex-1 overflow-auto">{body}</div>
     <footer className="flex h-9 shrink-0 items-center justify-between gap-1 border-t px-3 text-[11.5px] text-muted-foreground">
-      <span>{query.data && t("mail.count", { count: total })}</span>
+      <span role="status">{query.data && t("mail.count", { count: total })}</span>
       {pageCount > 1 && <div className="flex items-center gap-1"><Button variant="ghost" size="icon-xs" aria-label={t("mail.prev")} disabled={!page} onClick={() => go(page - 1)}><ChevronLeft /></Button>
         <span className="tabular-nums">{page + 1} / {pageCount}</span><Button variant="ghost" size="icon-xs" aria-label={t("mail.next")} disabled={page + 1 >= pageCount} onClick={() => go(page + 1)}><ChevronRight /></Button></div>}
     </footer>

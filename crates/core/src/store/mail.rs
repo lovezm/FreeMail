@@ -58,9 +58,8 @@ fn parse_kind(kind: &str) -> Result<FolderKind> {
 }
 
 /// 邮件列表一行要取的列，顺序和 `sealed_row` 对应。
-/// 搜索内容最多这么多个字、这么多个词；批量筛选最多这么多个收件地址。
+/// 搜索内容最多这么多个字；批量筛选最多这么多个收件地址。
 const SEARCH_TEXT: usize = 200;
-const SEARCH_TERMS: usize = 8;
 const SEARCH_ADDRESSES: usize = 5000;
 const MAIL_ROW_COLUMNS: &str = "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients,m.remote_id,m.verification";
 
@@ -442,9 +441,6 @@ impl Store {
                     return Err(Error::Invalid(format!("搜索内容最多 {SEARCH_TEXT} 个字")));
                 }
                 let terms: BTreeSet<String> = text.split_whitespace().map(str::to_ascii_lowercase).collect();
-                if terms.len() > SEARCH_TERMS {
-                    return Err(Error::Invalid(format!("搜索词最多 {SEARCH_TERMS} 个")));
-                }
                 Some(serde_json::json!(terms).to_string())
             }
         };
@@ -1870,14 +1866,21 @@ mod tests {
         assert_eq!(find(query.filter(Some("alias-two@icloud.test")))?, ["3"]);
         assert_eq!(find(MailQuery { verification: true, ..Default::default() }.filter(None))?, ["4"]);
         assert_eq!(find(MailQuery::default().filter(None))?.len(), 5);
+        // 界面发来的就是这个样子；字段名对不上时报错，而不是悄悄不筛选
+        let sent = r#"{"text":"github","addresses":["alias-two@icloud.test"],"unread":false,"since":30,"verification":false}"#;
+        let query: MailQuery = serde_json::from_str(sent).unwrap();
+        assert_eq!(find(query.filter(None))?, ["3"]);
+        assert!(serde_json::from_str::<MailQuery>(r#"{"text":"github","onlyUnread":true}"#).is_err());
+        assert_eq!(find(serde_json::from_str::<MailQuery>(r#"{"unread":true}"#).unwrap().filter(None))?, ["5", "4", "2", "1"]);
 
         // 太长、太多的条件直接拒绝，不悄悄截断
         let invalid = |filter: MailFilter| matches!(find(filter), Err(Error::Invalid(_)));
         let (fits, long) = ("字".repeat(SEARCH_TEXT), "字".repeat(SEARCH_TEXT + 1));
         assert!(invalid(text(&long)));
         assert!(!invalid(text(&fits)));
-        assert!(invalid(text("a b c d e f g h i")));
-        assert!(!invalid(text("a b c d e f g h h")));
+        // 词数不另外限制：一句话粘进来照常搜
+        assert_eq!(find(text("your sign in code github noreply anna example test a b c d e f"))?, Vec::<String>::new());
+        assert_eq!(find(text("your sign in code github noreply anna example test o e"))?, ["1"]);
         let many: Vec<String> = (0..=SEARCH_ADDRESSES).map(|n| format!("u{n}@example.test")).collect();
         assert!(invalid(MailFilter { addresses: &many, ..Default::default() }));
         assert!(!invalid(MailFilter { addresses: &many[1..], ..Default::default() }));

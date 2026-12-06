@@ -25,12 +25,15 @@ export function useMailScope(): MailScope {
 export interface RecipientFilter { accountId: number; address: string }
 export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFolder): void;
   recipient: RecipientFilter | null; setRecipient(recipient: RecipientFilter | null): void;
-  search: MailSearch; setSearch(change: Partial<MailSearch>): void; clearSearch(): void;
+  search: MailSearch; setSearch(change: Partial<MailSearch>): void;
+  /** 清掉所有搜索与筛选条件。`cleared` 每清一次加一，搜索框据此把还没生效的字也清掉 */
+  clearSearch(): void; cleared: number;
   selected: { scope: string; row: MailRow } | null; select(scope: string, row: MailRow | null): void }>((set) => ({
   folder: "all", setFolder: (folder) => set({ folder, selected: null }),
   recipient: null, setRecipient: (recipient) => set({ recipient, selected: null }),
   // 搜索与筛选跟着列表走，换范围、换文件夹都保留；打开着的邮件不在结果里时由列表自己取消
-  search: NO_SEARCH, setSearch: (change) => set((s) => ({ search: { ...s.search, ...change } })), clearSearch: () => set({ search: NO_SEARCH }),
+  search: NO_SEARCH, setSearch: (change) => set((s) => ({ search: { ...s.search, ...change } })),
+  cleared: 0, clearSearch: () => set((s) => ({ search: NO_SEARCH, cleared: s.cleared + 1 })),
   selected: null, select: (scope, row) => set({ selected: row ? { scope, row } : null }),
 }));
 

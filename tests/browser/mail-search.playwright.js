@@ -1,8 +1,9 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
-// 覆盖：邮件列表上方的搜索框（发件人、主题、收件地址、所属邮箱，多个词同时满足，停下来才查，Esc 和清空按钮）、
-// 未读、今天、验证码三个快速筛选和它们的组合、清除筛选、
-// 按收件地址批量筛选（对话框里粘贴清单、只取邮箱地址、再次打开时回填、取消筛选、数量上限）、
-// 往搜索框里一次粘贴多个邮箱地址自动转成批量筛选、没有结果时的说明和「在所有邮箱里找」、筛选后翻页。
+// 覆盖：邮件列表上方的搜索框（发件人、主题、收件地址、所属邮箱，多个词同时满足，停下来才查，回车立刻查，
+// 输入法组字时不查，Esc 和清空按钮）、未读、今天、验证码三个快速筛选和它们的组合、清除筛选、
+// 筛选状态下打开邮件不会因为它不再符合条件而被关掉、
+// 按收件地址批量筛选（对话框里粘贴清单、只取邮箱地址并列出来、再次打开时回填、取消筛选、数量上限）、
+// 往搜索框里一次粘贴多个邮箱地址先列出来确认再筛选、没有结果时的说明和「在所有邮箱里找」、筛选后翻页。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-search open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=mail-search run-code --filename=tests/browser/mail-search.playwright.js
@@ -108,9 +109,47 @@ async (p) => {
   await shows(await expect({ text: "周报" }), "逐字输入");
   calls = await p.evaluate(() => window.__listCalls.filter(text => text !== null));
   assert(calls.length >= 1 && calls.every(text => text === "周报"), "敲字过程中不应每个字查一次：" + JSON.stringify(calls));
-  await box.fill("评审");
-  await box.press("Enter");
+  // 填字后马上按回车，一百多毫秒内就该查了，等不到停顿的那 250 毫秒
+  const typeInPage = (text, then) => box.evaluate(async (el, [text, then]) => {
+    const set = (value, type = "input") => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
+      el.dispatchEvent(new Event(type, { bubbles: true }));
+    };
+    const pause = ms => new Promise(done => setTimeout(done, ms));
+    window.__listCalls.length = 0;
+    if (then === "enter") {
+      set(text); await pause(40);
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await pause(120);
+    } else if (then === "compose") {
+      // 输入法组字：框里先是拼音，停很久，上屏以后才是要搜的词
+      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      set("zhou'bao"); await pause(600);
+      const during = window.__listCalls.slice();
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, isComposing: true, bubbles: true })); await pause(40);
+      const kept = el.value;
+      set(text); el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: text })); await pause(600);
+      return { during, kept, after: window.__listCalls.slice() };
+    } else {
+      // 敲了字还没生效，就去点别处的按钮
+      set(text); await pause(40);
+      document.querySelector(then).click(); await pause(600);
+    }
+    return window.__listCalls.slice();
+  }, [text, then]);
+  await box.fill("");
+  await shows(everything, "清空");
+  calls = await typeInPage("评审", "enter");
+  assert(calls.includes("评审"), "按回车应立刻查询，不等停顿：" + JSON.stringify(calls));
   await shows(await expect({ text: "评审" }), "回车");
+
+  at("输入法组字时不查");
+  await box.fill("");
+  await shows(everything, "清空");
+  const composed = await typeInPage("周报", "compose");
+  assert(composed.during.every(text => text === null), "组字时框里的拼音不应拿去查：" + JSON.stringify(composed.during));
+  assert(composed.kept === "zhou'bao", "组字时的 Esc 是取消候选，不应清空搜索框");
+  assert(composed.after.includes("周报") && !composed.after.some(text => text?.includes("zhou")), "上屏以后才查：" + JSON.stringify(composed.after));
+  await shows(await expect({ text: "周报" }), "上屏");
 
   at("Esc 和清空按钮");
   await box.press("Escape");
@@ -143,7 +182,41 @@ async (p) => {
   assert(today.total < everything.total && today.items.every(row => row.receivedAt >= midnight), "今天筛选下只应有今天零点以后的邮件");
   results.unread = unread.total; results.today = today.total; results.unreadCodes = unreadCodes.total;
 
+  at("筛选时打开邮件不会被关掉");
+  await chip("今天").click();
+  await chip("未读").click();
+  await shows(unread, "未读");
+  const target = unread.items[2];
+  await p.locator('button[data-mail-id="' + target.id + '"]').click();
+  const reader = p.locator("article").filter({ has: p.getByRole("heading", { name: target.subject, exact: true }) });
+  await reader.waitFor();
+  // 打开即标为已读，这封不再符合「未读」，从列表里出去；阅读窗格要留着
+  const fewer = await expect({ unread: true });
+  assert(fewer.total === unread.total - 1, "打开后这封应变成已读");
+  await shows(fewer, "读过的那封离开未读列表");
+  await p.waitForTimeout(400);
+  assert(await reader.count() === 1, "邮件不再符合筛选条件时，阅读窗格不应被关掉");
+  // 换一个条件、清掉条件，都还留着；回到全部邮件后列表里这一行是选中的
+  await chip("验证码").click();
+  await shows(await expect({ unread: true, verification: true }), "再加一个条件");
+  assert(await reader.count() === 1, "换筛选条件时阅读窗格不应被关掉");
+  await clearAll.click();
+  await shows(everything, "清除");
+  assert(await reader.count() === 1 && await p.locator('button[data-mail-id="' + target.id + '"]').getAttribute("aria-pressed") === "true", "清除筛选后这封仍是打开的");
+  // 真的删掉时才关：在筛选状态下把正在读的这封仅从本机删除
+  await box.fill(target.email);
+  await shows(await expect({ text: target.email }), "按邮箱筛选");
+  await p.locator('button[data-mail-id="' + target.id + '"]').click({ button: "right" });
+  await p.getByRole("menuitem", { name: "仅本地删除右键这封邮件", exact: true }).click();
+  await p.getByRole("alertdialog").getByRole("button", { name: /确认仅本地删除/ }).click();
+  await reader.waitFor({ state: "detached" });
+  await clearAll.click();
+  everything.total -= 1; everything.items = (await expect({})).items;
+  await shows(everything, "删除一封之后");
+  unread.items = (await expect({ unread: true })).items; unread.total = (await expect({ unread: true })).total;
+
   at("清除筛选");
+  await chip("今天").click();
   await box.fill("验证码");
   await chip("未读").click();
   await shows(await expect({ text: "验证码", unread: true, since: midnight }), "三个条件一起");
@@ -163,9 +236,11 @@ async (p) => {
   // 导入格式、尖括号、逗号、重复和大小写混在一起；不是邮箱的东西丢掉
   await area.fill([first.email.toUpperCase() + "----示例密码----备注", "<" + second.email + ">, nobody@example.invalid；" + first.email, "不是邮箱 @@ a@b"].join("\n"));
   await dialog.getByText("认出 3 个邮箱地址", { exact: true }).waitFor();
+  const wanted = [first.email.toLowerCase(), second.email.toLowerCase(), "nobody@example.invalid"];
+  const listed = dialog.getByRole("list", { name: "认出的邮箱地址" }).getByRole("listitem");
+  assert((await listed.allInnerTexts()).join() === wanted.join(), "筛选前应把认出的地址原样列出来：" + (await listed.allInnerTexts()).join());
   await dialog.getByRole("button", { name: "筛选", exact: true }).click();
   await dialog.waitFor({ state: "detached" });
-  const wanted = [first.email.toLowerCase(), second.email.toLowerCase(), "nobody@example.invalid"];
   const byAddresses = await expect({ addresses: wanted });
   await shows(byAddresses, "批量收件地址");
   const both2 = (await expect({}, { kind: "accounts", ids: [first.id] })).total + (await expect({}, { kind: "accounts", ids: [second.id] })).total;
@@ -195,6 +270,18 @@ async (p) => {
   await dialog.waitFor({ state: "detached" });
   await shows(everything, "取消批量筛选");
   assert(await addressChip.innerText() === "批量收件地址…", "取消后按钮应恢复原样");
+  // 把框里的地址删光再点筛选，也是取消
+  await addressChip.click();
+  await area.fill(third.email);
+  await dialog.getByRole("button", { name: "筛选", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+  await shows(await expect({ addresses: [third.email.toLowerCase()] }), "按一个地址筛选");
+  await quiet();
+  await addressChip.click();
+  await area.fill("");
+  await dialog.getByRole("button", { name: "筛选", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+  await shows(everything, "删光地址后筛选");
 
   at("数量上限");
   await addressChip.click();
@@ -207,7 +294,13 @@ async (p) => {
 
   at("往搜索框里粘贴一批地址");
   await quiet();
-  assert(await paste(second.email + "\n" + third.email + "----密码"), "一次粘贴两个以上地址时，不应把它们填进搜索框");
+  assert(await paste(second.email + "----示例密码\n" + third.email + " 备注"), "一次粘贴两个以上地址时，不应把它们填进搜索框");
+  // 先在对话框里列出认出的地址，确认以后才筛选；框里只有地址，粘贴内容里别的东西不带进来
+  await area.waitFor();
+  assert(await area.inputValue() === second.email.toLowerCase() + "\n" + third.email.toLowerCase(), "对话框里应只有认出的地址：" + await area.inputValue());
+  await shows(everything, "确认之前不筛选");
+  await dialog.getByRole("button", { name: "筛选", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
   const pasted = await expect({ addresses: [second.email.toLowerCase(), third.email.toLowerCase()] });
   await shows(pasted, "粘贴两个地址");
   assert(await box.inputValue() === "" && await addressChip.innerText() === "收件地址 2 个", "粘贴的地址应变成批量筛选，搜索框保持为空");
@@ -231,11 +324,21 @@ async (p) => {
   const elsewhere = await expect({ text: second.email });
   await shows(elsewhere, "换到所有邮箱");
   assert(elsewhere.total > 0 && elsewhere.items.every(row => row.email === second.email), "换到所有邮箱后应找到另一个邮箱里的邮件");
-  await box.fill("还是没有");
+  // 让别的条件（一个谁都没用过的收件地址）把结果筛空，搜索框本身是空的
+  await box.fill("");
+  await shows(everything, "清空搜索框");
+  await addressChip.click();
+  await area.fill("nobody@example.invalid");
+  await dialog.getByRole("button", { name: "筛选", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
   const empty = p.getByRole("heading", { name: "没有符合条件的邮件" });
   await empty.waitFor();
-  await empty.locator("..").getByRole("button", { name: "清除筛选", exact: true }).click();
+  await empty.locator("..").getByRole("button", { name: "清除筛选", exact: true }).evaluate(el => { el.dataset.qaClear = "1"; });
+  // 框里刚敲了字、还没生效就点「清除筛选」：不能过一会儿又被这几个字筛一遍
+  await typeInPage("周报", "[data-qa-clear]");
+  assert(await box.inputValue() === "", "清除筛选应连搜索框里还没生效的字一起清掉");
   await shows(everything, "空状态里清除筛选");
+  assert(!(await clearAll.count()), "清除之后不应又冒出筛选条件");
 
   at("筛选后翻页");
   await chip("未读").click();

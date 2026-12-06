@@ -265,7 +265,7 @@ pub struct MailFilter<'a> {
 
 /// 界面上的搜索与筛选条件，随邮件列表命令传进来；都不填就是不筛选。
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct MailQuery {
     pub text: String,
     pub addresses: Vec<String>,

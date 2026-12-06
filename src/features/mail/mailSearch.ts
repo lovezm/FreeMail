@@ -24,28 +24,35 @@ export function toMailQuery(search: MailSearch, midnight: number): MailQuery | n
   return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.today ? midnight : null, verification: search.verification };
 }
 
-const ADDRESS = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
-// 导入格式里隔开各栏的东西：三个以上连字符（两个的留着，国际化域名里有）、竖线、制表符、冒号
-const FIELD = /^(-{3,}|[|\t:：])$/;
-const TOKENS = /(-{3,}|[|\t:：]|[^\S\t]+|[,;，；、])/;
+const LOCAL = /[a-z0-9._%+-]/i;
+// 域名各段只有字母、数字和连字符，最后一段只有字母（或国际化域名的 xn-- 写法），后面不能还连着字母数字。
+// 这样粘在地址后面的东西（「邮箱--密码」「邮箱/密码」）不会被算进地址里
+const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:xn--[a-z0-9-]{1,59}|[a-z]{2,24})(?![a-z0-9])(?!\.[a-z0-9])/i;
+// 地址后面紧跟着制表符或这些符号，说明这一行是「邮箱、密码、备注」这样分栏的，后面几栏不要
+const COLUMN = /^(?:\t|[^\S\t]*[-|｜:：/\\#=_~—–])/;
 /**
  * 从粘贴的文字里取出邮箱地址，结果是小写、不重复的，保持出现的先后。
- * 每行一个、用逗号或空格隔开的清单都可以。「邮箱----密码」这类导入格式也可以：
- * 一行里邮箱地址后面跟着分栏符时，这一行只取到这里，后面的密码即使长得像邮箱也不要。
+ * 每行一个、用逗号或空格隔开的清单、带显示名的写法都可以。「邮箱----密码」这类分栏的清单，
+ * 一行里取到第一个地址为止。用空格或逗号分栏时分不出哪个是密码，所以界面在筛选前会把认出的地址列出来。
  */
 export function parseAddresses(text: string): string[] {
   const found = new Set<string>();
-  for (const line of text.split(/\r?\n/)) {
-    let taken = false;
-    for (const piece of line.split(TOKENS)) {
-      if (FIELD.test(piece)) {
-        if (taken) break;
-        continue;
-      }
-      const address = piece.replace(/^[<("'“‘（【[]+|[>)"'”’）】\].。]+$/g, "").toLowerCase();
-      if (!ADDRESS.test(address)) continue;
-      found.add(address);
-      taken = true;
+  for (const line of text.split(/\r\n|[\r\n]/)) {
+    let from = 0;
+    for (let at = line.indexOf("@", from); at >= 0; at = line.indexOf("@", from)) {
+      from = at + 1;
+      // 往左取 @ 前面的部分；连着两个连字符是分栏符，不往前越过
+      let start = at;
+      while (start > 0 && at - start < 64 && LOCAL.test(line[start - 1]) && line.slice(start - 2, start) !== "--") start--;
+      while (start < at && !/[a-z0-9]/i.test(line[start])) start++;
+      const domain = DOMAIN.exec(line.slice(at + 1, at + 256));
+      if (start === at || !domain) continue;
+      // 网址里「用户名:密码@主机」的那一段不是邮箱
+      if (line.slice(line.slice(0, at).search(/\S*$/), at).includes("://")) continue;
+      const end = at + 1 + domain[0].length;
+      found.add(line.slice(start, end).toLowerCase());
+      if (COLUMN.test(line.slice(end, end + 16))) break;
+      from = end;
     }
   }
   return [...found];

@@ -34,6 +34,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0013_auto_receive.sql")),
     Migration::Schema(include_str!("../migrations/0014_proxies.sql")),
     Migration::Schema(include_str!("../migrations/0015_viewed_mail.sql")),
+    Migration::Schema(include_str!("../migrations/0016_folder_state.sql")),
 ];
 
 enum Migration {
@@ -1162,6 +1163,14 @@ fn conversion_error(index: usize, error: Error) -> rusqlite::Error {
         rusqlite::types::Type::Text,
         Box::new(std::io::Error::other(error.to_string())),
     )
+}
+
+#[cfg(test)]
+impl Store {
+    /// 测试里直接改库，造出正常操作到不了的状态。
+    pub(crate) fn execute_for_test(&self, sql: &str) -> Result<usize> {
+        Ok(self.conn().execute(sql, [])?)
+    }
 }
 
 #[cfg(test)]

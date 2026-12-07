@@ -69,6 +69,9 @@ fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
                 false => serde_json::json!({"id": id, "isRead": read}),
             })
             .collect()
+    } else if rest.contains("$top=50&") {
+        // 只看最新一页：按编号倒着排当作从新到旧，最多 50 封
+        server.inbox.iter().rev().take(50).map(|(id, read)| message(id, *read)).collect()
     } else {
         server.inbox.iter().map(|(id, read)| message(id, *read)).collect()
     };
@@ -452,6 +455,122 @@ async fn 第一次收下来的不算新邮件且全部已读会写回服务器()
     assert!(f.server.lock().unwrap().inbox.values().all(|read| *read), "服务器上也都标成已读");
     // 没有未读了再点一次：什么也不做
     assert_eq!(f.core.mark_all_read(&MailScope::All, FolderView::All)?, (0, vec![]));
+    Ok(())
+}
+
+impl Fixture {
+    async fn receive_auto(&self) -> crate::Result<()> {
+        self.core.receive_account_auto(&self.account, |_| {}).await
+    }
+    /// 这一段时间里发给 Graph 的清单请求：（完整清单的次数，只看最新一页的次数）
+    fn listing_kinds(&self, before: usize) -> (usize, usize) {
+        let calls = self.graph_calls(before);
+        let full = calls.iter().filter(|c| c.url.contains("/inbox/messages?$top=1000")).count();
+        let newest = calls.iter().filter(|c| c.url.contains("/inbox/messages?$top=50")).count();
+        (full, newest)
+    }
+}
+
+#[tokio::test]
+async fn 自动收取最近对过账的邮箱只找新邮件() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    // 程序刚开：照常对账
+    f.receive_auto().await?;
+    assert_eq!(f.cache().len(), 2);
+
+    // 服务器上：别处读了 m1、删了 m2、来了 m3
+    {
+        let mut server = f.server.lock().unwrap();
+        server.inbox.insert("m1".into(), true);
+        server.inbox.remove("m2");
+        server.inbox.insert("m3".into(), false);
+    }
+    let before = f.http.calls().len();
+    f.receive_auto().await?;
+    assert_eq!(f.listing_kinds(before), (0, 1), "只看最新一页");
+    // 只下载了新邮件；已读和删除这一轮不同步
+    assert_eq!(f.cache(), rows(&[("m1", false), ("m2", false), ("m3", false)]));
+
+    // 手动收取照常对账
+    let before = f.http.calls().len();
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.listing_kinds(before), (1, 0));
+    assert_eq!(f.cache(), rows(&[("m1", true), ("m3", false)]));
+
+    // 隔了很久没对账（或者程序重开过）：自动收取也照常对账
+    f.server.lock().unwrap().inbox.remove("m3");
+    f.core.reconciled.lock().unwrap().remove(&f.account.id);
+    let before = f.http.calls().len();
+    f.receive_auto().await?;
+    assert_eq!(f.listing_kinds(before), (1, 0));
+    assert_eq!(f.cache(), rows(&[("m1", true)]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn 最新一页全是新邮件时改回照常对账() -> crate::Result<()> {
+    let f = Fixture::new(&[("m00", false)]);
+    f.receive_auto().await?;
+    {
+        let mut server = f.server.lock().unwrap();
+        for n in 1..=60 {
+            server.inbox.insert(format!("n{n:02}"), false);
+        }
+    }
+    let before = f.http.calls().len();
+    f.receive_auto().await?;
+    // 最新的 50 封都是本地没有的：新邮件可能不止这些，改回照常对账
+    assert_eq!(f.listing_kinds(before), (1, 1));
+    assert_eq!(f.cache().len(), 61);
+    Ok(())
+}
+
+#[tokio::test]
+async fn 对账助手只在确实没变时才跳过() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    f.receive(ReceiveMode::Sync).await?;
+    let account = f.core.get_account(f.account.id)?;
+    let source = f.store.mail_locator(f.id_of("m1"))?.source_key.expect("收下来的邮件有来源");
+    let folder = "收件箱";
+    let now = FolderState { validity: 7, uid_next: Some(9), exists: Some(1), mod_seq: Some(40) };
+    let mut hooks = Reconciler { core: &f.core, account: &account, source: &source, history_days: 365, newest_only: false };
+    assert!(!hooks.unchanged(folder, &now)?, "没记过就不能跳过");
+    hooks.finished(folder, &now)?;
+    assert!(hooks.unchanged(folder, &now)?);
+    assert_eq!(hooks.new_since(folder, &now)?, None, "照常对账时不只找新邮件");
+
+    // 任何一个数变了都不跳过
+    for changed in [
+        FolderState { uid_next: Some(10), ..now },
+        FolderState { exists: Some(2), ..now },
+        FolderState { mod_seq: Some(41), ..now },
+        FolderState { validity: 8, ..now },
+    ] {
+        assert!(!hooks.unchanged(folder, &changed)?, "{changed:?}");
+    }
+    // 没有 HIGHESTMODSEQ 看不出标记改没改
+    let plain = FolderState { mod_seq: None, ..now };
+    hooks.finished(folder, &plain)?;
+    assert!(!hooks.unchanged(folder, &plain)?);
+    hooks.finished(folder, &now)?;
+
+    // "只收最近多少天"改过：要重新对账补范围里缺的
+    let mut longer = Reconciler { history_days: 730, ..hooks };
+    assert!(!longer.unchanged(folder, &now)?);
+    assert_eq!(Reconciler { newest_only: true, ..longer }.new_since(folder, &now)?, None);
+
+    // 只找新邮件：起点是上次的 UIDNEXT；编号空间换过就不作数
+    let mut light = Reconciler { core: &f.core, account: &account, source: &source, history_days: 365, newest_only: true };
+    assert_eq!(light.new_since(folder, &now)?, Some(9));
+    assert_eq!(light.new_since(folder, &FolderState { validity: 8, ..now })?, None);
+
+    // 还有要补收件人的旧缓存：不跳过
+    f.store.execute_for_test("UPDATE received_mail SET recipients=NULL")?;
+    assert!(!light.unchanged(folder, &now)?);
+
+    // 全量收取以后忘掉，下一轮照常对账
+    f.receive(ReceiveMode::Full).await?;
+    assert!(f.store.folder_state(account.id, &source, folder)?.is_none());
     Ok(())
 }
 

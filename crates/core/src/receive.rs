@@ -384,6 +384,54 @@ pub(crate) struct FolderListing {
     pub older: HashSet<String>,
 }
 
+/// 打开一个 IMAP 文件夹时服务器报的几个数。四个都没变，说明从上次到现在文件夹里什么也没变：
+/// 没来新邮件（UIDNEXT），没删邮件（EXISTS），没改过已读等标记（HIGHESTMODSEQ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FolderState {
+    pub validity: u32,
+    pub uid_next: Option<u32>,
+    pub exists: Option<u32>,
+    /// 服务器支持 CONDSTORE 时才有
+    pub mod_seq: Option<u64>,
+}
+
+/// 增量收取时，收取过程问调用方的几件事。调用方据此决定一个文件夹是整个跳过、只找新邮件，还是照常对账。
+pub(crate) trait SyncHooks: Send {
+    /// 这个文件夹和上次对完账时一模一样，可以整个跳过。只在 IMAP 问。
+    fn unchanged(&mut self, _folder: &str, _now: &FolderState) -> crate::Result<bool> {
+        Ok(false)
+    }
+    /// 只找新邮件、不对账时，从哪个邮件编号往后找；`None` 是照常对账。只在 IMAP 问。
+    fn new_since(&mut self, _folder: &str, _now: &FolderState) -> crate::Result<Option<u32>> {
+        Ok(None)
+    }
+    /// 只看最新的一页、不对账。只在 Graph 问。
+    fn newest_only(&mut self, _folder: &str) -> bool {
+        false
+    }
+    /// 照常对账：收到完整清单，返回要下载的邮件标识。
+    fn choose(&mut self, listing: &FolderListing) -> crate::Result<Vec<String>>;
+    /// 只找新邮件时：从这些标识里挑出要下载的（本地没有、没有"仅从本机删除"过、不早于日期范围的）。
+    fn pick_new(&mut self, _folder: &str, _candidates: &[String], _older: &HashSet<String>) -> crate::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// 照常对完账、要下载的也都下载完了。IMAP 在这时记下文件夹状态，下一轮用来比。
+    fn finished(&mut self, _folder: &str, _state: &FolderState) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// 只给出对账函数的简单用法：从不跳过，也不只找新邮件。
+#[cfg(test)]
+pub(crate) struct ChooseOnly<F>(pub F);
+
+#[cfg(test)]
+impl<F: FnMut(&FolderListing) -> crate::Result<Vec<String>> + Send> SyncHooks for ChooseOnly<F> {
+    fn choose(&mut self, listing: &FolderListing) -> crate::Result<Vec<String>> {
+        (self.0)(listing)
+    }
+}
+
 /// 本地缓存里一封邮件的状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocalState {

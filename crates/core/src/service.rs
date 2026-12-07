@@ -146,6 +146,9 @@ pub struct Core {
     store: Arc<Store>,
     tokens: TokenManager,
     mailbox_locks: Mutex<HashMap<i64, Weak<tokio::sync::Mutex<()>>>>,
+    /// 各邮箱上次照常对完账（增量或全量）的时刻。自动收取据此决定这一轮是不是只找新邮件。
+    /// 只记在内存里：程序重开后第一轮照常对账
+    reconciled: Mutex<HashMap<i64, std::time::Instant>>,
     tester: Arc<dyn ChannelTester>,
     http: Arc<dyn HttpClient>,
 }
@@ -169,6 +172,7 @@ impl Core {
         Self {
             tokens: TokenManager::new(store.clone(), http.clone()),
             mailbox_locks: Mutex::new(HashMap::new()),
+            reconciled: Mutex::new(HashMap::new()),
             store,
             tester,
             http,

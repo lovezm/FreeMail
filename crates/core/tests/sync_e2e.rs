@@ -172,6 +172,16 @@ impl Local {
         downloaded
     }
 
+    /// 像后台自动收取那样收一次，返回这次下载了正文的邮件数。
+    async fn auto(&self) -> usize {
+        let mut downloaded = 0;
+        self.core
+            .receive_account_auto(&self.account, |n| downloaded += n)
+            .await
+            .expect("自动收取失败");
+        downloaded
+    }
+
     /// 本地缓存里这个账号的全部来信。
     fn rows(&self) -> Vec<MailRow> {
         let scope = MailScope::Accounts { ids: vec![self.account.id] };
@@ -537,3 +547,45 @@ async fn verify_real_server(local: &Local, other: &mut Other) {
     assert_eq!(inbox(local).iter().filter(|row| row.seen).count(), read_on_server(&original));
     println!("已读状态已改回：服务器收件箱和验证前一致");
 }
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 自动收取最近对过账时只找新邮件() {
+    let user = fresh_user("auto");
+    let server = Server::dovecot();
+    let mut other = Other::login(&server, &user).await;
+    other.deliver("a1").await;
+    other.deliver("a2").await;
+    let local = Local::new("auto", &server, &user).await;
+
+    // 程序刚开：照常对账
+    assert_eq!(local.auto().await, 2);
+
+    // 别处读了 a1、删了 a2，又来了 a3：只下载 a3，已读和删除留到下次对账
+    let uids: Vec<u32> = other.inbox().await.into_keys().collect();
+    other.store(uids[0], r"+FLAGS (\Seen)").await;
+    other.delete(uids[1]).await;
+    other.deliver("a3").await;
+    assert_eq!(local.auto().await, 1);
+    assert_eq!(local.seen(), states(&[("a1", false), ("a2", false), ("a3", false)]));
+
+    // 没有新邮件：什么也不下载
+    assert_eq!(local.auto().await, 0);
+
+    // 手动收取照常对账，已读和删除跟上
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(local.seen(), states(&[("a1", true), ("a3", false)]));
+    // Dovecot 支持 CONDSTORE：对完账记下的文件夹状态里有 HIGHESTMODSEQ，下一轮没变就能跳过
+    let db = rusqlite::Connection::open(local.dir.join("freemail.db")).unwrap();
+    let mod_seq: Option<i64> = db.query_row("SELECT mod_seq FROM mail_folder_state", [], |r| r.get(0)).unwrap();
+    assert!(mod_seq.is_some(), "没读到 HIGHESTMODSEQ");
+    // 对完账再收一次：服务器没变，什么也不变
+    assert_eq!(local.receive(ReceiveMode::Sync).await, 0);
+    assert_eq!(local.seen(), states(&[("a1", true), ("a3", false)]));
+
+    // 再来一封：只找新邮件也收得到
+    other.deliver("a4").await;
+    assert_eq!(local.auto().await, 1);
+    assert_eq!(local.mails().len(), 3);
+}
+

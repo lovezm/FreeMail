@@ -10,7 +10,7 @@ use crate::{
     Error, Result,
     http::HttpClient,
     receive::{
-        FetchedMail, FolderKind, FolderListing, ReceiveFolders, RecipientKind, RemoteState,
+        FetchedMail, FolderKind, FolderListing, ReceiveFolders, RecipientKind, RemoteState, SyncHooks,
         collect_recipients, display_address,
     },
 };
@@ -237,17 +237,20 @@ fn is_older(received: Option<&str>, since: Option<i64>) -> bool {
     }
 }
 
-/// 增量：每个文件夹先取一份只含标识和已读状态的清单交给 `choose`，只下载它点名的邮件。
+/// 只看最新的邮件时一次取多少封。整页都是本地没有的，说明新邮件可能不止这些，改回照常对账。
+const NEWEST: usize = 50;
+
+/// 增量：每个文件夹先取一份只含标识和已读状态的清单交给 `hooks.choose`，只下载它点名的邮件。
 ///
 /// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。给了 `since` 时，
-/// 清单里会标出那以前的邮件（`older`）。
-/// 返回值是这次处理过的文件夹名。
-pub(crate) async fn sync<F>(
+/// 清单里会标出那以前的邮件（`older`）。`hooks.newest_only` 说只找新邮件时，只取最新的一页，
+/// 不对账。返回值是这次处理过的文件夹名。
+pub(crate) async fn sync_with<F>(
     http: &dyn HttpClient,
     token: impl Fn() -> F + Send,
     folders: ReceiveFolders,
     since: Option<i64>,
-    mut choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
+    hooks: &mut dyn SyncHooks,
     mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<Vec<String>>
 where
@@ -255,17 +258,15 @@ where
 {
     let mut present = Vec::new();
     for (well_known, label, kind) in folder_table(folders) {
-        let mut mails = Vec::new();
-        let mut older = HashSet::new();
-        let mut next = Some(format!(
-            "{BASE}me/mailFolders/{well_known}/messages{LISTING}"
-        ));
-        let mut visited = HashSet::new();
-        while let Some(raw) = next {
-            if !visited.insert(graph_url(&raw)?) {
-                return Err(Error::Protocol("Graph 返回了重复的翻页地址".into()));
-            }
-            let page: StatePage = get(http, &token().await?, &raw).await?;
+        present.push((*label).to_owned());
+        let mut wanted = None;
+        if hooks.newest_only(label) {
+            let url = format!(
+                "{BASE}me/mailFolders/{well_known}/messages?$top={NEWEST}&$select=id,isRead,receivedDateTime&$orderby=receivedDateTime%20desc"
+            );
+            let page: StatePage = get(http, &token().await?, &url).await?;
+            let mut candidates = Vec::with_capacity(page.value.len());
+            let mut older = HashSet::new();
             for state in page.value {
                 if state.id.is_empty() {
                     return Err(Error::Protocol("Graph 未返回有效邮件标识".into()));
@@ -273,21 +274,39 @@ where
                 if is_older(state.received_date_time.as_deref(), since) {
                     older.insert(state.id.clone());
                 }
-                mails.push(RemoteState {
-                    remote_id: state.id,
-                    seen: state.is_read,
-                });
+                candidates.push(state.id);
             }
-            next = page.next;
+            let picked = hooks.pick_new(label, &candidates, &older)?;
+            if !(candidates.len() >= NEWEST && picked.len() == candidates.len()) {
+                wanted = Some(picked);
+            }
         }
-
-        let wanted = choose(&FolderListing {
-            folder: (*label).to_owned(),
-            kind: *kind,
-            mails,
-            older,
-        })?;
-        present.push((*label).to_owned());
+        let wanted = match wanted {
+            Some(wanted) => wanted,
+            None => {
+                let mut mails = Vec::new();
+                let mut older = HashSet::new();
+                let mut next = Some(format!("{BASE}me/mailFolders/{well_known}/messages{LISTING}"));
+                let mut visited = HashSet::new();
+                while let Some(raw) = next {
+                    if !visited.insert(graph_url(&raw)?) {
+                        return Err(Error::Protocol("Graph 返回了重复的翻页地址".into()));
+                    }
+                    let page: StatePage = get(http, &token().await?, &raw).await?;
+                    for state in page.value {
+                        if state.id.is_empty() {
+                            return Err(Error::Protocol("Graph 未返回有效邮件标识".into()));
+                        }
+                        if is_older(state.received_date_time.as_deref(), since) {
+                            older.insert(state.id.clone());
+                        }
+                        mails.push(RemoteState { remote_id: state.id, seen: state.is_read });
+                    }
+                    next = page.next;
+                }
+                hooks.choose(&FolderListing { folder: (*label).to_owned(), kind: *kind, mails, older })?
+            }
+        };
 
         for id in wanted {
             let mut url = scoped_message(*kind, &id)?;
@@ -302,6 +321,22 @@ where
         }
     }
     Ok(present)
+}
+
+/// 和 `sync_with` 一样，只是每个文件夹都照常对账：只给出对账函数 `choose`。
+#[cfg(test)]
+pub(crate) async fn sync<F>(
+    http: &dyn HttpClient,
+    token: impl Fn() -> F + Send,
+    folders: ReceiveFolders,
+    since: Option<i64>,
+    choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
+    save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
+) -> Result<Vec<String>>
+where
+    F: std::future::Future<Output = Result<String>> + Send,
+{
+    sync_with(http, token, folders, since, &mut crate::receive::ChooseOnly(choose), save).await
 }
 
 /// 普通收信不扫描已发送、草稿或已删除文件夹；“已发送”也不触碰收件箱。

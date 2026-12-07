@@ -3,7 +3,7 @@ mod cid;
 mod sections;
 mod seen;
 mod trash;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 pub(crate) use seen::{SeenRequest, store_seen};
 pub use trash::{permanent_delete, trash};
@@ -22,8 +22,8 @@ use super::{
 use crate::{
     Error, Result,
     receive::{
-        FetchedMail, FolderKind, FolderListing, ReceiveFolders, Recipient, RecipientKind,
-        RemoteState, collect_recipients, display_address,
+        FetchedMail, FolderKind, FolderListing, FolderState, ReceiveFolders, Recipient, RecipientKind,
+        RemoteState, SyncHooks, collect_recipients, display_address,
     },
 };
 
@@ -185,20 +185,47 @@ pub async fn fetch(
     walk(endpoint, auth, scope, since, None, save).await.map(|_| ())
 }
 
-/// 增量：每个文件夹先取一份不含正文的清单交给 `choose`，只下载它点名的邮件。
+/// 增量：每个文件夹先取一份不含正文的清单交给 `hooks.choose`，只下载它点名的邮件。
 ///
 /// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。给了 `since` 时，
-/// 清单里会标出那天以前的邮件（`older`）。
+/// 清单里会标出那天以前的邮件（`older`）。打开文件夹后先问 `hooks`：和上次一样就整个跳过；
+/// 只找新邮件时不取清单，只查起点以后的编号。
 /// 返回值是这次在服务器上看到的文件夹名，调用方据此清掉已经不存在的文件夹的缓存。
+pub(crate) async fn sync_with(
+    endpoint: &ImapEndpoint,
+    auth: &ImapAuth,
+    scope: ReceiveFolders,
+    since: Option<i64>,
+    hooks: &mut dyn SyncHooks,
+    save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
+) -> Result<Vec<String>> {
+    walk(endpoint, auth, scope, since, Some(hooks), save).await
+}
+
+/// 和 `sync_with` 一样，只是每个文件夹都照常对账：只给出对账函数 `choose`。
+#[cfg(test)]
 pub(crate) async fn sync(
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
     scope: ReceiveFolders,
     since: Option<i64>,
-    mut choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
+    choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
     save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<Vec<String>> {
-    walk(endpoint, auth, scope, since, Some(&mut choose), save).await
+    sync_with(endpoint, auth, scope, since, &mut crate::receive::ChooseOnly(choose), save).await
+}
+
+/// 只接受属于当前文件夹当前编号空间的标识。保持调用方给的先后顺序
+/// （新邮件排在要补齐的旧缓存前面），只去掉重复项。
+fn uids_of(wanted: &[String], validity: u32) -> Vec<u32> {
+    let mut picked = BTreeSet::new();
+    wanted
+        .iter()
+        .filter_map(|id| trash::remote_uid(id).ok())
+        .filter(|(v, _)| *v == validity)
+        .map(|(_, uid)| uid)
+        .filter(|uid| picked.insert(*uid))
+        .collect()
 }
 
 /// `SEARCH SINCE` 用的日期：服务器按天比（不看时分），所以取那一刻所在的那天，宁多勿少。
@@ -209,7 +236,6 @@ fn search_date(since_ms: i64) -> String {
         .to_string()
 }
 
-type Chooser<'a> = &'a mut (dyn FnMut(&FolderListing) -> Result<Vec<String>> + Send);
 
 /// 取文件夹里全部邮件的编号和已读状态，不取正文。`ids` 是刚查到的全部编号（已排序）。
 async fn listing(
@@ -271,13 +297,15 @@ async fn walk(
     auth: &ImapAuth,
     scope: ReceiveFolders,
     since: Option<i64>,
-    mut choose: Option<Chooser<'_>>,
+    mut hooks: Option<&mut dyn SyncHooks>,
     mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<Vec<String>> {
     let mut present = Vec::new();
     let mut session = conn::connect(endpoint, auth, |_, _| {}).await?;
     let caps = conn::identify(&mut session).await?;
     let list = list_command(&caps);
+    // 支持 CONDSTORE 的服务器打开文件夹时会报 HIGHESTMODSEQ：标记一改它就变
+    let condstore = hooks.is_some() && has_extension(&caps, "CONDSTORE");
     let mut folders = BTreeMap::new();
     command(&mut session, list, "列出文件夹", |r| {
         if let Response::MailboxData(MailboxDatum::List(info)) = r
@@ -319,64 +347,81 @@ async fn walk(
             continue;
         }
         let folder = utf7::decode(&raw);
-        let mut validity = None;
-        command(
-            &mut session,
-            &format!("EXAMINE {}", quote_folder(&raw)?),
-            "只读打开文件夹",
-            |r| {
-                if let Response::Data { outcome, .. } | Response::Done { outcome, .. } = r
-                    && let Some(ResponseCode::UidValidity(v)) = outcome.code
-                {
-                    validity = Some(v);
-                }
-                Ok(())
-            },
-        )
+        let (mut validity, mut uid_next, mut exists, mut mod_seq) = (None, None, None, None);
+        let quoted = quote_folder(&raw)?;
+        let examine = if condstore { format!("EXAMINE {quoted} (CONDSTORE)") } else { format!("EXAMINE {quoted}") };
+        command(&mut session, &examine, "只读打开文件夹", |r| {
+            match r {
+                Response::Data { outcome, .. } | Response::Done { outcome, .. } => match &outcome.code {
+                    Some(ResponseCode::UidValidity(v)) => validity = Some(*v),
+                    Some(ResponseCode::UidNext(v)) => uid_next = Some(*v),
+                    Some(ResponseCode::HighestModSeq(v)) => mod_seq = Some(*v),
+                    _ => {}
+                },
+                Response::MailboxData(MailboxDatum::Exists(n)) => exists = Some(*n),
+                _ => {}
+            }
+            Ok(())
+        })
         .await?;
         let validity = validity
             .filter(|v| *v != 0)
             .ok_or_else(|| Error::Protocol(format!("文件夹「{folder}」缺少有效的 UIDVALIDITY")))?;
-        let recent = match since {
-            Some(since) => Some(search(&mut session, &format!("SINCE {}", search_date(since))).await?),
-            None => None,
-        };
-        let mut ids = match (&choose, &recent) {
-            // 全量又限了日期：只要那天以后的
-            (None, Some(recent)) => recent.clone(),
-            _ => search(&mut session, "ALL").await?,
-        };
-        if let Some(choose) = choose.as_mut() {
-            // 增量的清单还是要全部：本地已有的更早的邮件也要知道它在服务器上还在不在、读没读
-            let mails = listing(&mut session, validity, &ids).await?;
-            let older = match &recent {
-                Some(recent) => {
-                    let recent: BTreeSet<u32> = recent.iter().copied().collect();
-                    ids.iter()
-                        .filter(|uid| !recent.contains(uid))
-                        .map(|uid| format!("imap:{validity}:{uid}"))
-                        .collect()
-                }
-                None => Default::default(),
-            };
-            let wanted = choose(&FolderListing {
-                folder: folder.clone(),
-                kind,
-                mails,
-                older,
-            })?;
-            // 只接受属于当前文件夹当前编号空间的标识。保持调用方给的先后顺序
-            // （新邮件排在要补齐的旧缓存前面），只去掉重复项。
-            let mut picked = BTreeSet::new();
-            ids = wanted
-                .iter()
-                .filter_map(|id| trash::remote_uid(id).ok())
-                .filter(|(v, _)| *v == validity)
-                .map(|(_, uid)| uid)
-                .filter(|uid| picked.insert(*uid))
-                .collect();
-        }
+        let now = FolderState { validity, uid_next, exists, mod_seq };
         present.push(folder.clone());
+        // 照常对账（增量）时，下载完要告诉调用方，让它记下这一次的文件夹状态
+        let mut reconciled = false;
+        let ids = match hooks.as_mut() {
+            None => match since {
+                // 全量又限了日期：只要那天以后的
+                Some(since) => search(&mut session, &format!("SINCE {}", search_date(since))).await?,
+                None => search(&mut session, "ALL").await?,
+            },
+            Some(hooks) => {
+                if hooks.unchanged(&folder, &now)? {
+                    continue;
+                }
+                if let Some(from) = hooks.new_since(&folder, &now)? {
+                    // 只找新邮件：起点以后没有新编号就什么也不用做
+                    if now.uid_next.is_some_and(|next| next <= from) {
+                        continue;
+                    }
+                    let date = since.map(|since| format!(" SINCE {}", search_date(since))).unwrap_or_default();
+                    // `起点:*` 在起点超过最大编号时也会返回最后一封，所以再按起点筛一遍
+                    let found: Vec<String> = search(&mut session, &format!("UID {from}:*{date}"))
+                        .await?
+                        .into_iter()
+                        .filter(|uid| *uid >= from)
+                        .map(|uid| format!("imap:{validity}:{uid}"))
+                        .collect();
+                    if found.is_empty() {
+                        continue;
+                    }
+                    uids_of(&hooks.pick_new(&folder, &found, &HashSet::new())?, validity)
+                } else {
+                    reconciled = true;
+                    let recent = match since {
+                        Some(since) => Some(search(&mut session, &format!("SINCE {}", search_date(since))).await?),
+                        None => None,
+                    };
+                    // 增量的清单还是要全部：本地已有的更早的邮件也要知道它在服务器上还在不在、读没读
+                    let all = search(&mut session, "ALL").await?;
+                    let mails = listing(&mut session, validity, &all).await?;
+                    let older = match &recent {
+                        Some(recent) => {
+                            let recent: BTreeSet<u32> = recent.iter().copied().collect();
+                            all.iter()
+                                .filter(|uid| !recent.contains(uid))
+                                .map(|uid| format!("imap:{validity}:{uid}"))
+                                .collect()
+                        }
+                        None => Default::default(),
+                    };
+                    let wanted = hooks.choose(&FolderListing { folder: folder.clone(), kind, mails, older })?;
+                    uids_of(&wanted, validity)
+                }
+            }
+        };
         for page in ids.chunks(PAGE) {
             let mut pending: BTreeSet<u32> = page.iter().copied().collect();
             let request = format!(
@@ -485,6 +530,10 @@ async fn walk(
                     "文件夹「{folder}」有邮件未完整返回，请重试"
                 )));
             }
+        }
+        // 对完账、要下载的也都下载完了才记：中途失败的话下一轮还得照常对账
+        if reconciled && let Some(hooks) = hooks.as_mut() {
+            hooks.finished(&folder, &now)?;
         }
     }
     // logout 不影响已获得确认的只读快照，不等待故障服务器。

@@ -1,6 +1,7 @@
 //! 增量同步：服务器端是一个可以在测试里随时改动的收件箱，走真实的环回字节流。
 use super::*;
-use crate::receive::{LocalState, SyncPlan, plan_sync};
+use crate::receive::{FolderState, LocalState, SyncHooks, SyncPlan, plan_sync};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -14,6 +15,12 @@ struct Mailbox {
     omitted_is_gone: bool,
     /// `UID SEARCH SINCE` 的回答：（要求的日期，落在那天以后的邮件编号）
     recent: Option<(&'static str, Vec<u32>)>,
+    /// 支持 CONDSTORE：打开文件夹时报 HIGHESTMODSEQ
+    condstore: bool,
+    /// 标记改了就要加一；删邮件时不加（有的服务器只开 CONDSTORE 时就是这样），靠 EXISTS 看出来
+    mod_seq: u64,
+    /// 取正文时不返回这一封（邮件其实还在）
+    withheld: Option<u32>,
 }
 
 fn mailbox(validity: u32, mails: &[(u32, bool)]) -> Arc<Mutex<Mailbox>> {
@@ -33,11 +40,33 @@ fn serve(state: Arc<Mutex<Mailbox>>) -> impl FnMut(&str) -> Option<String> + Sen
         let state = state.lock().unwrap();
         let mut out = String::new();
         if cmd == "CAPABILITY" {
-            out += "* CAPABILITY IMAP4rev1\r\n";
+            out += if state.condstore { "* CAPABILITY IMAP4rev1 CONDSTORE\r\n" } else { "* CAPABILITY IMAP4rev1\r\n" };
         } else if cmd == r#"LIST "" "*""# {
             out += "* LIST () \"/\" INBOX\r\n";
-        } else if cmd == r#"EXAMINE "INBOX""# {
+        } else if cmd == r#"EXAMINE "INBOX""# || cmd == r#"EXAMINE "INBOX" (CONDSTORE)"# {
+            assert_eq!(cmd.ends_with("(CONDSTORE)"), state.condstore, "只有服务器支持时才带 CONDSTORE：{cmd}");
+            let next = state.mails.keys().next_back().map_or(1, |uid| uid + 1);
+            out += &format!("* {} EXISTS\r\n", state.mails.len());
             out += &format!("* OK [UIDVALIDITY {}] valid\r\n", state.validity);
+            out += &format!("* OK [UIDNEXT {next}] next\r\n");
+            if state.condstore {
+                out += &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", state.mod_seq);
+            }
+        } else if let Some(arg) = cmd.strip_prefix("UID SEARCH UID ").filter(|arg| arg.contains(":*")) {
+            // 起点:* —— 起点超过最大编号时照规矩也返回最后一封
+            let (range, date) = arg.split_once(" SINCE ").map_or((arg, None), |(range, date)| (range, Some(date)));
+            let from: u32 = range.strip_suffix(":*").unwrap().parse().unwrap();
+            let mut ids: Vec<u32> = state.mails.keys().copied().filter(|uid| *uid >= from).collect();
+            if ids.is_empty() {
+                ids.extend(state.mails.keys().next_back());
+            }
+            if let Some(date) = date {
+                let (expected, recent) = state.recent.as_ref().expect("没设日期范围却按日期查了");
+                assert_eq!(date, *expected);
+                ids.retain(|uid| recent.contains(uid));
+            }
+            let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+            out += &format!("* SEARCH {}\r\n", ids.join(" "));
         } else if let Some(date) = cmd.strip_prefix("UID SEARCH SINCE ") {
             let (expected, recent) = state.recent.as_ref().expect("没设日期范围却按日期查了");
             assert_eq!(date, *expected);
@@ -72,6 +101,9 @@ fn serve(state: Arc<Mutex<Mailbox>>) -> impl FnMut(&str) -> Option<String> + Sen
             assert!(fields.contains("BODY.PEEK[]"), "{cmd}");
             let len = RAW.len();
             for uid in uids.split(',') {
+                if state.withheld == uid.parse().ok() {
+                    continue;
+                }
                 if let Some(seen) = state.mails.get(&uid.parse().unwrap()) {
                     out += &format!(
                         "* 1 FETCH (UID {uid} FLAGS ({}) INTERNALDATE \"01-Jan-2026 00:00:00 +0000\" RFC822.SIZE {len} BODY[]<0> {{{len}}}\r\n{RAW})\r\n",
@@ -352,3 +384,172 @@ async fn 限了日期的增量清单照旧完整但不下载更早的新邮件()
     assert_eq!(out.plans[0].seen, vec![(10, true)]);
     assert!(out.commands.contains(&"UID FETCH 1:4 (UID FLAGS)".to_string()), "{:?}", out.commands);
 }
+
+/// 模仿服务层的对账助手：记着上次对完账时的文件夹状态，按它决定跳过或只找新邮件。
+#[derive(Default)]
+struct Hooks {
+    cache: Vec<LocalState>,
+    saved: Option<FolderState>,
+    newest_only: bool,
+    /// 每次照常对账收到的清单长度
+    listings: Vec<usize>,
+    finished: Vec<FolderState>,
+}
+
+impl SyncHooks for Hooks {
+    fn unchanged(&mut self, _folder: &str, now: &FolderState) -> Result<bool> {
+        Ok(now.mod_seq.is_some() && self.saved == Some(*now))
+    }
+    fn new_since(&mut self, _folder: &str, now: &FolderState) -> Result<Option<u32>> {
+        Ok(self.saved.filter(|saved| self.newest_only && saved.validity == now.validity).and_then(|saved| saved.uid_next))
+    }
+    fn choose(&mut self, listing: &FolderListing) -> Result<Vec<String>> {
+        self.listings.push(listing.mails.len());
+        Ok(plan_sync(&listing.mails, &self.cache, &listing.older).fetch)
+    }
+    fn pick_new(&mut self, _folder: &str, candidates: &[String], older: &HashSet<String>) -> Result<Vec<String>> {
+        let known: HashSet<&str> = self.cache.iter().map(|mail| mail.remote_id.as_str()).collect();
+        Ok(candidates.iter().filter(|id| !known.contains(id.as_str()) && !older.contains(*id)).cloned().collect())
+    }
+    fn finished(&mut self, _folder: &str, state: &FolderState) -> Result<()> {
+        self.finished.push(*state);
+        self.saved = Some(*state);
+        Ok(())
+    }
+}
+
+/// 用 `hooks` 做一次增量收取，返回（结果，下载到的邮件，发出的命令）。下载到的邮件记进 `hooks.cache`。
+async fn run_hooked(state: &Arc<Mutex<Mailbox>>, hooks: &mut Hooks) -> (Result<Vec<String>>, Vec<String>, Vec<String>) {
+    let (ep, auth, server) = fixture(serve(state.clone())).await;
+    let mut fetched = Vec::new();
+    let result = sync_with(&ep, &auth, ReceiveFolders::Incoming, None, hooks, |mails| {
+        fetched.extend(mails.iter().map(|m| m.remote_id.clone()));
+        Ok(())
+    })
+    .await;
+    let next = hooks.cache.len() as i64 + 100;
+    for (n, id) in fetched.iter().enumerate() {
+        hooks.cache.push(cached(next + n as i64, id, false));
+    }
+    (result, fetched, server.await.unwrap())
+}
+
+fn listed(commands: &[String]) -> bool {
+    commands.iter().any(|c| c == "UID SEARCH ALL" || c.ends_with("(UID FLAGS)"))
+}
+
+#[tokio::test]
+async fn 文件夹和上次对完账时一样就整个跳过() {
+    let state = mailbox(7, &[(1, false), (2, true)]);
+    state.lock().unwrap().condstore = true;
+    state.lock().unwrap().mod_seq = 40;
+    let mut hooks = Hooks::default();
+    let (result, fetched, commands) = run_hooked(&state, &mut hooks).await;
+    assert_eq!(result.unwrap(), ["INBOX"]);
+    assert_eq!(fetched.len(), 2);
+    assert!(listed(&commands));
+    assert_eq!(hooks.finished, [FolderState { validity: 7, uid_next: Some(3), exists: Some(2), mod_seq: Some(40) }]);
+
+    // 什么都没变：不查编号、不取清单、不下载，文件夹照样算在服务器上
+    let (result, fetched, commands) = run_hooked(&state, &mut hooks).await;
+    assert_eq!(result.unwrap(), ["INBOX"], "跳过的文件夹也要算在，不然本地缓存会被当成文件夹没了清掉");
+    assert!(fetched.is_empty() && !listed(&commands), "{commands:?}");
+    assert_eq!(hooks.listings.len(), 1);
+}
+
+#[tokio::test]
+async fn 改了标记删了邮件来了新邮件都照常对账() {
+    let state = mailbox(7, &[(1, false), (2, true), (3, false)]);
+    state.lock().unwrap().condstore = true;
+    let mut hooks = Hooks::default();
+    run_hooked(&state, &mut hooks).await.0.unwrap();
+
+    // 别处读了一封：HIGHESTMODSEQ 变了
+    {
+        let mut s = state.lock().unwrap();
+        s.mails.insert(1, true);
+        s.mod_seq += 1;
+    }
+    let (_, _, commands) = run_hooked(&state, &mut hooks).await;
+    assert!(listed(&commands), "改了标记要对账");
+
+    // 别处删了一封：HIGHESTMODSEQ 没变，邮件数变了
+    state.lock().unwrap().mails.remove(&2);
+    let (_, _, commands) = run_hooked(&state, &mut hooks).await;
+    assert!(listed(&commands), "删了邮件要对账");
+
+    // 来了新邮件：UIDNEXT 变了
+    state.lock().unwrap().mails.insert(9, false);
+    let (_, fetched, commands) = run_hooked(&state, &mut hooks).await;
+    assert!(listed(&commands));
+    assert_eq!(fetched, ["imap:7:9"]);
+    assert_eq!(hooks.listings.len(), 4);
+}
+
+#[tokio::test]
+async fn 不支持条件存储的服务器每次都对账() {
+    let state = mailbox(7, &[(1, false)]);
+    let mut hooks = Hooks::default();
+    run_hooked(&state, &mut hooks).await.0.unwrap();
+    assert_eq!(hooks.finished[0].mod_seq, None);
+    let (_, _, commands) = run_hooked(&state, &mut hooks).await;
+    assert!(listed(&commands), "没有 HIGHESTMODSEQ 就看不出标记改没改，不能跳过");
+    assert!(commands.iter().all(|c| !c.contains("CONDSTORE")), "服务器不支持就不带参数：{commands:?}");
+}
+
+#[tokio::test]
+async fn 下载没完成就不记文件夹状态() {
+    let state = mailbox(7, &[(1, false), (2, false)]);
+    {
+        let mut s = state.lock().unwrap();
+        s.condstore = true;
+        // 清单是完整的，取正文时服务器却漏了一封，而且邮件还在
+        s.withheld = Some(2);
+    }
+    let mut hooks = Hooks::default();
+    let (result, fetched, _) = run_hooked(&state, &mut hooks).await;
+    assert!(result.is_err());
+    assert_eq!(hooks.listings.len(), 1, "清单取到了，失败在下载");
+    assert_eq!(fetched, ["imap:7:1"]);
+    assert!(hooks.finished.is_empty(), "没下载完就记下来，下一轮会把这封漏掉");
+}
+
+#[tokio::test]
+async fn 只找新邮件时从上次的起点往后找且不对账() {
+    let state = mailbox(7, &[(1, false), (2, true), (3, false)]);
+    state.lock().unwrap().condstore = true;
+    let mut hooks = Hooks { newest_only: true, ..Hooks::default() };
+    // 还没记过起点：照常对账
+    run_hooked(&state, &mut hooks).await.0.unwrap();
+    assert_eq!(hooks.listings.len(), 1);
+
+    // 没有新邮件：打开文件夹看 UIDNEXT 就够了，一条查询也不发
+    {
+        let mut s = state.lock().unwrap();
+        s.mails.insert(1, true);
+        s.mod_seq += 1;
+    }
+    let (result, fetched, commands) = run_hooked(&state, &mut hooks).await;
+    assert_eq!(result.unwrap(), ["INBOX"]);
+    assert!(fetched.is_empty());
+    assert!(commands.iter().all(|c| !c.starts_with("UID ")), "{commands:?}");
+
+    // 来了两封、删了一封：只下载新的，不取清单，也不把删了的那封当回事
+    {
+        let mut s = state.lock().unwrap();
+        s.mails.insert(4, false);
+        s.mails.insert(5, false);
+        s.mails.remove(&2);
+    }
+    let (_, fetched, commands) = run_hooked(&state, &mut hooks).await;
+    assert_eq!(fetched, ["imap:7:4", "imap:7:5"]);
+    assert!(commands.contains(&"UID SEARCH UID 4:*".to_string()), "{commands:?}");
+    assert!(!listed(&commands));
+    assert_eq!(hooks.listings.len(), 1, "只找新邮件时不对账");
+    assert_eq!(hooks.finished.len(), 1, "只找新邮件不算对过账，起点不挪");
+
+    // 起点还是 4：再来一轮时已经收过的 4、5 按本地缓存过滤掉
+    let (_, fetched, _) = run_hooked(&state, &mut hooks).await;
+    assert!(fetched.is_empty());
+}
+

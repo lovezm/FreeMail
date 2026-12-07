@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::Store;
 use crate::model::{Account, now_ms};
 use crate::receive::{
-    FetchedMail, FolderKind, FolderView, LocalState, MailContent, MailFilter, MailLocator, MailPage, MailRow,
+    FetchedMail, FolderKind, FolderState, FolderView, LocalState, MailContent, MailFilter, MailLocator, MailPage, MailRow,
     MailScope, ReceiveFolders, ReceiveSettings, SyncPlan, Wanted,
 };
 use crate::secrets::Sealed;
@@ -643,6 +643,66 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 这个文件夹上次照常对完账时的状态，连同当时的"只收最近多少天"。
+    pub(crate) fn folder_state(&self, account_id: i64, source: &str, folder: &str) -> Result<Option<(FolderState, u32)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT uid_validity, uid_next, message_count, mod_seq, history_days FROM mail_folder_state
+                 WHERE account_id=?1 AND source_key=?2 AND folder=?3",
+                params![account_id, source, folder],
+                |r| {
+                    Ok((
+                        FolderState {
+                            validity: r.get(0)?,
+                            uid_next: r.get(1)?,
+                            exists: r.get(2)?,
+                            mod_seq: r.get::<_, Option<i64>>(3)?.and_then(|v| u64::try_from(v).ok()),
+                        },
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    /// 照常对完账、新邮件也下载完了：记下这时的文件夹状态。
+    pub(crate) fn save_folder_state(
+        &self,
+        account_id: i64,
+        source: &str,
+        folder: &str,
+        state: &FolderState,
+        history_days: u32,
+    ) -> Result<()> {
+        // 超出范围的 HIGHESTMODSEQ 当成没有：宁可下次照常对账
+        let mod_seq = state.mod_seq.and_then(|v| i64::try_from(v).ok());
+        self.conn().execute(
+            "INSERT INTO mail_folder_state(account_id, source_key, folder, uid_validity, uid_next, message_count, mod_seq, history_days, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(account_id, source_key, folder) DO UPDATE SET uid_validity=excluded.uid_validity,
+               uid_next=excluded.uid_next, message_count=excluded.message_count, mod_seq=excluded.mod_seq,
+               history_days=excluded.history_days, updated_at=excluded.updated_at",
+            params![account_id, source, folder, state.validity, state.uid_next, state.exists, mod_seq, history_days, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 忘掉这个邮箱所有文件夹的状态，下一轮照常对账。全量收取以后用。
+    pub(crate) fn clear_folder_states(&self, account_id: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM mail_folder_state WHERE account_id=?1", [account_id])?;
+        Ok(())
+    }
+
+    /// 这个文件夹里还有没有缺内容（收件人）、等着重新下载补齐的旧缓存。
+    pub(crate) fn has_stale_mail(&self, account_id: i64, source: &str, folder: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM received_mail WHERE account_id=?1 AND source_key=?2 AND folder=?3 AND recipients IS NULL)",
+            params![account_id, source, folder],
+            |r| r.get(0),
+        )?)
     }
 
     /// 用户"仅从本机删除"过的邮件标识。增量同步不会把它们再下载回来。

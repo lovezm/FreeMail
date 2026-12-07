@@ -5,8 +5,8 @@ use crate::model::{Channel, SmtpEndpoint};
 use crate::graph::SeenWrite;
 use crate::imap::receive::{SeenRequest, store_seen};
 use crate::receive::{
-    FetchedMail, FolderListing, FolderView, MailContent, MailFilter, MailPage, MailScope, ReceiveFolders,
-    ReceiveMode, ReceiveSettings, plan_sync,
+    FetchedMail, FolderListing, FolderState, FolderView, MailContent, MailFilter, MailPage, MailScope, ReceiveFolders,
+    ReceiveMode, ReceiveSettings, SyncHooks, plan_sync,
 };
 
 #[derive(Clone, Copy)]
@@ -275,6 +275,32 @@ impl Core {
         target: &Account,
         folders: ReceiveFolders,
         mode: ReceiveMode,
+        progress: impl FnMut(usize) + Send,
+    ) -> Result<()> {
+        self.receive_inner(target, folders, mode, false, progress).await
+    }
+
+    /// 后台自动收取一个邮箱的收件箱和垃圾箱。
+    ///
+    /// 这个邮箱 `FULL_SYNC_EVERY` 之内照常对过账的，这一轮只找新邮件，不同步已读和删除，
+    /// 间隔很短时也省流量；超过了（或者程序刚开）照常对账。
+    pub async fn receive_account_auto(&self, target: &Account, progress: impl FnMut(usize) + Send) -> Result<()> {
+        let recent = self
+            .reconciled
+            .lock()
+            .expect("lock")
+            .get(&target.id)
+            .is_some_and(|at| at.elapsed() < FULL_SYNC_EVERY);
+        self.receive_inner(target, ReceiveFolders::Incoming, ReceiveMode::Sync, recent, progress).await
+    }
+
+    /// `newest_only`：只找新邮件，不对账（见 `Reconciler`）。
+    async fn receive_inner(
+        &self,
+        target: &Account,
+        folders: ReceiveFolders,
+        mode: ReceiveMode,
+        newest_only: bool,
         mut progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
         let _guard = self.lock_mailbox(target.id).await;
@@ -289,7 +315,8 @@ impl Core {
                 .map_err(|_| Error::Protocol("生成本次同步标识失败".into()))?;
             let round = format!("{:032x}", u128::from_be_bytes(nonce));
             // 只收最近多少天：全量只下载这以后的，增量不下载这以前、本地还没有的
-            let since = self.receive_settings()?.since(crate::model::now_ms());
+            let settings = self.receive_settings()?;
+            let since = settings.since(crate::model::now_ms());
             let route = self.receive_route(&account).await?;
             let source = route.source(&account);
             // 先把本机改过、还没写回的已读状态补上，这样接下来看到的服务器状态就是改过之后的。
@@ -301,7 +328,13 @@ impl Core {
                 progress(messages.len());
                 Ok(())
             };
-            let reconcile = |listing: &FolderListing| self.reconcile(&account, &source, listing);
+            let mut hooks = Reconciler {
+                core: self,
+                account: &account,
+                source: &source,
+                history_days: settings.history_days,
+                newest_only,
+            };
             // 结果里的 Some 是增量同步时在服务器上看到的文件夹；None 表示做的是全量
             let (resource, result) = match route {
                 ReceiveRoute::Imap(ep, auth, resource) => (
@@ -311,7 +344,7 @@ impl Core {
                             .await
                             .map(|()| None),
                         ReceiveMode::Sync => {
-                            crate::imap::receive::sync(&ep, &auth, folders, since, reconcile, &mut save)
+                            crate::imap::receive::sync_with(&ep, &auth, folders, since, &mut hooks, &mut save)
                                 .await
                                 .map(Some)
                         }
@@ -330,7 +363,7 @@ impl Core {
                     (
                         Some(Resource::Graph),
                         if incremental {
-                            crate::graph::sync(self.http.as_ref(), token, folders, since, reconcile, &mut save)
+                            crate::graph::sync_with(self.http.as_ref(), token, folders, since, &mut hooks, &mut save)
                                 .await
                                 .map(Some)
                         } else {
@@ -347,13 +380,20 @@ impl Core {
                 self.tokens.invalidate(account.id, resource);
             }
             match result? {
-                // 全量：成功遍历了每个文件夹，按批次号清掉这一轮没再出现的旧邮件
-                None => self.store.finish_mail_round(&account, &round, folders, since),
+                // 全量：成功遍历了每个文件夹，按批次号清掉这一轮没再出现的旧邮件。
+                // 记着的文件夹状态是上次对账时的，和全量后的缓存不一定对得上，忘掉，下一轮照常对账
+                None => self
+                    .store
+                    .finish_mail_round(&account, &round, folders, since)
+                    .and_then(|()| self.store.clear_folder_states(account.id)),
                 // 增量：每个文件夹已经各自对过账，这里只清掉服务器上已经没有的文件夹
                 Some(present) => self
                     .store
                     .drop_missing_folders(&account, &source, folders, &present),
             }?;
+            if !newest_only {
+                self.reconciled.lock().expect("lock").insert(account.id, std::time::Instant::now());
+            }
             // 第一次收完：收下来的都是积压，从这里开始算新邮件
             self.store.start_counting_fresh(account.id)
         })
@@ -704,6 +744,72 @@ impl Core {
             }
         })
         .await
+    }
+}
+
+
+/// 自动收取只找新邮件的邮箱，隔多久照常对一次账（同步已读和删除）。
+const FULL_SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 增量收取时回答收取过程的几个问题。
+///
+/// - 照常对账：拿完整清单和本地缓存比（`Core::reconcile`）。
+/// - IMAP 的文件夹和上次对完账时一模一样（UIDVALIDITY、UIDNEXT、EXISTS、HIGHESTMODSEQ 都没变，
+///   "只收最近多少天"没改，也没有要补齐收件人的旧缓存）：整个跳过。只有服务器支持 CONDSTORE 才会跳过。
+/// - `newest_only`：只找新邮件，不对账。IMAP 从上次对账时的 UIDNEXT 往后找，Graph 只看最新一页。
+struct Reconciler<'a> {
+    core: &'a Core,
+    account: &'a Account,
+    source: &'a str,
+    history_days: u32,
+    newest_only: bool,
+}
+
+impl SyncHooks for Reconciler<'_> {
+    fn unchanged(&mut self, folder: &str, now: &FolderState) -> Result<bool> {
+        let store = &self.core.store;
+        let Some((saved, days)) = store.folder_state(self.account.id, self.source, folder)? else {
+            return Ok(false);
+        };
+        Ok(now.mod_seq.is_some()
+            && saved == *now
+            && days == self.history_days
+            && !store.has_stale_mail(self.account.id, self.source, folder)?)
+    }
+
+    fn new_since(&mut self, folder: &str, now: &FolderState) -> Result<Option<u32>> {
+        if !self.newest_only {
+            return Ok(None);
+        }
+        let saved = self.core.store.folder_state(self.account.id, self.source, folder)?;
+        // 编号空间换过、"只收最近"改过的，起点不作数，照常对账
+        Ok(saved
+            .filter(|(saved, days)| saved.validity == now.validity && *days == self.history_days)
+            .and_then(|(saved, _)| saved.uid_next))
+    }
+
+    fn newest_only(&mut self, _folder: &str) -> bool {
+        self.newest_only
+    }
+
+    fn choose(&mut self, listing: &FolderListing) -> Result<Vec<String>> {
+        self.core.reconcile(self.account, self.source, listing)
+    }
+
+    fn pick_new(&mut self, folder: &str, candidates: &[String], older: &HashSet<String>) -> Result<Vec<String>> {
+        let store = &self.core.store;
+        let known: HashSet<String> =
+            store.mail_states(self.account.id, self.source, folder)?.into_iter().map(|mail| mail.remote_id).collect();
+        let hidden = store.hidden_mail(self.account.id, self.source, folder)?;
+        Ok(candidates
+            .iter()
+            .filter(|id| !known.contains(*id) && !hidden.contains(*id) && !older.contains(*id))
+            .cloned()
+            .collect())
+    }
+
+    fn finished(&mut self, folder: &str, state: &FolderState) -> Result<()> {
+        self.core.store.save_folder_state(self.account.id, self.source, folder, state, self.history_days)
     }
 }
 

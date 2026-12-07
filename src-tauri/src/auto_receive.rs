@@ -170,12 +170,13 @@ async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSetting
             return Round::Idle;
         }
     };
-    // 只收新邮件：已读状态和服务器上的删除也顺带同步，和界面上点「收取」是一回事
+    // 只收新邮件。每个邮箱隔一阵（程序刚开时马上）照常对一次账，同步已读和服务器上的删除；
+    // 其余的轮次只找新邮件，间隔设得很短也不费流量
     if receive::claim(state, targets.len(), ReceiveMode::Sync, true).is_err() {
         return Round::Busy;
     }
     let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
-    receive::run(app, state, targets, settings, ReceiveFolders::Incoming, ReceiveMode::Sync).await;
+    receive::run(app, state, targets, settings, ReceiveFolders::Incoming, ReceiveMode::Sync, true).await;
     if settings.notify_new_mail {
         notify(app, state, before, since, settings.notify_show_code);
     }

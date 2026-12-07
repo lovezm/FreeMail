@@ -98,6 +98,9 @@ pub(crate) fn claim(state: &AppState, total: usize, mode: ReceiveMode, auto: boo
 }
 
 /// 把一批邮箱收完，进度记在 `claim` 占住的任务上。调用前必须先 `claim`。
+///
+/// `auto` 是后台自动收取的一轮：只收收件箱和垃圾箱的新邮件，最近对过账的邮箱不再对账
+/// （见 `Core::receive_account_auto`），这时 `folders`、`mode` 不起作用。
 pub(crate) async fn run(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -105,6 +108,7 @@ pub(crate) async fn run(
     settings: &ReceiveSettings,
     folders: ReceiveFolders,
     mode: ReceiveMode,
+    auto: bool,
 ) {
     receive::run_accounts(
         targets,
@@ -112,14 +116,16 @@ pub(crate) async fn run(
         |target| {
             let state = state.clone();
             async move {
-                state
-                    .core
-                    .receive_account_with(&target, folders, mode, |n| {
-                        if let Some(j) = job(&state).as_mut() {
-                            j.messages += n;
-                        }
-                    })
-                    .await
+                let progress = |n| {
+                    if let Some(j) = job(&state).as_mut() {
+                        j.messages += n;
+                    }
+                };
+                if auto {
+                    state.core.receive_account_auto(&target, progress).await
+                } else {
+                    state.core.receive_account_with(&target, folders, mode, progress).await
+                }
             }
         },
         |account, result| {
@@ -160,7 +166,7 @@ pub async fn receive_start(
     let snapshot = claim(&state, targets.len(), mode, false)?;
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn(async move {
-        run(&app, &state, targets, &settings, folders, mode).await;
+        run(&app, &state, targets, &settings, folders, mode, false).await;
     });
     Ok(snapshot)
 }

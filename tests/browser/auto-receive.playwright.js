@@ -154,7 +154,7 @@ async (p) => {
   await menuItem("关闭自动收取").click();
   await p.getByText("已为 2 个邮箱关闭自动收取").waitFor();
   assert((await autoOf([a.id, b.id])).join() === "false,false", "多选的两个都该关掉");
-  assert(await p.locator("[data-auto-receive]").count() === 0, "标记应消失");
+  await until(async () => await p.locator("[data-auto-receive]").count() === 0, "标记应消失");
 
   at("多选里有没开的就是开启");
   await call("accountSetAutoReceive", [a.id], true);

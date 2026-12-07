@@ -24,7 +24,7 @@ import { MailSearchBar } from "./MailSearchBar";
 import { toMailQuery } from "./mailSearch";
 import { RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
-import { useJobStatus, useMailScope, useMarkSeen, useReader, useStartReceive } from "./useMailbox";
+import { useJobStatus, useMailScope, useMarkAllRead, useMarkSeen, useReader, useStartReceive } from "./useMailbox";
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_MAIL: MailRow[] = [];
@@ -48,6 +48,12 @@ export function MessageListPane() {
     return accounts.filter((a) => ids.has(a.id));
   }, [accounts, scope]);
   const single = scope.kind === "accounts" && members.length === 1 ? members[0] : null;
+  // 点开了一个邮箱：它的新邮件都看到了，侧栏数字清零。看着它的时候又收到的也一样
+  const viewing = single?.id;
+  const unviewed = (single?.fresh ?? 0) > 0;
+  useEffect(() => {
+    if (viewing !== undefined && unviewed) void api.accountMarkViewed([viewing]).catch(() => {});
+  }, [viewing, unviewed]);
   // 只看单个账号、而且它有关联的隐藏地址时，可以按收件地址筛选
   const aliases = useAppleAliases().data;
   const filter = useReader((s) => s.recipient);
@@ -342,6 +348,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
           className="size-3.5 cursor-pointer accent-primary" />全选本页
       </label>
       <span className="ml-auto tabular-nums" role="status" aria-live="polite">已选 {markedCount} 封</span>
+      {folder !== "sent" && !filter && !recipient && <ReadAllButton scope={scope} folder={folder} />}
       {markedCount > 0 && <button type="button" aria-haspopup="dialog" className="rounded text-primary underline-offset-2 hover:underline"
         onClick={() => openOwnerAction("export", ownersOfSelectedMail(items.filter(row => marked.ids.has(row.id)), members))}>导出所属邮箱凭据</button>}
       {markedCount > 0 && <button className="text-primary underline-offset-2 hover:underline" onClick={() => setMarked(emptyMailSelection())}>清除选择</button>}
@@ -362,4 +369,23 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     {action?.kind === "forward" && <ForwardMail row={action.row} onClose={() => setAction(null)} returnFocus={returnFocus} />}
     {action && action.kind !== "forward" && <TrashMail mode={action.kind} rows={action.rows} target={action.target} onRemoved={onRemoved} onClose={() => setAction(null)} returnFocus={returnFocus} />}
   </>;
+}
+
+/** 列表上方的「全部标为已读」：当前范围和文件夹里的未读邮件全部标为已读并写回服务器，点了要再确认一次。 */
+function ReadAllButton({ scope, folder }: { scope: MailScope; folder: MailFolder }) {
+  const { t } = useTranslation();
+  const { markAllRead, pending } = useMarkAllRead();
+  const [confirming, setConfirming] = useState(false);
+  // 换了范围或文件夹就收起确认，免得确认的是另一批邮件
+  const key = JSON.stringify([scope, folder]);
+  useEffect(() => setConfirming(false), [key]);
+  if (!confirming) return <button type="button" data-read-all disabled={pending} className="text-primary underline-offset-2 hover:underline disabled:opacity-50"
+    onClick={() => setConfirming(true)}>{t("mail.readAll.button")}</button>;
+  // 确认条单独占一行，窄的时候也不会把按钮挤断
+  return <span className="flex w-full items-center justify-end gap-2">
+    <span className="min-w-0 text-foreground">{t("mail.readAll.confirm")}</span>
+    <button type="button" data-read-all-confirm className="shrink-0 font-medium whitespace-nowrap text-primary underline-offset-2 hover:underline"
+      onClick={() => { setConfirming(false); markAllRead({ scope, folder }); }}>{t("mail.readAll.confirmButton")}</button>
+    <button type="button" className="shrink-0 whitespace-nowrap underline-offset-2 hover:underline" onClick={() => setConfirming(false)}>{t("common.cancel")}</button>
+  </span>;
 }

@@ -76,9 +76,10 @@ export const AccountRow = memo(function AccountRow({
             {account.proxy.mode !== "inherit" && (
               <Network data-proxy-mode={account.proxy.mode} aria-label={routeNote(t, account.proxy) ?? undefined} className="size-3 shrink-0 text-primary/70" />
             )}
-            {account.unread > 0 && (
-              <span className="shrink-0 font-mono text-[11px] font-medium text-primary tabular-nums">
-                {formatUnread(account.unread)}
+            {account.fresh > 0 && (
+              <span data-fresh className="shrink-0 font-mono text-[11px] font-medium text-primary tabular-nums"
+                title={t("accounts.freshTitle", { fresh: account.fresh, unread: account.unread })}>
+                {formatUnread(account.fresh)}
               </span>
             )}
             <ChannelTag account={account} />

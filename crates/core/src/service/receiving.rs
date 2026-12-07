@@ -132,6 +132,21 @@ impl Core {
     pub fn mail_unread_counts(&self) -> Result<HashMap<i64, u32>> {
         self.store.mail_unread_counts()
     }
+    /// 各邮箱的新邮件数：上次点开以后才收下来、还没读的。侧栏数字显示的是它。
+    pub fn mail_fresh_counts(&self) -> Result<HashMap<i64, u32>> {
+        self.store.mail_fresh_counts()
+    }
+    /// 点开了这些邮箱：到现在为止收下来的都不再算新邮件。
+    pub fn mark_accounts_viewed(&self, ids: &[i64]) -> Result<usize> {
+        self.store.mark_accounts_viewed(ids)
+    }
+    /// 把范围和文件夹里的未读邮件全部标为已读。和 `mark_mail_seen` 一样只改本机并登记待回写，
+    /// 返回（标了几封，要写回服务器的账号）；写回交给 `write_back_seen`。
+    pub fn mark_all_read(&self, scope: &MailScope, folder: FolderView) -> Result<(usize, Vec<i64>)> {
+        let ids = self.store.unread_mail_ids(scope, folder)?;
+        let accounts = self.mark_mail_seen(&ids, true)?;
+        Ok((ids.len(), accounts))
+    }
     pub fn receive_targets(&self, scope: &MailScope) -> Result<Vec<Account>> {
         let mut accounts = self.list_accounts()?;
         match scope {
@@ -338,7 +353,9 @@ impl Core {
                 Some(present) => self
                     .store
                     .drop_missing_folders(&account, &source, folders, &present),
-            }
+            }?;
+            // 第一次收完：收下来的都是积压，从这里开始算新邮件
+            self.store.start_counting_fresh(account.id)
         })
         .await
     }

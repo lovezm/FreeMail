@@ -412,24 +412,8 @@ impl Store {
         if !(1..=200).contains(&limit) {
             return Err(Error::Invalid("每页可查看 1 到 200 封邮件".into()));
         }
-        // WHERE 片段完全由枚举确定；账号集合通过参数一次性传递，不受 IN 占位符数量限制。
-        let (scope_filter, arg): (&str, Option<String>) = match scope {
-            MailScope::All => ("?1 IS NULL", None),
-            MailScope::Accounts { ids } => (
-                "m.account_id IN (SELECT value FROM json_each(?1))",
-                Some(serde_json::json!(ids).to_string()),
-            ),
-            MailScope::Group { group_id } => (
-                "a.group_id IS CAST(?1 AS INTEGER)",
-                group_id.map(|id| id.to_string()),
-            ),
-        };
-        let kind_filter = match folder {
-            FolderView::All => "m.kind IN ('inbox','junk')",
-            FolderView::Inbox => "m.kind='inbox'",
-            FolderView::Junk => "m.kind='junk'",
-            FolderView::Sent => "m.kind='sent'",
-        };
+        let (scope_filter, arg) = scope_clause(scope);
+        let kind_filter = kind_clause(folder);
         // 空白当作没有给出这个条件
         fn given(text: Option<&str>) -> Option<&str> {
             text.map(str::trim).filter(|text| !text.is_empty())
@@ -858,12 +842,82 @@ impl Store {
         Ok(())
     }
 
+    /// 各邮箱的新邮件数：上次点开以后才收下来、还没读的（不含已发送）。
+    ///
+    /// 邮件时间早于点开前一天的不算：那是补收的老邮件（比如把"只收最近"改长了），不是新到的。
+    /// 留一天是因为服务器和本机的钟可能对不齐。还没收完第一次的邮箱不算。
+    pub fn mail_fresh_counts(&self) -> Result<HashMap<i64, u32>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.account_id, min(count(*),4294967295) FROM received_mail m JOIN accounts a ON a.id=m.account_id
+             WHERE m.seen=0 AND m.kind<>'sent' AND a.viewed_mail_id IS NOT NULL
+               AND m.id > a.viewed_mail_id AND m.received_at > a.viewed_at - 86400000
+             GROUP BY m.account_id",
+        )?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 点开了这些邮箱：到现在为止收到的都不再算新邮件。还没收完第一次的邮箱不动。
+    pub(crate) fn mark_accounts_viewed(&self, ids: &[i64]) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE accounts SET viewed_mail_id = (SELECT coalesce(max(id), 0) FROM received_mail), viewed_at = ?2
+             WHERE id IN (SELECT value FROM json_each(?1)) AND viewed_mail_id IS NOT NULL",
+            params![serde_json::json!(ids).to_string(), now_ms()],
+        )?)
+    }
+
+    /// 一个邮箱第一次收取成功：收下来的都是积压，从这里开始算新邮件。以后再收不动。
+    pub(crate) fn start_counting_fresh(&self, account_id: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE accounts SET viewed_mail_id = (SELECT coalesce(max(id), 0) FROM received_mail), viewed_at = ?2
+             WHERE id = ?1 AND viewed_mail_id IS NULL",
+            params![account_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 范围和文件夹里所有未读邮件的行号。文件夹选"全部"时不含已发送。
+    pub(crate) fn unread_mail_ids(&self, scope: &MailScope, folder: FolderView) -> Result<Vec<i64>> {
+        let (scope_filter, arg) = scope_clause(scope);
+        let sql = format!(
+            "SELECT m.id FROM received_mail m JOIN accounts a ON a.id=m.account_id
+             WHERE {scope_filter} AND {} AND m.seen=0 ORDER BY m.id",
+            kind_clause(folder)
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        Ok(stmt.query_map([arg], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn mail_unread_counts(&self) -> Result<HashMap<i64, u32>> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached("SELECT account_id, min(count(*),4294967295) FROM received_mail WHERE seen=0 AND kind<>'sent' GROUP BY account_id")?;
         Ok(stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// 范围的 WHERE 片段和它的参数（`?1`）。片段完全由枚举确定；账号集合通过参数一次性传递，
+/// 不受 IN 占位符数量限制。`m` 是 received_mail，`a` 是它连上的 accounts。
+fn scope_clause(scope: &MailScope) -> (&'static str, Option<String>) {
+    match scope {
+        MailScope::All => ("?1 IS NULL", None),
+        MailScope::Accounts { ids } => {
+            ("m.account_id IN (SELECT value FROM json_each(?1))", Some(serde_json::json!(ids).to_string()))
+        }
+        MailScope::Group { group_id } => ("a.group_id IS CAST(?1 AS INTEGER)", group_id.map(|id| id.to_string())),
+    }
+}
+
+fn kind_clause(folder: FolderView) -> &'static str {
+    match folder {
+        FolderView::All => "m.kind IN ('inbox','junk')",
+        FolderView::Inbox => "m.kind='inbox'",
+        FolderView::Junk => "m.kind='junk'",
+        FolderView::Sent => "m.kind='sent'",
     }
 }
 
@@ -898,6 +952,91 @@ mod tests {
             inline_images: vec![],
         }
     }
+    #[test]
+    fn 新邮件只算点开以后收下来的而且不算补收的老邮件() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "fresh@example.test");
+        let b = add(&db, "never@example.test");
+        let now = now_ms();
+        let day = 86_400_000;
+        // 第一次收取：积压
+        db.save_mail_page(&a, "r1", "fixture", &[message(FolderKind::Inbox, "old-1", now - 30 * day), message(FolderKind::Inbox, "old-2", now - day)])?;
+        assert!(db.mail_fresh_counts()?.is_empty(), "还没收完第一次不算");
+        db.mark_accounts_viewed(&[a.id])?;
+        assert!(db.mail_fresh_counts()?.is_empty(), "还没收完第一次时点开也不定起点");
+        db.start_counting_fresh(a.id)?;
+        assert!(db.mail_fresh_counts()?.is_empty(), "第一次收下来的都是积压");
+
+        // 之后新到的两封未读、一封已读、一封已发送
+        let mut read = message(FolderKind::Inbox, "new-read", now);
+        read.seen = true;
+        db.save_mail_page(&a, "r2", "fixture", &[
+            message(FolderKind::Inbox, "new-1", now),
+            message(FolderKind::Junk, "new-2", now),
+            read,
+            message(FolderKind::Sent, "sent", now),
+            // 补收的老邮件：行号是新的，邮件时间早
+            message(FolderKind::Inbox, "backfill", now - 400 * day),
+        ])?;
+        assert_eq!(db.mail_fresh_counts()?.get(&a.id), Some(&2));
+        assert_eq!(db.mail_unread_counts()?.get(&a.id), Some(&5), "未读数照旧算全部");
+        // 再收一次不会把起点挪走
+        db.start_counting_fresh(a.id)?;
+        assert_eq!(db.mail_fresh_counts()?.get(&a.id), Some(&2));
+
+        // 点开以后清零，之后再到的才算
+        db.mark_accounts_viewed(&[a.id, b.id])?;
+        assert!(db.mail_fresh_counts()?.is_empty());
+        db.save_mail_page(&a, "r3", "fixture", &[message(FolderKind::Inbox, "new-3", now)])?;
+        assert_eq!(db.mail_fresh_counts()?.get(&a.id), Some(&1));
+        // 另一个邮箱从没收过：点开也不会让它第一次收下来的积压算成新邮件
+        db.save_mail_page(&b, "r1", "fixture", &[message(FolderKind::Inbox, "b-old", now)])?;
+        assert_eq!(db.mail_fresh_counts()?.get(&b.id), None);
+
+        // 全部标为已读要找的行号：范围和文件夹都算上，不含已发送
+        let scope = MailScope::Accounts { ids: vec![a.id] };
+        assert_eq!(db.unread_mail_ids(&scope, FolderView::All)?.len(), 6);
+        assert_eq!(db.unread_mail_ids(&scope, FolderView::Junk)?.len(), 1);
+        assert_eq!(db.unread_mail_ids(&MailScope::All, FolderView::Inbox)?.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn 从第十四版升级后已有的邮件都不算新邮件() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-v14-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.db");
+        let keys = MemoryKeyStore::default();
+        {
+            let mut old = Connection::open(&path)?;
+            old.pragma_update(None, "foreign_keys", true)?;
+            crate::store::migrate(&mut old, &crate::store::MIGRATIONS[..14])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,created_at,updated_at) VALUES(1,'has@example.test','microsoft','oauth2','ok',1,1)", [])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,created_at,updated_at) VALUES(2,'empty@example.test','microsoft','oauth2','ok',1,1)", [])?;
+            // 升级前收下来的一封未读（正文是不是真的密文不要紧，这里不读）
+            old.execute(
+                "INSERT INTO received_mail (account_id,folder,kind,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round)
+                 VALUES(1,'inbox','inbox','r1','主题','a@example.test',?1,0,x'00',x'00','r')",
+                [now_ms()],
+            )?;
+        }
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        assert_eq!(store.mail_unread_counts()?.get(&1), Some(&1));
+        assert!(store.mail_fresh_counts()?.is_empty(), "升级前就有的未读不算新邮件");
+        let state: Vec<(Option<i64>, Option<i64>)> = store
+            .conn()
+            .prepare("SELECT viewed_mail_id, viewed_at FROM accounts ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(state[0].0.is_some() && state[0].1.is_some_and(|at| (now_ms() - at).abs() < 5_000), "{state:?}");
+        assert_eq!(state[1], (None, None), "没收过信的等第一次收完");
+        // 升级以后新到的照常算
+        let has = store.get_account(1)?;
+        store.save_mail_page(&has, "r2", "fixture", &[message(FolderKind::Inbox, "after", now_ms())])?;
+        assert_eq!(store.mail_fresh_counts()?.get(&1), Some(&1));
+        Ok(())
+    }
+
     #[test]
     fn 限了日期的全量收尾只删范围里没再出现的() -> Result<()> {
         let db = memory_store();

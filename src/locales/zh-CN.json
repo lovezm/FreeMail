@@ -286,7 +286,15 @@
       "readSelected": "把选中的 {{count}} 封标为已读",
       "unreadSelected": "把选中的 {{count}} 封标为未读"
     },
-    "seenPending": "已在本机修改，{{count}} 封的状态还没同步到服务器，下次收取时会重试"
+    "seenPending": "已在本机修改，{{count}} 封的状态还没同步到服务器，下次收取时会重试",
+    "readAll": {
+      "menu": "全部标为已读",
+      "button": "全部标为已读",
+      "confirm": "把这里的未读邮件全部标为已读，并写回服务器？",
+      "confirmButton": "标为已读",
+      "done": "已将 {{count}} 封标为已读",
+      "none": "没有未读邮件"
+    }
   },
   "common": {
     "cancel": "取消",
@@ -347,6 +355,7 @@
   },
   "accounts": {
     "add": "添加账号",
+    "freshTitle": "新邮件 {{fresh}} 封（上次点开以后收到、还没读的），共 {{unread}} 封未读",
     "listLabel": "账号列表",
     "editHint": "双击编辑账号并查看本机凭据",
     "loadFailed": "账号列表加载失败",

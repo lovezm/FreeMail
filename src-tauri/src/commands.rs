@@ -40,8 +40,9 @@ fn servers_by_id(state: &AppState) -> freemail_core::Result<HashMap<i64, MailSer
 
 fn account_dto(state: &AppState, account: Account) -> freemail_core::Result<AccountDto> {
     let probing = state.is_probing(account.id);
-    let unread=state.core.mail_unread_counts()?.get(&account.id).copied().unwrap_or(0);
-    Ok(AccountDto::new(account, probing, &servers_by_id(state)?,unread))
+    let unread = state.core.mail_unread_counts()?.get(&account.id).copied().unwrap_or(0);
+    let fresh = state.core.mail_fresh_counts()?.get(&account.id).copied().unwrap_or(0);
+    Ok(AccountDto::new(account, probing, &servers_by_id(state)?, unread, fresh))
 }
 
 // ---------- Apple 隐藏邮件地址（本机目录，不更改苹果转发设置） ----------
@@ -66,15 +67,17 @@ pub async fn apple_alias_remove(state: Shared<'_>, address: String) -> CommandRe
 #[tauri::command]
 pub async fn account_list(state: Shared<'_>) -> CommandResult<Vec<AccountDto>> {
     let servers = servers_by_id(&state)?;
-    let unreads=state.core.mail_unread_counts()?;
+    let unreads = state.core.mail_unread_counts()?;
+    let fresh = state.core.mail_fresh_counts()?;
     Ok(state
         .core
         .list_accounts()?
         .into_iter()
         .map(|account| {
             let probing = state.is_probing(account.id);
-            let unread=unreads.get(&account.id).copied().unwrap_or(0);
-            AccountDto::new(account, probing, &servers,unread)
+            let unread = unreads.get(&account.id).copied().unwrap_or(0);
+            let new = fresh.get(&account.id).copied().unwrap_or(0);
+            AccountDto::new(account, probing, &servers, unread, new)
         })
         .collect())
 }

@@ -33,6 +33,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0012_mail_verification.sql")),
     Migration::Schema(include_str!("../migrations/0013_auto_receive.sql")),
     Migration::Schema(include_str!("../migrations/0014_proxies.sql")),
+    Migration::Schema(include_str!("../migrations/0015_viewed_mail.sql")),
 ];
 
 enum Migration {

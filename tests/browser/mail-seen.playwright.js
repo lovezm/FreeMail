@@ -37,8 +37,16 @@ async (p) => {
     const { api } = await import("/src/ipc/index.ts");
     return (await api.accountList()).find(a => a.id === id).unread;
   }, accountId);
-  // 侧栏里这个账号那一行显示的未读数（合计会显示成"999+"，没法比较，所以看单个账号）
-  const badge = accountId => p.locator('[data-account-id="' + accountId + '"] span.font-mono.tabular-nums');
+  // 侧栏数字只算新邮件（点开以后才收到的），第一次收下来的积压不显示
+  const badge = accountId => p.locator('[data-account-id="' + accountId + '"] [data-fresh]');
+  // 反复查到条件成立为止。这里的 waitForFunction 不等异步的判断函数出结果，所以自己轮询
+  const until = async (check, what, timeout = 15000) => {
+    for (const end = Date.now() + timeout; ;) {
+      if (await check()) return;
+      assert(Date.now() < end, "等待超时：" + what);
+      await p.waitForTimeout(150);
+    }
+  };
   // 等一次新的收信任务结束，返回这次任务
   const receive = async (start) => {
     const before = await p.evaluate(async () => (await (await import("/src/ipc/index.ts")).api.receiveStatus())?.id ?? null);
@@ -77,26 +85,18 @@ async (p) => {
   const unread = page.filter(row => !row.seen);
   const read = page.filter(row => row.seen);
   assert(unread.length >= 6 && read.length >= 2, "请使用模拟账号的「全部收件箱 / 全部邮件」第一页");
-  // 第一封要选侧栏里看得见所属账号的，这样能核对那一行的未读数；先等侧栏按收取结果刷新
-  await p.locator("[data-account-id] span.font-mono.tabular-nums").first().waitFor();
-  const inSidebar = await p.evaluate(ids => ids.filter(id => document.querySelector('[data-account-id="' + id + '"] span.font-mono.tabular-nums')), [...new Set(unread.map(row => row.accountId))]);
-  unread.sort((x, y) => inSidebar.includes(y.accountId) - inSidebar.includes(x.accountId));
   const [a, b, c, d] = unread;
-  assert(inSidebar.includes(a.accountId), "侧栏里找不到未读邮件所属的账号");
+  await p.waitForTimeout(500);
+  assert(await badge(a.accountId).count() === 0, "第一次收下来的是积压，侧栏不该显示数字");
 
   at("打开未读邮件");
-  // 打开一封未读邮件：圆点和粗体消失，账号未读数与侧栏合计各减一
+  // 打开一封未读邮件：圆点和粗体消失，账号未读数减一
   const ownerBefore = await unreadOf(a.accountId);
-  assert(await badge(a.accountId).innerText() === String(ownerBefore), "侧栏的未读数和后端不一致");
   assert(await bold(a.id) === 1, "未读邮件的主题应加粗");
   await open(a.id);
   await shownAs(a.id, "已读");
   assert(await bold(a.id) === 0, "已读后主题不应加粗");
-  await p.waitForFunction(async ([id, was]) => {
-    const { api } = await import("/src/ipc/index.ts");
-    return (await api.accountList()).find(x => x.id === id).unread === was - 1;
-  }, [a.accountId, ownerBefore]);
-  await badge(a.accountId).filter({ hasText: new RegExp("^" + (ownerBefore - 1) + "$") }).waitFor();
+  await until(async () => await unreadOf(a.accountId) === ownerBefore - 1, "账号未读数减一");
   assert(await seenOf(a.id) === true, "模拟后端没有记录已读");
   at("打开已读邮件");
   // 打开已读邮件不发任何标记请求
@@ -129,7 +129,6 @@ async (p) => {
     await p.waitForTimeout(500);
     assert(await seenOf(a.id) === false, "手动标为未读后又被自动标回已读");
     assert(await unreadOf(a.accountId) === ownerBefore, "标回未读后未读数没有恢复");
-    await badge(a.accountId).filter({ hasText: new RegExp("^" + ownerBefore + "$") }).waitFor();
     let got = await sent();
     assert(got.length === 1 && got[0].seen === false && got[0].ids.join() === String(a.id), "单封标记的目标不对");
 

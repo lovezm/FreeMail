@@ -3,12 +3,12 @@ import { publicMailUrl } from "@/lib/mailUrl";
 import type { Api, ApiEvents } from "./api";
 import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
 
-type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "autoReceive">;
+type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "fresh" | "autoReceive">;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 
 /** `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。 */
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => [], emit: Emit = () => {}): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
@@ -19,6 +19,12 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   // 自动收取一共来过几封新邮件，用来给它们编号
   let arrivals = 0;
   const rows = new Map<number, MailRow>();
+  // 新邮件：真实程序里是"上次点开以后才收下来、还没读的"。第一次收下来的是积压，不算
+  const freshIds = new Set<number>();
+  const counting = new Set<number>();
+  function recount(owner: Owner) {
+    owner.fresh = [...freshIds].filter((id) => { const r = rows.get(id); return r && r.accountId === owner.id && !r.seen && r.kind !== "sent"; }).length;
+  }
   const bodies = new Map<number, MailContent>();
   const locallyHidden = new Set<number>();
   const serverPurged = new Set<number>();
@@ -121,8 +127,32 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
         if (owner && row.kind !== "sent") owner.unread = Math.max(0, owner.unread + (seen ? -1 : 1));
         changed++;
       }
+      getAccounts().forEach(recount);
       await new Promise((r) => setTimeout(r, 120));
       return seenFails && changed ? { synced: 0, pending: changed, errors: ["示例：邮箱服务器暂时连不上"] } : { synced: changed, pending: 0, errors: [] };
+    },
+    mailMarkAllRead: async (scope, folder) => {
+      const owners = new Map(members(scope).map((a) => [a.id, a]));
+      let marked = 0;
+      for (const row of [...rows.values()]) {
+        if (row.seen || !owners.has(row.accountId) || (folder === "all" ? row.kind === "sent" : row.kind !== folder)) continue;
+        rows.set(row.id, { ...row, seen: true });
+        if (row.kind !== "sent") { const owner = owners.get(row.accountId)!; owner.unread = Math.max(0, owner.unread - 1); }
+        marked++;
+      }
+      owners.forEach(recount);
+      if (marked) emit("accounts://changed", null);
+      await new Promise((r) => setTimeout(r, 120));
+      return seenFails && marked ? { marked, synced: 0, pending: marked, errors: ["示例：邮箱服务器暂时连不上"] } : { marked, synced: marked, pending: 0, errors: [] };
+    },
+    accountMarkViewed: async (ids) => {
+      let changed = false;
+      for (const owner of getAccounts().filter((a) => ids.includes(a.id) && counting.has(a.id))) {
+        for (const id of [...freshIds]) if (rows.get(id)?.accountId === owner.id) freshIds.delete(id);
+        changed ||= owner.fresh > 0;
+        owner.fresh = 0;
+      }
+      if (changed) emit("accounts://changed", null);
     },
     mailDeleteLocal: async (id) => remove(id, locallyHidden),
     mailPurge: async (id) => remove(id, serverPurged),
@@ -164,6 +194,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
               ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
               : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
             if (known) { rows.set(id, { ...known, recipients }); continue; }
+            if (counting.has(a.id)) freshIds.add(id);
             const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 } as const;
             // 来信里每六封有一封带验证码（其中一半还带验证链接），另有少数只带验证链接；真实程序里这些是后端收信时认出来的
             const verification = folders === "sent" ? null : i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
@@ -194,7 +225,11 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             recipients: [{ name: "", address: a.email.toLowerCase(), kind: "to" }], subject: code ? "你的登录验证码" : "有人回复了你", receivedAt: Date.now(), seen: false, code, link: null });
           bodies.set(id, { text: code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "这是一封自动收取时刚到的示例邮件。", html: null, complete: true, legacy: false });
           a.unread++; current.messages++;
+          if (counting.has(a.id)) freshIds.add(id);
         }
+        // 第一次收完才开始算新邮件
+        if (a.state !== "auth_required" && a.state !== "error") counting.add(a.id);
+        recount(a);
         current.done++;
       }
     }
@@ -208,7 +243,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     const row = rows.get(id)!;
     const owner = getAccounts().find((a) => a.id === row.accountId)!;
     if (!row.seen && row.kind !== "sent") owner.unread = Math.max(0, owner.unread - 1);
-    target.add(id); rows.delete(id); bodies.delete(id);
+    target.add(id); rows.delete(id); bodies.delete(id); freshIds.delete(id); recount(owner);
   }
   function read(id: number): MailContent {
     const body = bodies.get(id);

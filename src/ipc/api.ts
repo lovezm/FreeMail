@@ -40,6 +40,7 @@ import type {
   ReceiveMode,
   ReceiveSettings,
   SeenOutcome,
+  ReadAllOutcome,
   ServerDto,
   ServerInput,
   ServerSaveResult,
@@ -106,6 +107,10 @@ export interface Api {
   mailOpenLink(url: string): Promise<void>;
   /** 把一批邮件标为已读或未读：本机立即生效，随后写回各自的邮箱服务器 */
   mailSetSeen(ids: number[], seen: boolean): Promise<SeenOutcome>;
+  /** 把范围和文件夹里的未读邮件全部标为已读，并写回服务器 */
+  mailMarkAllRead(scope: MailScope, folder: MailFolder): Promise<ReadAllOutcome>;
+  /** 点开了这些邮箱：到现在为止收下来的都不再算新邮件 */
+  accountMarkViewed(ids: number[]): Promise<void>;
   mailDeleteLocal(id: number): Promise<void>;
   mailPurge(id: number): Promise<void>;
   mailBody(id: number): Promise<string>;

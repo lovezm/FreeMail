@@ -70,6 +70,8 @@ pub fn run() {
             receive::mail_body,
             receive::mail_content,
             receive::mail_set_seen,
+            receive::mail_mark_all_read,
+            receive::account_mark_viewed,
             receive::mail_delete_local,
             receive::mail_purge,
             receive::mail_open_link,

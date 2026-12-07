@@ -49,6 +49,8 @@ export interface AccountDto {
   clientId: string | null;
   /** 已缓存收件箱与垃圾箱中的未读数，不含已发送 */
   unread: number;
+  /** 新邮件：上次点开这个邮箱以后才收下来、还没读的。侧栏数字显示它 */
+  fresh: number;
   /** 毫秒时间戳 */
   createdAt: number;
   /** 后台自动收取时要不要收这个邮箱 */
@@ -440,6 +442,10 @@ export interface SeenOutcome {
   pending: number;
   /** 没写成的原因，相同的只列一次 */
   errors: string[];
+}
+/** 全部标为已读：标了几封，以及写回服务器的情况 */
+export interface ReadAllOutcome extends SeenOutcome {
+  marked: number;
 }
 export interface ReceiveJob {
   id: string;

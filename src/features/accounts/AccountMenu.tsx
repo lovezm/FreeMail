@@ -1,8 +1,8 @@
 import { useAccounts } from "@/hooks/useAccounts";
 import { useQuery } from "@tanstack/react-query";
-import { useReader, useStartReceive } from "@/features/mail/useMailbox";
+import { useMarkAllRead, useReader, useStartReceive } from "@/features/mail/useMailbox";
 import { api, type MailScope } from "@/ipc";
-import { Download, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, Network, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
+import { Download, MailCheck, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, Network, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
@@ -216,6 +216,9 @@ function MailMenu({ scope }: { scope: MailScope }) {
   const hasAccounts = scope.kind === "accounts" ? scope.ids.length > 0
     : scope.kind === "all" ? !!accounts?.length : accounts?.some((a) => a.groupId === scope.groupId);
   const status = useQuery({ queryKey: ["receive-status"], queryFn: api.receiveStatus, enabled: false });
+  const { markAllRead, pending: marking } = useMarkAllRead();
+  const unread = (accounts ?? []).some((a) => a.unread > 0 && (scope.kind === "all"
+    || (scope.kind === "group" ? a.groupId === scope.groupId : scope.ids.includes(a.id))));
   const select = () => {
     const ui = useUi.getState();
     useReader.getState().setFolder("all");
@@ -227,6 +230,9 @@ function MailMenu({ scope }: { scope: MailScope }) {
     <ContextMenuItem onSelect={select}><MailOpen />{t("mail.view." + scope.kind)}</ContextMenuItem>
     <ContextMenuItem disabled={!hasAccounts || pending || status.data?.running} onSelect={() => { select(); start({ scope, folders: "incoming", mode: "sync" }); }}>
       <Download />{t("mail.fetch." + scope.kind)}
+    </ContextMenuItem>
+    <ContextMenuItem data-read-all-menu disabled={!unread || marking} onSelect={() => markAllRead({ scope, folder: "all" })}>
+      <MailCheck />{t("mail.readAll.menu")}
     </ContextMenuItem>
     <ContextMenuSeparator />
   </>;

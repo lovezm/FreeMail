@@ -61,7 +61,10 @@ pub struct AccountDto {
     pub imap_port: Option<u16>,
     pub imap_security: Option<ImapSecurity>,
     pub client_id: Option<String>,
+    /// 全部未读（不含已发送）
     pub unread: u32,
+    /// 新邮件：上次点开以后才收下来、还没读的。侧栏数字显示它
+    pub fresh: u32,
     pub created_at: i64,
     /// 后台自动收取时要不要收这个邮箱
     pub auto_receive: bool,
@@ -71,7 +74,7 @@ pub struct AccountDto {
 
 impl AccountDto {
     /// `servers` 用来把账号引用的邮局展开成名称和地址。
-    pub fn new(account: Account, probing: bool, servers: &HashMap<i64, MailServer>, unread:u32) -> Self {
+    pub fn new(account: Account, probing: bool, servers: &HashMap<i64, MailServer>, unread: u32, fresh: u32) -> Self {
         let server = account.server_id.and_then(|id| servers.get(&id));
         Self {
             id: account.id,
@@ -92,6 +95,7 @@ impl AccountDto {
             imap_security: server.map(|s| s.security),
             client_id: account.oauth_client_id,
             unread,
+            fresh,
             created_at: account.created_at,
             auto_receive: account.auto_receive,
             proxy: account.proxy,
@@ -633,7 +637,7 @@ mod tests {
             auto_receive: true,
             proxy: ProxyRoute::Fixed { proxy_id: 4 },
         };
-        let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 0)).unwrap();
+        let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 5, 2)).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -654,7 +658,8 @@ mod tests {
                 "imapPort": null,
                 "imapSecurity": null,
                 "clientId": "cid",
-                "unread": 0,
+                "unread": 5,
+                "fresh": 2,
                 "createdAt": 1700000000000i64,
                 "autoReceive": true,
                 "proxy": { "mode": "fixed", "proxyId": 4 },
@@ -684,7 +689,7 @@ mod tests {
             proxy: ProxyRoute::default(),
         };
         let servers = HashMap::from([(3, server())]);
-        let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0)).unwrap();
+        let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0, 0)).unwrap();
         assert_eq!(json["serverId"], 3);
         assert_eq!(json["serverName"], "公司邮局");
         assert_eq!(json["imapHost"], "mail.corp.com");

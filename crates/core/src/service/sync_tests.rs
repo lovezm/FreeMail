@@ -22,7 +22,8 @@ type Shared = Arc<Mutex<Server>>;
 fn message(id: &str, read: bool) -> serde_json::Value {
     serde_json::json!({
         "id": id, "subject": format!("主题 {id}"), "isRead": read,
-        "receivedDateTime": "2026-01-01T00:00:00Z",
+        // 刚收到的：新邮件按邮件时间排除补收的老邮件，写死日期过一阵就成了"老邮件"
+        "receivedDateTime": chrono::DateTime::from_timestamp_millis(crate::model::now_ms()).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "body": {"contentType": "text", "content": format!("正文 {id}")},
     })
 }
@@ -431,3 +432,26 @@ async fn 增量不下载范围以前的新邮件但本地已有的旧邮件照�
     assert_eq!(f.cache().len(), 3);
     Ok(())
 }
+
+#[tokio::test]
+async fn 第一次收下来的不算新邮件且全部已读会写回服务器() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false), ("m2", false)]);
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.core.mail_unread_counts()?.get(&f.account.id), Some(&2));
+    assert!(f.core.mail_fresh_counts()?.is_empty(), "第一次收下来的是积压");
+
+    f.server.lock().unwrap().inbox.insert("m3".into(), false);
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.core.mail_fresh_counts()?.get(&f.account.id), Some(&1));
+
+    let (marked, accounts) = f.core.mark_all_read(&MailScope::Accounts { ids: vec![f.account.id] }, FolderView::All)?;
+    assert_eq!((marked, accounts.clone()), (3, vec![f.account.id]));
+    assert!(f.core.mail_fresh_counts()?.is_empty() && f.core.mail_unread_counts()?.is_empty());
+    let outcome = f.core.write_back_seen(&accounts).await?;
+    assert_eq!((outcome.synced, outcome.pending), (3, 0));
+    assert!(f.server.lock().unwrap().inbox.values().all(|read| *read), "服务器上也都标成已读");
+    // 没有未读了再点一次：什么也不做
+    assert_eq!(f.core.mark_all_read(&MailScope::All, FolderView::All)?, (0, vec![]));
+    Ok(())
+}
+

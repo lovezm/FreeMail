@@ -222,6 +222,42 @@ pub async fn mail_set_seen(
     Ok(state.core.write_back_seen(&accounts).await?)
 }
 
+/// 点开了这些邮箱：到现在为止收下来的都不再算新邮件，侧栏数字清零。
+#[tauri::command]
+pub async fn account_mark_viewed(app: AppHandle, state: Shared<'_>, ids: Vec<i64>) -> CommandResult<()> {
+    if state.core.mark_accounts_viewed(&ids)? > 0 {
+        let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    }
+    Ok(())
+}
+
+/// 全部标为已读的结果：标了几封，以及写回服务器的情况。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadAllOutcome {
+    pub marked: usize,
+    #[serde(flatten)]
+    pub seen: SeenOutcome,
+}
+
+/// 把范围和文件夹里的未读邮件全部标为已读，并写回各自的邮箱服务器。
+/// 和 `mail_set_seen` 一样，本机先改好并通知界面，写不成的留到下次收取时再试。
+#[tauri::command]
+pub async fn mail_mark_all_read(
+    app: AppHandle,
+    state: Shared<'_>,
+    scope: MailScope,
+    folder: FolderView,
+) -> CommandResult<ReadAllOutcome> {
+    let (marked, accounts) = state.core.mark_all_read(&scope, folder)?;
+    if marked == 0 {
+        return Ok(ReadAllOutcome { marked, seen: SeenOutcome::default() });
+    }
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    let seen = state.core.write_back_seen(&accounts).await?;
+    Ok(ReadAllOutcome { marked, seen })
+}
+
 #[tauri::command]
 pub async fn mail_delete_local(app: AppHandle, state: Shared<'_>, id: i64) -> CommandResult<()> {
     state.core.delete_mail_local(id).await?;

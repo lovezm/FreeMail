@@ -74,6 +74,29 @@ export function useStartReceive() {
   return { pending, start: start.mutate };
 }
 
+/** 把一个范围（和文件夹）里的未读邮件全部标为已读并写回服务器。本机先改好，写回的结果随后提示。 */
+export function useMarkAllRead() {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const mark = useMutation({
+    mutationKey: ["mail-read-all"], networkMode: "always",
+    mutationFn: ({ scope, folder }: { scope: MailScope; folder: MailFolder }) => api.mailMarkAllRead(scope, folder),
+    onSuccess: (outcome) => {
+      if (!outcome.marked) { toast.info(t("mail.readAll.none")); return; }
+      toast.success(t("mail.readAll.done", { count: outcome.marked }));
+      if (outcome.pending > 0 && outcome.errors.length) {
+        toast.warning(t("mail.seenPending", { count: outcome.pending }), { description: outcome.errors[0] });
+      }
+    },
+    onError: (e) => showError(e),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["mail-list"] });
+      void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
+    },
+  });
+  return { markAllRead: mark.mutate, pending: mark.isPending };
+}
+
 /** 把邮件标为已读或未读。列表先按新状态显示，写回服务器的结果随后提示。 */
 export function useMarkSeen() {
   const { t } = useTranslation();

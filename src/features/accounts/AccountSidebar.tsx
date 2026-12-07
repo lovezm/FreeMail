@@ -54,9 +54,10 @@ export function AccountSidebar() {
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
   const counts = useMemo(() => {
-    const result = { all: accounts.length, ok: 0, problem: 0, pending: 0, unread: 0 };
+    const result = { all: accounts.length, ok: 0, problem: 0, pending: 0, fresh: 0, unread: 0 };
     for (const account of accounts) {
       result[groupOf(account)] += 1;
+      result.fresh += account.fresh;
       result.unread += account.unread;
     }
     return result;
@@ -230,9 +231,10 @@ export function AccountSidebar() {
             >
               <Inbox className={cn("size-[15px] shrink-0", allActive ? "text-primary" : "text-muted-foreground")} />
               <span className="flex-1 truncate">{t("accounts.allInboxes")}</span>
-              {counts.unread > 0 && (
-                <span className="font-mono text-[11px] font-medium text-primary tabular-nums">
-                  {formatUnread(counts.unread)}
+              {counts.fresh > 0 && (
+                <span data-fresh className="font-mono text-[11px] font-medium text-primary tabular-nums"
+                  title={t("accounts.freshTitle", { fresh: counts.fresh, unread: counts.unread })}>
+                  {formatUnread(counts.fresh)}
                 </span>
               )}
             </button>

@@ -6,14 +6,14 @@ import { toAppError } from "@/lib/errors";
 import { isRasterData, mailDocument, type MailDocument } from "./mailDocument";
 import { MailLinkList, openMailLink, PlainLetter, useMailLinkMenu } from "./MailLinks";
 
-export default function HtmlLetter({ raw, text, inlineImages }: { raw: string; text: string; inlineImages?: InlineMailImage[] }) {
+export default function HtmlLetter({ raw, text, inlineImages, mailId }: { raw: string; text: string; inlineImages?: InlineMailImage[]; mailId?: number }) {
   const { t } = useTranslation();
   const prepared = useMemo(() => mailDocument(raw, inlineImages), [raw, inlineImages]);
   if (!prepared) return <>
     <p role="status" className="shrink-0 border-b px-5 py-1.5 text-[11.5px] text-muted-foreground">{t("mail.formatFallback")}</p>
     <PlainLetter text={text || t("mail.noBody")} />
   </>;
-  return <SafeLetter prepared={prepared} />;
+  return <SafeLetter prepared={prepared} mailId={mailId} />;
 }
 interface LoadRun { failures: Map<number, AppError>; ready: Map<number, string>; prepared: MailDocument; aborted: boolean; done: boolean }
 interface Status { prepared: MailDocument; loaded: number; failed: number; done: boolean; reasons: string[]; dnsFailed: number }
@@ -26,7 +26,7 @@ function fillImages(doc: Document, ready: Map<number, string>) {
 
 // iframe 不准脚本、弹窗和表单。仅宿主可读取净化后的 DOM 并在可信用户手势下处理编号；
 // 无 href、无 srcset，浏览器的中键、拖放或菜单都不会把应用内页面导向邮件目标。
-function SafeLetter({ prepared }: { prepared: MailDocument }) {
+function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: number }) {
   const { t } = useTranslation();
   const frame = useRef<HTMLIFrameElement>(null);
   const cleanup = useRef<(() => void) | null>(null);
@@ -82,7 +82,7 @@ function SafeLetter({ prepared }: { prepared: MailDocument }) {
         try {
           // 后端负责公网地址校验、下载和位图验证；WebView 绝不接触原始图片 URL。
           if (bytes >= 16 * 1024 * 1024) throw new Error(t("mail.imageLimit"));
-          const data = await api.mailImage(prepared.images[index], publicDns);
+          const data = await api.mailImage(prepared.images[index], publicDns, mailId);
           if (work.aborted) return;
           if (!isRasterData(data) || bytes + data.length > 16 * 1024 * 1024) throw new Error(t("mail.imageLimit"));
           bytes += data.length; work.ready.set(index, data);

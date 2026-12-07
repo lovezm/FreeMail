@@ -7,6 +7,7 @@ use std::sync::Arc;
 use freemail_core::Error;
 use freemail_core::auth::microsoft::LoginMode;
 use freemail_core::model::{Account, MailServer};
+use freemail_core::proxy::{ProxyEntry, ProxyImportReport, ProxyRoute, ProxyScheme, ProxyTestReport};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -173,6 +174,19 @@ pub async fn account_set_auto_receive(
     Ok(count)
 }
 
+/// 给一批邮箱设置联网走哪条路。
+#[tauri::command]
+pub async fn account_set_proxy(
+    app: AppHandle,
+    state: Shared<'_>,
+    ids: Vec<i64>,
+    route: ProxyRoute,
+) -> CommandResult<usize> {
+    let count = state.core.set_accounts_proxy(&ids, route)?;
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(count)
+}
+
 /// 导出账号文本，交给界面复制到剪贴板。`ids` 为 null 表示全部。
 #[tauri::command]
 pub async fn account_export(
@@ -312,6 +326,55 @@ pub async fn group_remove(app: AppHandle, state: Shared<'_>, id: i64) -> Command
     // 组里的账号回到了未分组
     let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
     Ok(())
+}
+
+/// 给分组设置联网走哪条路：组里跟随分组的邮箱都用它。
+#[tauri::command]
+pub async fn group_set_proxy(app: AppHandle, state: Shared<'_>, id: i64, route: ProxyRoute) -> CommandResult<()> {
+    state.core.set_group_proxy(id, route)?;
+    let _ = app.emit(EVENT_GROUPS_CHANGED, ());
+    Ok(())
+}
+
+// ---------- 代理池 ----------
+
+#[tauri::command]
+pub async fn proxy_list(state: Shared<'_>) -> CommandResult<Vec<ProxyEntry>> {
+    Ok(state.core.proxy_list()?)
+}
+
+/// 批量添加代理，一行一个。`scheme` 是没写协议的那些行按哪种协议算。
+#[tauri::command]
+pub async fn proxy_import(
+    state: Shared<'_>,
+    text: String,
+    scheme: ProxyScheme,
+    in_pool: bool,
+) -> CommandResult<ProxyImportReport> {
+    Ok(state.core.proxy_import(&text, scheme, in_pool)?)
+}
+
+#[tauri::command]
+pub async fn proxy_update(state: Shared<'_>, id: i64, note: Option<String>, in_pool: bool) -> CommandResult<()> {
+    Ok(state.core.proxy_update(id, note.as_deref(), in_pool)?)
+}
+
+/// 删除一批代理。还被邮箱或分组指定着的不能删。
+#[tauri::command]
+pub async fn proxy_remove(state: Shared<'_>, ids: Vec<i64>) -> CommandResult<usize> {
+    Ok(state.core.proxy_remove(&ids)?)
+}
+
+/// 让代理池把所有邮箱重新分一遍，各邮箱下次联网时生效。
+#[tauri::command]
+pub async fn proxy_pool_reset(state: Shared<'_>) -> CommandResult<usize> {
+    Ok(state.core.proxy_pool_reset()?)
+}
+
+/// 经一个代理连一次微软邮箱的收信端口，看通不通。
+#[tauri::command]
+pub async fn proxy_test(state: Shared<'_>, id: i64) -> CommandResult<ProxyTestReport> {
+    Ok(state.core.proxy_test(id).await?)
 }
 
 // ---------- 邮局 ----------

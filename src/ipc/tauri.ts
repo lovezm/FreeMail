@@ -41,7 +41,7 @@ export const tauriApi: Api = {
   mailList: (scope, folder, offset, limit, recipient, query) => invoke("mail_list", { scope, folder, offset, limit, recipient: recipient ?? null, query: query ?? null }),
   mailSend: (draft) => invoke("mail_send", { ...draft }),
   mailContent: (id) => invoke("mail_content", { id }),
-  mailImage: (url, publicDns = false) => invoke("mail_image", { url, publicDns }),
+  mailImage: (url, publicDns = false, mailId) => invoke("mail_image", { url, publicDns, mailId: mailId ?? null }),
   mailTranslate: (id) => invoke("mail_translate", { id }),
   mailTranslateLocal: (id) => invoke("mail_translate_local", { id }),
   mailTranslationSettings: () => invoke("mail_translation_settings"),
@@ -62,6 +62,7 @@ export const tauriApi: Api = {
   accountSetNote: (ids, note) => invoke("account_set_note", { ids, note }),
   accountSetAutoReceive: (ids, on) => invoke("account_set_auto_receive", { ids, on }),
   accountSetGroup: (ids, groupId) => invoke("account_set_group", { ids, groupId }),
+  accountSetProxy: (ids, route) => invoke("account_set_proxy", { ids, route }),
   accountExport: (ids) => invoke("account_export", { ids }),
   async accountExportCopy(ids) {
     if (!ids.length) return { exported: 0, skipped: [] };
@@ -94,6 +95,14 @@ export const tauriApi: Api = {
   groupCreate: (name) => invoke("group_create", { name }),
   groupRename: (id, name) => invoke("group_rename", { id, name }),
   groupRemove: (id) => invoke("group_remove", { id }),
+  groupSetProxy: (id, route) => invoke("group_set_proxy", { id, route }),
+
+  proxyList: () => invoke("proxy_list"),
+  proxyImport: (text, scheme, inPool) => invoke("proxy_import", { text, scheme, inPool }),
+  proxyUpdate: (id, note, inPool) => invoke("proxy_update", { id, note, inPool }),
+  proxyRemove: (ids) => invoke("proxy_remove", { ids }),
+  proxyPoolReset: () => invoke("proxy_pool_reset"),
+  proxyTest: (id) => invoke("proxy_test", { id }),
 
   serverList: () => invoke("server_list"),
   serverSave: (input) => invoke("server_save", { input }),

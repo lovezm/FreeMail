@@ -243,10 +243,9 @@ impl Core {
         &self,
         target: &Account,
         folders: ReceiveFolders,
-        proxy: Option<&str>,
         progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
-        self.receive_account_with(target, folders, ReceiveMode::Full, proxy, progress)
+        self.receive_account_with(target, folders, ReceiveMode::Full, progress)
             .await
     }
 
@@ -254,16 +253,18 @@ impl Core {
     ///
     /// 全量：把范围内的邮件重新下载一遍，结束后清掉没再出现的旧邮件。
     /// 增量：每个文件夹取一份轻量清单和本地对账，只下载新邮件。
+    ///
+    /// 走哪个代理按这个邮箱自己的设置来（见 `proxy_for`）。
     pub async fn receive_account_with(
         &self,
         target: &Account,
         folders: ReceiveFolders,
         mode: ReceiveMode,
-        proxy: Option<&str>,
         mut progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
         let _guard = self.lock_mailbox(target.id).await;
-        crate::netroute::with_proxy(proxy, async {
+        let proxy = self.proxy_for(target.id)?;
+        crate::netroute::with_proxy(proxy.as_deref(), async {
             let account = self.get_account(target.id)?;
             if account.email != target.email || account.created_at != target.created_at {
                 return Err(Error::NotFound);
@@ -372,9 +373,6 @@ impl Core {
     /// 第二步：把这些账号还没写回的已读修改写到各自的邮箱服务器。
     pub async fn write_back_seen(&self, accounts: &[i64]) -> Result<SeenOutcome> {
         use futures::StreamExt;
-        let settings = self.receive_settings()?;
-        let proxy = settings.proxy_url.as_deref();
-
         let results: Vec<(usize, Vec<String>)> = futures::stream::iter(accounts.iter().copied())
             .map(|account_id| async move {
                 let Some(_guard) = self.try_lock_mailbox(account_id) else {
@@ -383,11 +381,15 @@ impl Core {
                 let Ok(account) = self.get_account(account_id) else {
                     return (0, Vec::new());
                 };
-                let flushed = crate::netroute::with_proxy(proxy, async {
-                    let route = self.receive_route(&account).await?;
-                    let source = route.source(&account);
-                    Ok(self.flush_seen(&account, &route, &source).await)
-                })
+                let flushed = async {
+                    let proxy = self.proxy_for(account_id)?;
+                    crate::netroute::with_proxy(proxy.as_deref(), async {
+                        let route = self.receive_route(&account).await?;
+                        let source = route.source(&account);
+                        Ok(self.flush_seen(&account, &route, &source).await)
+                    })
+                    .await
+                }
                 .await;
                 // 代理配置有问题，或者连怎么登录都确定不了（比如密码被清掉了）：全部留待下次
                 flushed.unwrap_or_else(|error| {
@@ -552,8 +554,8 @@ impl Core {
             return Err(Error::Invalid("邮件位置已变化，请重新收取后再操作".into()));
         }
         let account = self.get_account(loc.account_id)?;
-        let settings = self.receive_settings()?;
-        crate::netroute::with_proxy(settings.proxy_url.as_deref(), async {
+        let proxy = self.proxy_for(account.id)?;
+        crate::netroute::with_proxy(proxy.as_deref(), async {
             let route = self.receive_route(&account).await?;
             if route.source(&account) != *source {
                 return Err(Error::Invalid(
@@ -609,8 +611,8 @@ impl Core {
         }
         let to = to.trim();
         let draft = crate::smtp::submission::draft(&account.email, to, subject, body)?;
-        let settings = self.receive_settings()?;
-        crate::netroute::with_proxy(settings.proxy_url.as_deref(), async {
+        let proxy = self.proxy_for(account.id)?;
+        crate::netroute::with_proxy(proxy.as_deref(), async {
             match account.provider {
                 Provider::Imap => {
                     let (server, auth) = self.password_login(&account)?;
@@ -857,7 +859,6 @@ mod tests {
         core.receive_account(
             &core.get_account(id)?,
             ReceiveFolders::Incoming,
-            None,
             |_| {},
         )
         .await?;
@@ -1029,7 +1030,7 @@ mod tests {
         let core = Core::with_parts(store.clone(), http.clone(), tester.clone());
         let a = core.get_account(id)?;
         let mut count = 0;
-        core.receive_account(&a, ReceiveFolders::Incoming, None, |n| count += n)
+        core.receive_account(&a, ReceiveFolders::Incoming, |n| count += n)
             .await?;
         assert_eq!(count, 2);
         assert_eq!(
@@ -1061,7 +1062,7 @@ mod tests {
                 .total,
             0
         );
-        core.receive_account(&a, ReceiveFolders::Sent, None, |_| {})
+        core.receive_account(&a, ReceiveFolders::Sent, |_| {})
             .await?;
         let sent = core.mail_list(&MailScope::All, FolderView::Sent, 0, 20)?;
         assert_eq!(sent.total, 1);

@@ -75,6 +75,51 @@ pub fn validate_proxy(raw: &str) -> Result<()> {
     parse(raw).map(|_| ())
 }
 
+/// 核对一个代理地址并整理成统一的写法：同一个代理不管原来怎么写，整理后是同一个字符串。
+pub fn canonical_proxy(raw: &str) -> Result<String> {
+    let (mut url, auth) = parse(raw)?;
+    // 末尾带不带斜杠是一回事；SOCKS 不写端口就是 1080（HTTP 的 80 由 URL 库自己省掉）
+    url.set_path("");
+    if url.scheme() == "socks5h" && url.port().is_none() {
+        url.set_port(Some(1080)).map_err(|_| invalid())?;
+    }
+    if let Some((user, pass)) = &auth {
+        // 用户名和密码先解码再交给 URL 库重新编码，免得同一对凭据有两种写法。
+        // URL 库把 % 当成已经编码过的，不会再编码它：先换成 %25，不然密码里的 %41
+        // 下次读出来就成了 A
+        let encode = |text: &str| text.replace('%', "%25");
+        url.set_username(&encode(user)).map_err(|_| invalid())?;
+        url.set_password(Some(&encode(pass))).map_err(|_| invalid())?;
+    }
+    let canonical = String::from(url);
+    // 存下的地址读回来必须还是同一个代理、同一对凭据
+    match parse(&canonical) {
+        Ok((again, again_auth)) if again_auth == auth && again.host_str().is_some() => Ok(canonical),
+        _ => Err(invalid()),
+    }
+}
+
+/// 代理地址里可以拿出来显示的部分，不含密码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyParts {
+    /// `http` 或 `socks5`
+    pub scheme: &'static str,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+}
+
+pub fn proxy_parts(raw: &str) -> Result<ProxyParts> {
+    let (url, auth) = parse(raw)?;
+    let http = url.scheme() == "http";
+    Ok(ProxyParts {
+        scheme: if http { "http" } else { "socks5" },
+        host: url.host_str().ok_or_else(invalid)?.to_owned(),
+        port: url.port().unwrap_or(if http { 80 } else { 1080 }),
+        username: auth.map(|(user, _)| user),
+    })
+}
+
 pub async fn with_proxy<T>(
     raw: Option<&str>,
     future: impl Future<Output = Result<T>>,
@@ -216,6 +261,42 @@ mod tests {
             assert!(!err.contains("password"));
         }
     }
+    #[test]
+    fn 同一个代理的不同写法整理成同一个字符串且显示部分不含密码() {
+        let a = canonical_proxy("socks5://us-er:p%40ss@Proxy.Example:1080").unwrap();
+        // 密码里没编码的 @：以最后一个 @ 为界，前面都算凭据
+        let b = canonical_proxy("socks5h://us%2Der:p@ss@proxy.example:1080/").unwrap();
+        let c = canonical_proxy("socks5h://us%2Der:p%40ss@proxy.example:1080").unwrap();
+        assert_eq!((&a, &a), (&b, &c));
+        validate_proxy(&a).unwrap();
+        assert_eq!(canonical_proxy(&a).unwrap(), a, "整理过的再整理不变");
+        assert_eq!(
+            proxy_parts(&a).unwrap(),
+            ProxyParts { scheme: "socks5", host: "proxy.example".into(), port: 1080, username: Some("us-er".into()) }
+        );
+        assert_eq!(
+            proxy_parts("http://127.0.0.1").unwrap(),
+            ProxyParts { scheme: "http", host: "127.0.0.1".into(), port: 80, username: None }
+        );
+        assert_eq!(canonical_proxy("http://127.0.0.1:80").unwrap(), canonical_proxy("http://127.0.0.1").unwrap());
+        assert_eq!(canonical_proxy("socks5://127.0.0.1").unwrap(), "socks5h://127.0.0.1:1080");
+    }
+
+    #[test]
+    fn 凭据里的百分号整理后原样保留() {
+        // 解码后是 p%41ss、ab%ffcd、100%：整理后再读出来必须还是这几个字
+        for (raw, user, pass) in [
+            ("socks5://user:p%2541ss@1.2.3.4:1080", "user", "p%41ss"),
+            ("socks5://user:ab%25ffcd@1.2.3.4:1080", "user", "ab%ffcd"),
+            ("http://u%25x:100%25@1.2.3.4:8080", "u%x", "100%"),
+        ] {
+            let canonical = canonical_proxy(raw).unwrap();
+            assert_eq!(canonical_proxy(&canonical).unwrap(), canonical, "整理过的再整理不变");
+            let (_, auth) = parse(&canonical).unwrap();
+            assert_eq!(auth, Some((user.into(), pass.into())), "{raw} -> {canonical}");
+        }
+    }
+
     #[tokio::test]
     async fn imap_http_connect_uses_domain_and_auth_without_consuming_greeting() {
         let (l, port) = listener().await;

@@ -37,8 +37,8 @@ impl Core {
     pub async fn account_token_refresh(&self, id: i64) -> Result<TokenStatus> {
         let account = self.get_account(id)?;
         require_microsoft(&account)?;
-        let settings = self.receive_settings()?;
-        crate::netroute::with_proxy(settings.proxy_url.as_deref(), async {
+        let proxy = self.proxy_for(id)?;
+        crate::netroute::with_proxy(proxy.as_deref(), async {
             let read = match account.channel {
                 Some(Channel::Graph) => Resource::Graph,
                 _ => Resource::Outlook,

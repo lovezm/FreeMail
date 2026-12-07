@@ -53,6 +53,8 @@ export interface AccountDto {
   createdAt: number;
   /** 后台自动收取时要不要收这个邮箱 */
   autoReceive: boolean;
+  /** 这个邮箱联网走哪条路 */
+  proxy: ProxyRoute;
 }
 
 /** 只返回公开版本元数据；发布页固定在原生端，网页不传下载地址。 */
@@ -139,6 +141,54 @@ export interface ExportSaveResult {
 export interface GroupDto {
   id: number;
   name: string;
+  /** 组里跟随分组的邮箱走哪条路 */
+  proxy: ProxyRoute;
+}
+
+// ---------- 代理 ----------
+
+/**
+ * 一个邮箱或分组联网走哪条路。
+ * inherit：邮箱跟随所在分组，分组跟随收发设置里的全局选项；direct：直连；
+ * pool：从代理池分一个固定下来；fixed：指定清单里的某个代理。
+ */
+export type ProxyRoute =
+  | { mode: "inherit" }
+  | { mode: "direct" }
+  | { mode: "pool" }
+  | { mode: "fixed"; proxyId: number };
+
+/** 清单里的一个代理。密码不出后端，这里只有能显示的部分 */
+export interface ProxyEntry {
+  id: number;
+  scheme: ProxyScheme;
+  host: string;
+  port: number;
+  /** 需要认证时的用户名 */
+  username: string | null;
+  note: string | null;
+  /** 参不参与从代理池自动分配 */
+  inPool: boolean;
+  /** 现在走它的邮箱数：自己指定的、跟随分组指定的、代理池分给它的 */
+  accounts: number;
+  /** 指定用它的分组数 */
+  groups: number;
+}
+
+export type ProxyScheme = "http" | "socks5";
+
+export interface ProxyImportReport {
+  added: number;
+  /** 清单里已经有的，或者这次粘贴里重复的 */
+  duplicates: number;
+  /** 看不懂的行，从 1 数起 */
+  invalidLines: number[];
+}
+
+export interface ProxyTestReport {
+  ok: boolean;
+  millis: number;
+  error: string | null;
 }
 
 // ---------- 邮局 ----------
@@ -344,7 +394,10 @@ export interface OutgoingMail { accountId: number; expectedFrom: string; to: str
 export type ReceiveMode = "sync" | "full";
 export interface ReceiveSettings {
   concurrency: number;
+  /** 没有单独设置的邮箱用的固定代理；null 是直连 */
   proxyUrl: string | null;
+  /** 没有单独设置的邮箱从代理池里分配。开着时上面的固定代理不用 */
+  proxyPool: boolean;
   /** 打开未读邮件时标为已读并写回服务器 */
   markReadOnOpen: boolean;
   /** 后台自动收取的总开关。开着也只收各自打开了自动收取的邮箱 */

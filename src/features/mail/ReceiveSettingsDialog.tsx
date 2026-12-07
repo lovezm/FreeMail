@@ -9,13 +9,17 @@ import { Switch } from "@/components/ui/switch";
 import { useAccounts } from "@/hooks/useAccounts";
 import { api, type ReceiveSettings } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
+import { PROXIES_KEY } from "@/features/proxy/proxy";
+import { useUi } from "@/stores/ui";
 import { RECEIVE_SETTINGS_KEY } from "./useMailbox";
 
 export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): void; onReturnFocus(): void }) {
   const { t } = useTranslation();
   const [concurrency, setConcurrency] = useState("");
   const [proxy, setProxy] = useState("");
-  const [enabled, setEnabled] = useState(false);
+  // 没有单独设置的邮箱走哪条路：直连、下面填的固定代理、从代理池分配
+  const [route, setRoute] = useState<"direct" | "url" | "pool">("direct");
+  const enabled = route === "url";
   const [markRead, setMarkRead] = useState(true);
   // 自动收取那几项整个放在一起，保存时原样带回去
   const [auto, setAuto] = useState<Pick<ReceiveSettings, "autoReceive" | "notifyNewMail" | "notifyShowCode" | "keepInTray">>(
@@ -27,13 +31,15 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  // 库里原来存的固定代理：选了代理池时，框里没填对就还用它
+  const [savedProxy, setSavedProxy] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     setError("");
     api.receiveSettings().then((s) => {
       if (!live) return;
-      setConcurrency(String(s.concurrency)); setEnabled(s.proxyUrl !== null);
-      setProxy(s.proxyUrl ?? ""); setMarkRead(s.markReadOnOpen);
+      setConcurrency(String(s.concurrency)); setRoute(s.proxyPool ? "pool" : s.proxyUrl !== null ? "url" : "direct");
+      setProxy(s.proxyUrl ?? ""); setSavedProxy(s.proxyUrl); setMarkRead(s.markReadOnOpen);
       setAuto({ autoReceive: s.autoReceive, notifyNewMail: s.notifyNewMail, notifyShowCode: s.notifyShowCode, keepInTray: s.keepInTray });
       setEvery(String(s.autoIntervalMinutes)); setLoaded(true);
     }).catch((e: unknown) => { if (live) setError(errorMessage(e)); });
@@ -45,17 +51,16 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     if (!Number.isInteger(n) || n < 1 || n > 128) { setError(t("mail.badThreads")); return; }
     const minutes = Number(every);
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) { setError(t("mail.auto.badInterval")); return; }
-    if (enabled) {
-      try {
-        const u = new URL(proxy.trim());
-        if (!["http:", "socks5:", "socks5h:"].includes(u.protocol) || !u.hostname || u.port === "0" ||
-            (!!u.username !== !!u.password) || (u.pathname && u.pathname !== "/") || u.search || u.hash) throw new Error();
-      } catch { setError(t("mail.badProxy")); return; }
-    }
+    if (enabled && !proxyLooksValid(proxy)) { setError(t("mail.badProxy")); return; }
     setBusy(true); setError("");
     try {
-      await api.receiveSettingsSave({ concurrency: n, proxyUrl: enabled ? proxy.trim() : null, markReadOnOpen: markRead, ...auto, autoIntervalMinutes: minutes });
+      // 选了代理池时固定代理留着不删，改回"固定代理"还在。框是藏起来的，
+      // 里面没填对就留原来存的那个，免得因为看不见的内容存不上
+      const kept = route === "pool" ? (proxyLooksValid(proxy) ? proxy.trim() : savedProxy) : null;
+      await api.receiveSettingsSave({ concurrency: n, proxyUrl: enabled ? proxy.trim() : kept, proxyPool: route === "pool", markReadOnOpen: markRead, ...auto, autoIntervalMinutes: minutes });
       void qc.invalidateQueries({ queryKey: RECEIVE_SETTINGS_KEY });
+      // 默认走不走代理池变了，各代理"在用"的数字跟着变
+      void qc.invalidateQueries({ queryKey: PROXIES_KEY });
       onClose();
     }
     catch { setError(t("mail.saveFailed")); setBusy(false); }
@@ -71,10 +76,17 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
             <Input id="receive-threads" type="number" min="1" max="128" required step="1" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} />
             <p className="text-xs text-muted-foreground">{t("mail.threadsHint")}</p>
           </div>
-          <div className="flex items-center justify-between gap-3 border-t pt-4">
-            <div><Label htmlFor="receive-proxy">{t("mail.useProxy")}</Label>
-            <p className="mt-1 text-xs text-muted-foreground">{t("mail.proxyDirect")}</p></div>
-            <Switch id="receive-proxy" checked={enabled} onCheckedChange={setEnabled} />
+          <div role="radiogroup" aria-label={t("mail.proxyDefault")} className="grid gap-2 border-t pt-4">
+            <div className="flex items-start justify-between gap-3">
+              <div><span className="text-sm font-medium">{t("mail.proxyDefault")}</span>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.proxyDefaultHint")}</p></div>
+              <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => useUi.getState().openProxyPool()}>{t("proxy.manage")}</Button>
+            </div>
+            {(["direct", "url", "pool"] as const).map((choice) => <label key={choice} className="flex cursor-pointer items-start gap-2 text-[13px]">
+              <input type="radio" name="receive-proxy" value={choice} className="mt-1 accent-primary" checked={route === choice} onChange={() => setRoute(choice)} />
+              <span><span className="font-medium">{t("mail.proxyChoice." + choice)}</span>
+                <span className="block text-xs leading-relaxed text-muted-foreground">{t("mail.proxyChoiceHint." + choice)}</span></span>
+            </label>)}
           </div>
           {enabled && <div className="space-y-1.5">
             <Label htmlFor="receive-proxy-url">{t("mail.proxyUrl")}</Label>
@@ -120,4 +132,13 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
       </form>
     </DialogContent>
   </Dialog>;
+}
+
+/** 和核心库的核对大致一样：http、socks5、socks5h，有主机，用户名和密码要么都有要么都没有。 */
+function proxyLooksValid(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    return ["http:", "socks5:", "socks5h:"].includes(u.protocol) && !!u.hostname && u.port !== "0" &&
+      !!u.username === !!u.password && (!u.pathname || u.pathname === "/") && !u.search && !u.hash;
+  } catch { return false; }
 }

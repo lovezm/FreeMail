@@ -1,11 +1,12 @@
 import { memo, type MouseEvent } from "react";
-import { Clock } from "lucide-react";
+import { Clock, Network } from "lucide-react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
 import { formatUnread, splitEmail, statusOf, type StatusKind } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { ChannelTag } from "./ChannelTag";
+import { routeNote } from "@/features/proxy/proxy";
 import { describeRoute } from "./describe";
 import { StatusDot } from "./StatusDot";
 
@@ -72,6 +73,9 @@ export const AccountRow = memo(function AccountRow({
             {account.autoReceive && (
               <Clock data-auto-receive aria-label={t("mail.auto.badge")} className="size-3 shrink-0 text-primary/70" />
             )}
+            {account.proxy.mode !== "inherit" && (
+              <Network data-proxy-mode={account.proxy.mode} aria-label={routeNote(t, account.proxy) ?? undefined} className="size-3 shrink-0 text-primary/70" />
+            )}
             {account.unread > 0 && (
               <span className="shrink-0 font-mono text-[11px] font-medium text-primary tabular-nums">
                 {formatUnread(account.unread)}
@@ -113,6 +117,7 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
         </div>
         <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
         {account.autoReceive && <div className="mt-1 text-[12px] text-muted-foreground">{t("mail.auto.badge")}</div>}
+        {routeNote(t, account.proxy) && <div data-proxy-note className="mt-1 text-[12px] text-muted-foreground">{routeNote(t, account.proxy)}</div>}
         <div className="mt-2 border-t pt-1.5 text-[11px] text-muted-foreground">{t("accounts.editHint")}</div>
         {account.lastError && kind !== "ok" && (
           <p className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">{account.lastError}</p>

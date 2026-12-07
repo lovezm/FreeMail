@@ -1,6 +1,7 @@
 //! 面向界面层的操作入口。把存储、授权、探测这些部件组装起来，
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
+mod proxy;
 mod receiving;
 mod token_status;
 #[cfg(test)]
@@ -683,12 +684,34 @@ impl Core {
 
     // ---------- 通道探测 ----------
 
+    /// 探测一个已保存的邮箱。和收信一样走它自己的代理。
     pub async fn probe_account(&self, id: i64) -> Result<ProbeOutcome> {
-        probe::probe_account(&self.store, &self.tokens, self.tester.as_ref(), id).await
+        let proxy = self.proxy_for(id)?;
+        crate::netroute::with_proxy(proxy.as_deref(), async {
+            probe::probe_account(&self.store, &self.tokens, self.tester.as_ref(), id).await
+        })
+        .await
     }
 
     /// 并发探测多个账号，同时进行的不超过 `concurrency` 个。
     /// 每完成一个调用一次 `on_done`。已被删除的账号直接跳过。
+    /// 探测一个账号。探测本身出了错（凭据解不开、该走代理却没有可用的代理）也如实记到账号上，
+    /// 不往外报：账号已经存下了，调用方要的是它现在的状态。
+    async fn probe_or_record(&self, id: i64) -> ProbeOutcome {
+        match self.probe_account(id).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let outcome = ProbeOutcome {
+                    channel: None,
+                    state: AccountState::Error,
+                    error: Some(error.to_string()),
+                };
+                let _ = self.store.set_probe_result(id, outcome.channel, outcome.state, outcome.error.as_deref());
+                outcome
+            }
+        }
+    }
+
     pub async fn probe_many(
         &self,
         ids: Vec<i64>,
@@ -698,24 +721,7 @@ impl Core {
         let mut reports = futures::stream::iter(ids)
             .map(|id| async move {
                 let email = self.store.get_account(id).ok()?.email;
-                let outcome = match self.probe_account(id).await {
-                    Ok(outcome) => outcome,
-                    // 探测本身出了内部错误（比如凭据解不开），如实记到账号上
-                    Err(error) => {
-                        let outcome = ProbeOutcome {
-                            channel: None,
-                            state: AccountState::Error,
-                            error: Some(error.to_string()),
-                        };
-                        let _ = self.store.set_probe_result(
-                            id,
-                            outcome.channel,
-                            outcome.state,
-                            outcome.error.as_deref(),
-                        );
-                        outcome
-                    }
-                };
+                let outcome = self.probe_or_record(id).await;
                 Some(ProbeReport {
                     account_id: id,
                     email,
@@ -742,7 +748,18 @@ impl Core {
 
     pub async fn test_imap(&self, input: &ImapConfigInput) -> Result<ConnTestReport> {
         let (_, endpoint, auth) = self.validate_imap(input)?;
-        Ok(check::run(&endpoint, &auth).await)
+        self.check_new_imap(input.group_id, &endpoint, &auth).await
+    }
+
+    /// 添加前的连接测试。走的代理和这个邮箱保存以后要走的一样。
+    async fn check_new_imap(
+        &self,
+        group_id: Option<i64>,
+        endpoint: &ImapEndpoint,
+        auth: &ImapAuth,
+    ) -> Result<ConnTestReport> {
+        let proxy = self.proxy_for_new(group_id)?;
+        crate::netroute::with_proxy(proxy.as_deref(), async { Ok(check::run(endpoint, auth).await) }).await
     }
 
     /// 添加自定义账号。保存前先完整连一次，连不通就不保存。
@@ -756,7 +773,7 @@ impl Core {
             return Err(Error::Invalid(format!("账号 {email} 已存在")));
         }
 
-        let report = check::run(&endpoint, &auth).await;
+        let report = self.check_new_imap(input.group_id, &endpoint, &auth).await?;
         if !report.ok {
             let message = report.error.unwrap_or_else(|| "连接测试失败".into());
             return Err(match report.failure {
@@ -900,7 +917,9 @@ impl Core {
             )?,
         };
 
-        self.probe_account(id).await?;
+        // 账号和令牌已经存下了；探测不成（比如该走代理却没有可用的代理）只记在账号上，
+        // 不当成登录失败，否则界面会以为没加上
+        self.probe_or_record(id).await;
         self.store.get_account(id)
     }
 }

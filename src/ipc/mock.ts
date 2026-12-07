@@ -12,6 +12,7 @@
 
 import { createMockReceive } from "./mockReceive";
 import { createMockLocalApi } from "./mockLocalApi";
+import { createMockProxy } from "./mockProxy";
 import builtins from "../../shared/mail-providers.json";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { applePrivateMailHint, isApplePrivateDomain, normalizeHiddenAddress } from "@/lib/applePrivateMail";
@@ -147,11 +148,11 @@ function seedServers(): MockServer[] {
 
 function seedGroups(): GroupDto[] {
   return [
-    { id: 1, name: "采购组" },
-    { id: 2, name: "客服" },
-    { id: 3, name: "海外仓" },
+    { id: 1, name: "采购组", proxy: { mode: "inherit" } },
+    { id: 2, name: "客服", proxy: { mode: "inherit" } },
+    { id: 3, name: "海外仓", proxy: { mode: "inherit" } },
     // 空分组，用来试重命名和删除
-    { id: 4, name: "待清理" },
+    { id: 4, name: "待清理", proxy: { mode: "inherit" } },
   ];
 }
 
@@ -297,6 +298,7 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
       unread: 0,
       createdAt: now - Math.floor(random() * 60) * 86_400_000 - index * 60_000,
       autoReceive: false,
+      proxy: { mode: "inherit" },
       password: lostSecrets ? null : `Pw-${randomToken(random, 10)}`,
       refreshToken: isMs && !lostSecrets ? fakeRefreshToken(random) : null,
     };
@@ -445,6 +447,7 @@ function newAccount(fields: Partial<MockAccount> & Pick<MockAccount, "email" | "
     unread: 0,
     createdAt: Date.now(),
     autoReceive: false,
+    proxy: { mode: "inherit" },
     password: null,
     refreshToken: null,
     ...fields,
@@ -1008,6 +1011,8 @@ export const mockApi: Api = {
   }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort(), emit),
   copySensitive: async (text) => navigator.clipboard.writeText(await text),
   ...createMockLocalApi(),
+  ...createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
+    (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null)),
   async appleAliasList() {
     return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
   },
@@ -1204,7 +1209,7 @@ export const mockApi: Api = {
     if (groups.some((group) => group.name.toLowerCase() === trimmed.toLowerCase())) {
       throw appError("invalid", `已经有一个叫“${trimmed}”的分组`);
     }
-    const group: GroupDto = { id: nextGroupId++, name: trimmed };
+    const group: GroupDto = { id: nextGroupId++, name: trimmed, proxy: { mode: "inherit" } };
     groups.push(group);
     emit("groups://changed", null);
     return { ...group };

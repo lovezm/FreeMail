@@ -28,6 +28,11 @@ import type {
   MsLoginFinishedEvent,
   MsLoginStartOptions,
   OutgoingMail,
+  ProxyEntry,
+  ProxyImportReport,
+  ProxyRoute,
+  ProxyScheme,
+  ProxyTestReport,
   ProbeFinishedEvent,
   ProbeProgressEvent,
   ReceiveFolders,
@@ -92,7 +97,8 @@ export interface Api {
   mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null, query?: MailQuery | null): Promise<MailPage>;
   mailSend(draft: OutgoingMail): Promise<void>;
   mailContent(id: number): Promise<MailContent>;
-  mailImage(url: string, publicDns?: boolean): Promise<string>;
+  /** mailId 是图片所在的邮件：它的邮箱走代理时不下载（图片是直连下载的） */
+  mailImage(url: string, publicDns?: boolean, mailId?: number): Promise<string>;
   mailTranslate(id: number): Promise<string>;
   mailTranslateLocal(id: number): Promise<string>;
   mailTranslationSettings(): Promise<void>;
@@ -123,6 +129,8 @@ export interface Api {
   accountSetNote(ids: number[], note: string | null): Promise<number>;
   /** 给一批邮箱打开或关掉后台自动收取；任一账号不存在时整批不变。 */
   accountSetAutoReceive(ids: number[], on: boolean): Promise<number>;
+  /** 给一批邮箱设置联网走哪条路；任一账号不存在时整批不变。 */
+  accountSetProxy(ids: number[], route: ProxyRoute): Promise<number>;
   /** 导出账号文本，用于复制到剪贴板。ids 为 null 表示全部账号 */
   accountExport(ids: number[] | null): Promise<ExportText>;
   /** 仅复制显式选中的账号；结果不含明文。 */
@@ -136,6 +144,20 @@ export interface Api {
   groupRename(id: number, name: string): Promise<GroupDto>;
   /** 删除分组。组里的账号不会被删除，只是回到未分组 */
   groupRemove(id: number): Promise<void>;
+  /** 给分组设置联网走哪条路：组里跟随分组的邮箱都用它 */
+  groupSetProxy(id: number, route: ProxyRoute): Promise<void>;
+
+  // ---------- 代理池 ----------
+  proxyList(): Promise<ProxyEntry[]>;
+  /** 批量添加，一行一个。scheme 是没写协议的那些行按哪种协议算 */
+  proxyImport(text: string, scheme: ProxyScheme, inPool: boolean): Promise<ProxyImportReport>;
+  proxyUpdate(id: number, note: string | null, inPool: boolean): Promise<void>;
+  /** 删除一批代理，返回删掉的个数。还被邮箱或分组指定着的不能删 */
+  proxyRemove(ids: number[]): Promise<number>;
+  /** 让代理池把所有邮箱重新分一遍，各邮箱下次联网时生效。返回清掉了多少个邮箱的分配 */
+  proxyPoolReset(): Promise<number>;
+  /** 经这个代理连一次微软邮箱的收信端口，看通不通 */
+  proxyTest(id: number): Promise<ProxyTestReport>;
 
   // ---------- 邮局 ----------
   serverList(): Promise<ServerDto[]>;

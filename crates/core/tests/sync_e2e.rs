@@ -166,7 +166,7 @@ impl Local {
     async fn receive(&self, mode: ReceiveMode) -> usize {
         let mut downloaded = 0;
         self.core
-            .receive_account_with(&self.account, ReceiveFolders::Incoming, mode, None, |n| downloaded += n)
+            .receive_account_with(&self.account, ReceiveFolders::Incoming, mode, |n| downloaded += n)
             .await
             .expect("收取失败");
         downloaded

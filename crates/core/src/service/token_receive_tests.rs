@@ -69,13 +69,13 @@ async fn 收信按需续期并跨重启使用新令牌() -> Result<()> {
         assert!(core.account_token_status(id)?.last_refreshed_at.is_none());
         assert!(http.calls().is_empty());
 
-        core.receive_account(&a, ReceiveFolders::Incoming, None, |_| {})
+        core.receive_account(&a, ReceiveFolders::Incoming, |_| {})
             .await?;
         let first = core.account_token_status(id)?;
         assert!(first.last_refreshed_at.is_some() && first.last_rotated_at.is_some());
         assert!(first.access_expires_at > first.last_refreshed_at);
         assert_eq!(count_grants(), 1);
-        core.receive_account(&a, ReceiveFolders::Incoming, None, |_| {})
+        core.receive_account(&a, ReceiveFolders::Incoming, |_| {})
             .await?;
         assert_eq!(core.account_token_status(id)?, first);
         assert_eq!(count_grants(), 1, "短期重复收信不强制续期");
@@ -105,7 +105,6 @@ async fn 收信按需续期并跨重启使用新令牌() -> Result<()> {
         core.receive_account(
             &core.get_account(id)?,
             ReceiveFolders::Incoming,
-            None,
             |_| {},
         )
         .await?;

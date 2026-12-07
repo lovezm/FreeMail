@@ -104,7 +104,7 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
           </p>}
         {mode === "html" && data.html != null ?
           <Suspense fallback={<p role="status" className="m-5 text-xs text-muted-foreground">{t("mail.loading")}</p>}>
-            <HtmlLetter raw={data.html} text={data.text} inlineImages={data.inlineImages} />
+            <HtmlLetter raw={data.html} text={data.text} inlineImages={data.inlineImages} mailId={row.id} />
           </Suspense> : mode === "source" ? <pre dir="auto" className="scroll-thin m-0 min-h-0 flex-1 overflow-auto bg-muted/20 px-5 py-4 font-mono text-[12px] leading-5 whitespace-pre-wrap [overflow-wrap:anywhere]">{data.html}</pre>
           : <PlainLetter text={data.text || t("mail.noBody")} />}
       </>}

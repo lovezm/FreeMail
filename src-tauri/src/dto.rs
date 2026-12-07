@@ -10,6 +10,7 @@ use freemail_core::import::InvalidLine;
 use freemail_core::model::{
     Account, AccountState, Channel, Group, ImapSecurity, MailServer, MailServerInput, Provider, SmtpEndpoint,
 };
+use freemail_core::proxy::ProxyRoute;
 use freemail_core::service::{
     AccountEdit, AccountSecrets, DomainCount, ImapConfigInput, ImportOptions, ImportPreview,
     ServerCount,
@@ -64,6 +65,8 @@ pub struct AccountDto {
     pub created_at: i64,
     /// 后台自动收取时要不要收这个邮箱
     pub auto_receive: bool,
+    /// 这个邮箱联网走哪条路
+    pub proxy: ProxyRoute,
 }
 
 impl AccountDto {
@@ -91,6 +94,7 @@ impl AccountDto {
             unread,
             created_at: account.created_at,
             auto_receive: account.auto_receive,
+            proxy: account.proxy,
         }
     }
 }
@@ -210,6 +214,8 @@ pub fn skipped(list: Vec<freemail_core::export::Skipped>) -> Vec<ExportSkippedDt
 pub struct GroupDto {
     pub id: i64,
     pub name: String,
+    /// 组里跟随分组的邮箱走哪条路
+    pub proxy: ProxyRoute,
 }
 
 impl From<Group> for GroupDto {
@@ -217,6 +223,7 @@ impl From<Group> for GroupDto {
         Self {
             id: group.id,
             name: group.name,
+            proxy: group.proxy,
         }
     }
 }
@@ -624,6 +631,7 @@ mod tests {
             last_error: Some("令牌失效".into()),
             created_at: 1700000000000,
             auto_receive: true,
+            proxy: ProxyRoute::Fixed { proxy_id: 4 },
         };
         let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 0)).unwrap();
         assert_eq!(
@@ -649,6 +657,7 @@ mod tests {
                 "unread": 0,
                 "createdAt": 1700000000000i64,
                 "autoReceive": true,
+                "proxy": { "mode": "fixed", "proxyId": 4 },
             })
         );
     }
@@ -672,6 +681,7 @@ mod tests {
             last_error: None,
             created_at: 1,
             auto_receive: false,
+            proxy: ProxyRoute::default(),
         };
         let servers = HashMap::from([(3, server())]);
         let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0)).unwrap();

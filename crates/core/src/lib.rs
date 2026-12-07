@@ -15,6 +15,7 @@ pub mod import;
 pub mod local_api;
 pub mod model;
 pub mod probe;
+pub mod proxy;
 pub mod secrets;
 pub mod service;
 pub mod smtp;

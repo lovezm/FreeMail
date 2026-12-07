@@ -10,6 +10,8 @@ import { useUi } from "@/stores/ui";
 import { AccountNoteDialog } from "@/features/accounts/AccountNoteDialog";
 import { RemoveAccountsDialog } from "@/features/accounts/RemoveAccountsDialog";
 import { AddAccountDialog } from "@/features/add-account/AddAccountDialog";
+import { ProxyPoolDialog } from "@/features/proxy/ProxyPoolDialog";
+import { ProxyRouteDialog } from "@/features/proxy/ProxyRouteDialog";
 import { useApiEvents } from "@/hooks/useApiEvents";
 
 export default function App() {
@@ -31,6 +33,8 @@ export default function App() {
       {accountAction?.kind === "refresh" && <TokenRefreshDialog targets={accountAction.targets} onClose={closeAction} />}
       <GroupNameDialog />
       <RemoveGroupDialog />
+      <ProxyRouteDialog />
+      <ProxyPoolDialog />
       <Toaster position="bottom-right" containerAriaLabel={t("shell.notifications")} />
     </TooltipProvider>
   );

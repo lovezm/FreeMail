@@ -2,7 +2,7 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { useQuery } from "@tanstack/react-query";
 import { useReader, useStartReceive } from "@/features/mail/useMailbox";
 import { api, type MailScope } from "@/ipc";
-import { Download, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
+import { Download, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, Network, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
@@ -58,6 +58,10 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
       <ContextMenuItem data-auto-receive onSelect={() => void setAutoReceive(ids, !allAuto)}>
         <Clock />
         {t(allAuto ? "mail.auto.menuOff" : "mail.auto.menuOn")}
+      </ContextMenuItem>
+      <ContextMenuItem data-proxy-menu onSelect={() => useUi.getState().openProxyRoute({ kind: "accounts", accounts: targets })}>
+        <Network />
+        {t("proxy.menu")}
       </ContextMenuItem>
       <ContextMenuItem disabled={allProbing} onSelect={() => void reprobeAccounts(ids)}>
         <RefreshCw />
@@ -154,6 +158,12 @@ export function GroupMenuItems({ group }: { group: GroupDto | null }) {
         <Clock />
         {t(allAuto ? "mail.auto.groupOff" : "mail.auto.groupOn")}
       </ContextMenuItem>
+      {group && (
+        <ContextMenuItem data-proxy-menu onSelect={() => useUi.getState().openProxyRoute({ kind: "group", group })}>
+          <Network />
+          {t("proxy.menuGroup")}
+        </ContextMenuItem>
+      )}
       {group && (
         <ContextMenuItem onSelect={() => useUi.getState().openGroupRename(group)}>
           <PencilLine />

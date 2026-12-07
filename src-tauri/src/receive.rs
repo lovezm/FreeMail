@@ -111,11 +111,10 @@ pub(crate) async fn run(
         settings.concurrency,
         |target| {
             let state = state.clone();
-            let proxy = settings.proxy_url.clone();
             async move {
                 state
                     .core
-                    .receive_account_with(&target, folders, mode, proxy.as_deref(), |n| {
+                    .receive_account_with(&target, folders, mode, |n| {
                         if let Some(j) = job(&state).as_mut() {
                             j.messages += n;
                         }
@@ -288,11 +287,24 @@ pub async fn mail_open_link(app: AppHandle, url: String) -> CommandResult<()> {
 }
 
 #[tauri::command]
-pub async fn mail_image(state: Shared<'_>, url: String, public_dns: Option<bool>) -> CommandResult<String> {
-    if state.core.receive_settings()?.proxy_url.is_some() {
+pub async fn mail_image(
+    state: Shared<'_>,
+    url: String,
+    public_dns: Option<bool>,
+    mail_id: Option<i64>,
+) -> CommandResult<String> {
+    // 图片是直连下载的。这封邮件的邮箱走代理时不下载；不知道是哪封邮件时按全局设置从严判断
+    let proxied = match mail_id {
+        Some(id) => state.core.mail_uses_proxy(id)?,
+        None => {
+            let settings = state.core.receive_settings()?;
+            settings.proxy_pool || settings.proxy_url.is_some()
+        }
+    };
+    if proxied {
         return Err(AppError::new(
             "image_proxy",
-            "当前已启用邮件代理，本次不会绕过代理直连图片服务器。内嵌图片不受影响。",
+            "这个邮箱设置了走代理，本次不会绕过代理直连图片服务器。内嵌图片不受影响。",
         ));
     }
     let image_url = external_mail_url(&url)?;

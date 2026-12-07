@@ -93,6 +93,8 @@ pub struct Account {
     pub created_at: i64,
     /// 后台自动收取时要不要收这个邮箱
     pub auto_receive: bool,
+    /// 这个邮箱联网走哪条路
+    pub proxy: crate::proxy::ProxyRoute,
 }
 
 impl Account {
@@ -168,6 +170,8 @@ pub struct AccountUpdate {
 pub struct Group {
     pub id: i64,
     pub name: String,
+    /// 组里跟随分组的邮箱走哪条路
+    pub proxy: crate::proxy::ProxyRoute,
 }
 
 /// 可选的发信服务器；不从收信地址猜测，也不包含账号凭据。
@@ -291,6 +295,7 @@ mod tests {
             last_error: None,
             created_at: 0,
             auto_receive: false,
+            proxy: Default::default(),
         };
         assert_eq!(account.imap_user(), "a@example.com");
         account.login_name = Some("alice".into());

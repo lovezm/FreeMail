@@ -96,7 +96,7 @@ impl Fixture {
     async fn receive(&self, mode: ReceiveMode) -> crate::Result<usize> {
         let mut saved = 0;
         self.core
-            .receive_account_with(&self.account, ReceiveFolders::Incoming, mode, None, |n| saved += n)
+            .receive_account_with(&self.account, ReceiveFolders::Incoming, mode, |n| saved += n)
             .await?;
         Ok(saved)
     }
@@ -381,7 +381,7 @@ async fn 多个账号的邮件分别写回各自的服务器() -> Result<()> {
     let second_id = f.store.insert_account(&second, &[(SecretKind::RefreshToken, "refresh-2")])?;
     let second = f.core.get_account(second_id)?;
     f.core
-        .receive_account_with(&second, ReceiveFolders::Incoming, ReceiveMode::Full, None, |_| {})
+        .receive_account_with(&second, ReceiveFolders::Incoming, ReceiveMode::Full, |_| {})
         .await?;
 
     let all: Vec<i64> = f

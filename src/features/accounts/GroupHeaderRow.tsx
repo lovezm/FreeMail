@@ -1,7 +1,8 @@
 import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import { useUi } from "@/stores/ui";
-import { ChevronRight, MailOpen } from "lucide-react";
+import { ChevronRight, MailOpen, Network } from "lucide-react";
+import { routeNote } from "@/features/proxy/proxy";
 import type { GroupDto } from "@/ipc";
 import { cn } from "@/lib/utils";
 
@@ -60,6 +61,11 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
         >
           {label}
         </span>
+        {group && group.proxy.mode !== "inherit" && (
+          <span data-proxy-mode={group.proxy.mode} title={routeNote(t, group.proxy) ?? undefined} className="shrink-0">
+            <Network aria-label={routeNote(t, group.proxy) ?? undefined} className="size-3 text-primary/70" />
+          </span>
+        )}
         <span className="shrink-0 font-mono text-[11px] text-faint tabular-nums">{count}</span>
       </button>
       <button type="button" aria-label={t("mail.viewGroup", { name: label })} title={t("mail.viewGroup", { name: label })}

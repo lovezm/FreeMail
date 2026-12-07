@@ -2,6 +2,7 @@
 
 mod mail;
 mod apple_alias;
+mod proxy;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -31,6 +32,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0011_mail_recipients.sql")),
     Migration::Schema(include_str!("../migrations/0012_mail_verification.sql")),
     Migration::Schema(include_str!("../migrations/0013_auto_receive.sql")),
+    Migration::Schema(include_str!("../migrations/0014_proxies.sql")),
 ];
 
 enum Migration {
@@ -42,7 +44,9 @@ const PROVIDERS_JSON: &str = include_str!("../../../shared/mail-providers.json")
 
 const ACCOUNT_COLUMNS: &str = "id, email, display_name, provider, channel, auth_kind, login_name, \
      server_id, group_id, note, oauth_client_id, oauth_token_endpoint, state, last_error, \
-     created_at, auto_receive";
+     created_at, auto_receive, proxy_mode, proxy_id";
+
+const GROUP_COLUMNS: &str = "id, name, proxy_mode, proxy_id";
 
 const SERVER_COLUMNS: &str = "id, name, imap_host, imap_port, imap_security, tls_accept_invalid, \
      smtp_host, smtp_port, smtp_security";
@@ -437,13 +441,8 @@ impl Store {
 
     pub fn list_groups(&self) -> Result<Vec<Group>> {
         let conn = self.conn();
-        let mut statement = conn.prepare("SELECT id, name FROM groups ORDER BY sort_order, id")?;
-        let rows = statement.query_map([], |row| {
-            Ok(Group {
-                id: row.get(0)?,
-                name: row.get(1)?,
-            })
-        })?;
+        let mut statement = conn.prepare(&format!("SELECT {GROUP_COLUMNS} FROM groups ORDER BY sort_order, id"))?;
+        let rows = statement.query_map([], group_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -457,6 +456,7 @@ impl Store {
             Ok(_) => Ok(Group {
                 id: conn.last_insert_rowid(),
                 name,
+                proxy: Default::default(),
             }),
             Err(e) if is_unique_violation(&e) => {
                 Err(Error::Invalid(format!("分组\u{201c}{name}\u{201d}已存在")))
@@ -467,12 +467,10 @@ impl Store {
 
     pub fn rename_group(&self, id: i64, name: &str) -> Result<Group> {
         let name = clean_name(name, "分组")?;
-        match self
-            .conn()
-            .execute("UPDATE groups SET name = ?2 WHERE id = ?1", params![id, name])
-        {
+        let conn = self.conn();
+        match conn.execute("UPDATE groups SET name = ?2 WHERE id = ?1", params![id, name]) {
             Ok(0) => Err(Error::NotFound),
-            Ok(_) => Ok(Group { id, name }),
+            Ok(_) => read_group(&conn, id),
             Err(e) if is_unique_violation(&e) => {
                 Err(Error::Invalid(format!("分组\u{201c}{name}\u{201d}已存在")))
             }
@@ -1092,7 +1090,34 @@ fn account_from_row(row: &Row<'_>) -> rusqlite::Result<Account> {
         last_error: row.get(13)?,
         created_at: row.get(14)?,
         auto_receive: row.get(15)?,
+        proxy: proxy_route_from_row(row, 16)?,
     })
+}
+
+/// 读"方式、指定的代理"相邻的两列。
+fn proxy_route_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<crate::proxy::ProxyRoute> {
+    let mode: String = row.get(index)?;
+    crate::proxy::ProxyRoute::from_columns(&mode, row.get(index + 1)?).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("无法识别的代理方式：{mode}").into(),
+        )
+    })
+}
+
+fn group_from_row(row: &Row<'_>) -> rusqlite::Result<Group> {
+    Ok(Group {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        proxy: proxy_route_from_row(row, 2)?,
+    })
+}
+
+fn read_group(conn: &Connection, id: i64) -> Result<Group> {
+    conn.query_row(&format!("SELECT {GROUP_COLUMNS} FROM groups WHERE id = ?1"), [id], group_from_row)
+        .optional()?
+        .ok_or(Error::NotFound)
 }
 
 fn server_from_row(row: &Row<'_>) -> rusqlite::Result<MailServer> {

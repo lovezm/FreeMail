@@ -32,6 +32,10 @@ export type GroupDialogState =
   | { mode: "rename"; group: GroupDto };
 
 export type NoteTarget = Pick<AccountDto, "id" | "email" | "note">;
+/** 设置代理的对象：一批邮箱，或者一个分组 */
+export type ProxyRouteTarget =
+  | { kind: "accounts"; accounts: Pick<AccountDto, "id" | "email" | "proxy">[] }
+  | { kind: "group"; group: GroupDto };
 
 /** 批量窗口只冻结目标身份，不保留账号的凭据或整条邮件。 */
 export type AccountActionTarget = Pick<AccountDto, "id" | "email" | "provider">;
@@ -59,6 +63,10 @@ interface UiState {
   removeGroupTarget: GroupDto | null;
   /** 本地 API 服务的设置窗口；侧栏按钮和账号右键的提示都能打开它 */
   localApiOpen: boolean;
+  /** 正在给谁设置代理 */
+  proxyRoute: ProxyRouteTarget | null;
+  /** 代理池窗口；收发设置和设置代理的对话框都能打开它 */
+  proxyPoolOpen: boolean;
   /** 折叠起来的分组（groupKey），记在本机 */
   collapsedGroups: string[];
 
@@ -95,6 +103,11 @@ interface UiState {
   clearRemoveGroup(): void;
   openLocalApi(): void;
   closeLocalApi(): void;
+  /** 给一批邮箱或一个分组设置代理 */
+  openProxyRoute(target: ProxyRouteTarget): void;
+  closeProxyRoute(): void;
+  openProxyPool(): void;
+  closeProxyPool(): void;
   setGroupCollapsed(key: string, collapsed: boolean): void;
 
   setSidebarWidth(width: number): void;
@@ -126,6 +139,8 @@ export const useUi = create<UiState>()(
       groupDialog: null,
       removeGroupTarget: null,
       localApiOpen: false,
+      proxyRoute: null,
+      proxyPoolOpen: false,
       collapsedGroups: [],
       sidebarWidth: SIDEBAR_WIDTH.initial,
       listWidth: LIST_WIDTH.initial,
@@ -214,6 +229,15 @@ export const useUi = create<UiState>()(
       clearRemoveGroup: () => set({ removeGroupTarget: null }),
       openLocalApi: () => set({ localApiOpen: true }),
       closeLocalApi: () => set({ localApiOpen: false }),
+      openProxyRoute: (target) => {
+        if (target.kind === "group") { set({ proxyRoute: { kind: "group", group: { ...target.group } } }); return; }
+        if (!target.accounts.length) return;
+        // 只留对话框用得到的几项，固定在打开那一刻
+        set({ proxyRoute: { kind: "accounts", accounts: target.accounts.map(({ id, email, proxy }) => ({ id, email, proxy })) } });
+      },
+      closeProxyRoute: () => set({ proxyRoute: null }),
+      openProxyPool: () => set({ proxyPoolOpen: true }),
+      closeProxyPool: () => set({ proxyPoolOpen: false }),
       setGroupCollapsed: (key, collapsed) =>
         set((state) => {
           const has = state.collapsedGroups.includes(key);

@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct ReceiveSettings {
     pub concurrency: usize,
-    /// 仅在收信时使用；可含代理凭据，不应出现在日志中。
+    /// 没有单独设置的邮箱用的固定代理；可含代理凭据，不应出现在日志中。
     pub proxy_url: Option<String>,
+    /// 没有单独设置的邮箱从代理池里分配。开着时上面那个固定代理不用
+    #[serde(default)]
+    pub proxy_pool: bool,
     /// 打开未读邮件时标为已读并写回服务器。旧版保存的设置里没有这一项，缺省为开。
     #[serde(default = "enabled")]
     pub mark_read_on_open: bool,
@@ -29,6 +32,24 @@ pub struct ReceiveSettings {
     pub keep_in_tray: bool,
 }
 
+/// 邮箱和它的分组都没有单独设置时走哪条路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultRoute<'a> {
+    Direct,
+    Url(&'a str),
+    Pool,
+}
+
+impl ReceiveSettings {
+    pub(crate) fn default_route(&self) -> DefaultRoute<'_> {
+        match &self.proxy_url {
+            _ if self.proxy_pool => DefaultRoute::Pool,
+            Some(url) => DefaultRoute::Url(url),
+            None => DefaultRoute::Direct,
+        }
+    }
+}
+
 /// 自动收取的间隔：最短一分钟，最长一天。
 pub const AUTO_INTERVAL_MINUTES: std::ops::RangeInclusive<u32> = 1..=1440;
 
@@ -45,6 +66,7 @@ impl Default for ReceiveSettings {
         Self {
             concurrency: 40,
             proxy_url: None,
+            proxy_pool: false,
             mark_read_on_open: true,
             auto_receive: true,
             auto_interval_minutes: auto_interval(),

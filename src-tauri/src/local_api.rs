@@ -158,7 +158,7 @@ struct Context {
     refresher: Refresher,
 }
 
-/// 接口带 `refresh=1` 时由它去收取：用收发设置里的代理做一次增量收取，结束后通知界面。
+/// 接口带 `refresh=1` 时由它去收取：按这个邮箱自己的代理设置做一次增量收取，结束后通知界面。
 struct Refresher {
     state: Arc<AppState>,
     changed: Changed,
@@ -173,10 +173,9 @@ impl MailRefresher for Refresher {
         let state = self.state.clone();
         let changed = self.changed.clone();
         Box::pin(async move {
-            let proxy = state.core.receive_settings().map_err(|e| e.to_string())?.proxy_url;
             let result = state
                 .core
-                .receive_account_with(&account, folders, ReceiveMode::Sync, proxy.as_deref(), |_| {})
+                .receive_account_with(&account, folders, ReceiveMode::Sync, |_| {})
                 .await;
             changed();
             result.map_err(|e| e.to_string())

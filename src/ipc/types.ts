@@ -51,6 +51,8 @@ export interface AccountDto {
   unread: number;
   /** 毫秒时间戳 */
   createdAt: number;
+  /** 后台自动收取时要不要收这个邮箱 */
+  autoReceive: boolean;
 }
 
 /** 只返回公开版本元数据；发布页固定在原生端，网页不传下载地址。 */
@@ -345,6 +347,16 @@ export interface ReceiveSettings {
   proxyUrl: string | null;
   /** 打开未读邮件时标为已读并写回服务器 */
   markReadOnOpen: boolean;
+  /** 后台自动收取的总开关。开着也只收各自打开了自动收取的邮箱 */
+  autoReceive: boolean;
+  /** 隔多少分钟自动收取一次，1 到 1440 */
+  autoIntervalMinutes: number;
+  /** 自动收取到新邮件时发系统通知 */
+  notifyNewMail: boolean;
+  /** 通知里直接写出认出来的验证码 */
+  notifyShowCode: boolean;
+  /** 关掉主窗口后留在托盘里继续收取 */
+  keepInTray: boolean;
 }
 /** token：要求令牌；none：不验证，能连上端口的都能读 */
 export type LocalApiAuth = "token" | "none";
@@ -377,11 +389,15 @@ export interface SeenOutcome {
 export interface ReceiveJob {
   id: string;
   mode: ReceiveMode;
+  /** 是后台自动收取发起的，不是在界面上点的 */
+  auto: boolean;
   total: number;
   done: number;
   failed: number;
   messages: number;
   running: boolean;
+  /** 结束的时刻（毫秒时间戳）；还在跑时为 null */
+  finishedAt: number | null;
   errors: { accountId: number; email: string; message: string }[];
 }
 /** 邮件头里的一个收件地址。delivered 是邮件头记录的实际投递地址，只用于匹配，不在界面显示。 */

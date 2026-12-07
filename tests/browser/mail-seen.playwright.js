@@ -19,7 +19,8 @@ async (p) => {
   const open = id => p.locator('button[data-mail-id="' + id + '"]').click();
   const shownAs = (id, label) => item(id).locator('[aria-label="' + label + '"]').waitFor();
   const bold = id => item(id).locator("span.font-semibold").count();
-  const right = async id => { await p.locator('button[data-mail-id="' + id + '"]').click({ button: "right" }); await p.getByRole("menu").waitFor(); };
+  // 上一个菜单还在收起时就右键，新菜单会被刚交还的焦点关掉；人点不了这么快，脚本要等一下
+  const right = async id => { await p.getByRole("menu").waitFor({ state: "hidden" }); await p.locator('button[data-mail-id="' + id + '"]').click({ button: "right" }); await p.getByRole("menu").waitFor(); };
   const seenGroup = p.getByRole("group", { name: /^已读状态/ });
   // 点开邮件会顺带勾选它；批量测试前把勾选逐个去掉
   const clearSelection = async () => {

@@ -142,6 +142,9 @@ impl Store {
         if !(1..=128).contains(&settings.concurrency) {
             return Err(Error::Invalid("收信并发数必须在 1 到 128 之间".into()));
         }
+        if !crate::receive::AUTO_INTERVAL_MINUTES.contains(&settings.auto_interval_minutes) {
+            return Err(Error::Invalid("自动收取的间隔必须在 1 分钟到 24 小时之间".into()));
+        }
         if let Some(proxy) = &settings.proxy_url {
             let url = proxy.trim();
             if url.is_empty() {
@@ -1884,6 +1887,62 @@ mod tests {
         let many: Vec<String> = (0..=SEARCH_ADDRESSES).map(|n| format!("u{n}@example.test")).collect();
         assert!(invalid(MailFilter { addresses: &many, ..Default::default() }));
         assert!(!invalid(MailFilter { addresses: &many[1..], ..Default::default() }));
+        Ok(())
+    }
+
+    #[test]
+    fn 从第十二版升级后邮箱默认不自动收取且旧设置补上缺省值() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-v12-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.db");
+        let keys = MemoryKeyStore::default();
+        let cipher = Cipher::load_or_create(&keys)?;
+        {
+            let mut old = Connection::open(&path)?;
+            old.pragma_update(None, "foreign_keys", true)?;
+            crate::store::migrate(&mut old, &crate::store::MIGRATIONS[..12])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,note,created_at,updated_at) VALUES(1,'old@example.test','microsoft','oauth2','ok','旧备注',1,1)", [])?;
+            // 旧版保存的设置里没有自动收取那几项
+            let sealed = cipher.seal(SETTINGS_CONTEXT, br#"{"concurrency":7,"proxyUrl":null,"markReadOnOpen":false}"#)?;
+            old.execute("INSERT INTO receive_settings(id,nonce,ciphertext) VALUES(1,?1,?2)", params![sealed.nonce, sealed.ciphertext])?;
+        }
+
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        let version: i64 = store.conn().pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version as usize, crate::store::MIGRATIONS.len());
+        let account = store.get_account(1)?;
+        assert_eq!((account.note.as_deref(), account.auto_receive), (Some("旧备注"), false));
+        let settings = store.receive_settings()?;
+        assert_eq!((settings.concurrency, settings.mark_read_on_open), (7, false), "原有的设置不变");
+        assert!(settings.auto_receive && settings.notify_new_mail && settings.notify_show_code && !settings.keep_in_tray);
+        assert_eq!(settings.auto_interval_minutes, 5);
+
+        // 间隔只接受一分钟到一天
+        for minutes in [0, 1441] {
+            assert!(store.save_receive_settings(ReceiveSettings { auto_interval_minutes: minutes, ..settings.clone() }).is_err());
+        }
+        assert_eq!(store.receive_settings()?.auto_interval_minutes, 5, "没存成的不留下痕迹");
+        store.save_receive_settings(ReceiveSettings {
+            auto_receive: false,
+            auto_interval_minutes: 1440,
+            notify_new_mail: false,
+            notify_show_code: false,
+            keep_in_tray: true,
+            ..settings
+        })?;
+        assert_eq!(store.set_accounts_auto_receive(&[1, 1], true)?, 1);
+        assert!(store.set_accounts_auto_receive(&[], true).is_err());
+        assert!(store.set_accounts_auto_receive(&[1, 99], false).is_err(), "有不存在的账号时整批不改");
+        drop(store);
+
+        // 重启后都还在
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        assert!(store.get_account(1)?.auto_receive);
+        let saved = store.receive_settings()?;
+        assert!(!saved.auto_receive && !saved.notify_new_mail && !saved.notify_show_code && saved.keep_in_tray);
+        assert_eq!((saved.auto_interval_minutes, saved.concurrency), (1440, 7));
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

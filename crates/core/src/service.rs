@@ -235,6 +235,11 @@ impl Core {
         self.store.set_accounts_note(ids, note)
     }
 
+    /// 给一批邮箱打开或关掉后台自动收取。
+    pub fn set_accounts_auto_receive(&self, ids: &[i64], on: bool) -> Result<usize> {
+        self.store.set_accounts_auto_receive(ids, on)
+    }
+
     pub fn remove_accounts(&self, ids: &[i64]) -> Result<usize> {
         let removed = self.store.delete_accounts(ids)?;
         for id in ids {

@@ -101,6 +101,9 @@ const listeners: { [K in keyof ApiEvents]: Set<Handler<K>> } = {
   "probe://progress": new Set(),
   "probe://finished": new Set(),
   "auth://ms-finished": new Set(),
+  "receive://changed": new Set(),
+  "receive://settings": new Set(),
+  "mail://open": new Set(),
 };
 
 function emit<K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]): void {
@@ -293,6 +296,7 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
       clientId: isMs && random() < 0.7 ? randomGuid(random) : null,
       unread: 0,
       createdAt: now - Math.floor(random() * 60) * 86_400_000 - index * 60_000,
+      autoReceive: false,
       password: lostSecrets ? null : `Pw-${randomToken(random, 10)}`,
       refreshToken: isMs && !lostSecrets ? fakeRefreshToken(random) : null,
     };
@@ -440,6 +444,7 @@ function newAccount(fields: Partial<MockAccount> & Pick<MockAccount, "email" | "
     clientId: null,
     unread: 0,
     createdAt: Date.now(),
+    autoReceive: false,
     password: null,
     refreshToken: null,
     ...fields,
@@ -1000,7 +1005,7 @@ export const mockApi: Api = {
     const account = accounts.find(a => a.id === id);
     if (account?.provider !== "microsoft" || !account.refreshToken) return;
     if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
-  }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort()),
+  }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort(), emit),
   copySensitive: async (text) => navigator.clipboard.writeText(await text),
   ...createMockLocalApi(),
   async appleAliasList() {
@@ -1131,6 +1136,17 @@ export const mockApi: Api = {
     const targets = accounts.filter((a) => selected.has(a.id));
     if (targets.length !== selected.size) throw appError("invalid", "所选账号已发生变化，请重新选择后再修改备注");
     targets.forEach((a) => { a.note = note; });
+    emit("accounts://changed", null);
+    return targets.length;
+  },
+
+  async accountSetAutoReceive(ids, on) {
+    await sleep(between(60, 120));
+    const selected = new Set(ids);
+    if (!selected.size) throw appError("invalid", "请先选择要设置自动收取的邮箱");
+    const targets = accounts.filter((a) => selected.has(a.id));
+    if (targets.length !== selected.size) throw appError("invalid", "所选账号已发生变化，请重新选择后再设置自动收取");
+    targets.forEach((a) => { a.autoReceive = on; });
     emit("accounts://changed", null);
     return targets.length;
   },

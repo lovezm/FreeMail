@@ -6,7 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/ipc";
+import { useAccounts } from "@/hooks/useAccounts";
+import { api, type ReceiveSettings } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
 import { RECEIVE_SETTINGS_KEY } from "./useMailbox";
 
@@ -16,6 +17,11 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
   const [proxy, setProxy] = useState("");
   const [enabled, setEnabled] = useState(false);
   const [markRead, setMarkRead] = useState(true);
+  // 自动收取那几项整个放在一起，保存时原样带回去
+  const [auto, setAuto] = useState<Pick<ReceiveSettings, "autoReceive" | "notifyNewMail" | "notifyShowCode" | "keepInTray">>(
+    { autoReceive: true, notifyNewMail: true, notifyShowCode: true, keepInTray: false });
+  const [every, setEvery] = useState("5");
+  const watched = useAccounts().data?.filter((a) => a.autoReceive).length ?? 0;
   const qc = useQueryClient();
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -27,7 +33,9 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     api.receiveSettings().then((s) => {
       if (!live) return;
       setConcurrency(String(s.concurrency)); setEnabled(s.proxyUrl !== null);
-      setProxy(s.proxyUrl ?? ""); setMarkRead(s.markReadOnOpen); setLoaded(true);
+      setProxy(s.proxyUrl ?? ""); setMarkRead(s.markReadOnOpen);
+      setAuto({ autoReceive: s.autoReceive, notifyNewMail: s.notifyNewMail, notifyShowCode: s.notifyShowCode, keepInTray: s.keepInTray });
+      setEvery(String(s.autoIntervalMinutes)); setLoaded(true);
     }).catch((e: unknown) => { if (live) setError(errorMessage(e)); });
     return () => { live = false; };
   }, [attempt]);
@@ -35,6 +43,8 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     if (!loaded || busy) return;
     const n = Number(concurrency);
     if (!Number.isInteger(n) || n < 1 || n > 128) { setError(t("mail.badThreads")); return; }
+    const minutes = Number(every);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) { setError(t("mail.auto.badInterval")); return; }
     if (enabled) {
       try {
         const u = new URL(proxy.trim());
@@ -44,16 +54,17 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     }
     setBusy(true); setError("");
     try {
-      await api.receiveSettingsSave({ concurrency: n, proxyUrl: enabled ? proxy.trim() : null, markReadOnOpen: markRead });
+      await api.receiveSettingsSave({ concurrency: n, proxyUrl: enabled ? proxy.trim() : null, markReadOnOpen: markRead, ...auto, autoIntervalMinutes: minutes });
       void qc.invalidateQueries({ queryKey: RECEIVE_SETTINGS_KEY });
       onClose();
     }
     catch { setError(t("mail.saveFailed")); setBusy(false); }
   }
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
-    <DialogContent onCloseAutoFocus={(e) => { e.preventDefault(); onReturnFocus(); }}>
+    <DialogContent className="flex max-h-[calc(100vh-3rem)] flex-col" onCloseAutoFocus={(e) => { e.preventDefault(); onReturnFocus(); }}>
       <DialogHeader><DialogTitle>{t("mail.settings")}</DialogTitle><DialogDescription>{t("mail.settingsHint")}</DialogDescription></DialogHeader>
-      <form className="grid gap-5" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+      <form className="flex min-h-0 flex-col gap-5" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <div className="scroll-thin -mr-2 min-h-0 overflow-y-auto pr-2">
         <fieldset disabled={!loaded || busy} className="grid min-w-0 gap-4">
           <div className="space-y-1.5">
             <Label htmlFor="receive-threads">{t("mail.threads")}</Label>
@@ -76,7 +87,33 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.markReadOnOpenHint")}</p></div>
             <Switch id="mark-read-on-open" checked={markRead} onCheckedChange={setMarkRead} />
           </div>
+          <div className="flex items-center justify-between gap-3 border-t pt-4">
+            <div><Label htmlFor="auto-receive">{t("mail.auto.enable")}</Label>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.auto.enableHint")} <span data-auto-count>{t(watched ? "mail.auto.watched" : "mail.auto.watchedNone", { count: watched })}</span></p></div>
+            <Switch id="auto-receive" checked={auto.autoReceive} onCheckedChange={(on) => setAuto({ ...auto, autoReceive: on })} />
+          </div>
+          {auto.autoReceive && <div className="space-y-1.5">
+            <Label htmlFor="auto-interval">{t("mail.auto.interval")}</Label>
+            <Input id="auto-interval" type="number" min="1" max="1440" required step="1" value={every} onChange={(e) => setEvery(e.target.value)} />
+            <p className="text-xs text-muted-foreground">{t("mail.auto.intervalHint")}</p>
+          </div>}
+          <div className="flex items-center justify-between gap-3">
+            <div><Label htmlFor="notify-new-mail">{t("mail.auto.notify")}</Label>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.auto.notifyHint")}</p></div>
+            <Switch id="notify-new-mail" checked={auto.notifyNewMail} onCheckedChange={(on) => setAuto({ ...auto, notifyNewMail: on })} />
+          </div>
+          {auto.notifyNewMail && <div className="flex items-center justify-between gap-3">
+            <div><Label htmlFor="notify-show-code">{t("mail.auto.showCode")}</Label>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.auto.showCodeHint")}</p></div>
+            <Switch id="notify-show-code" checked={auto.notifyShowCode} onCheckedChange={(on) => setAuto({ ...auto, notifyShowCode: on })} />
+          </div>}
+          <div className="flex items-center justify-between gap-3">
+            <div><Label htmlFor="keep-in-tray">{t("mail.auto.tray")}</Label>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.auto.trayHint")}</p></div>
+            <Switch id="keep-in-tray" checked={auto.keepInTray} onCheckedChange={(on) => setAuto({ ...auto, keepInTray: on })} />
+          </div>
         </fieldset>
+        </div>
         {error && <p role="alert" className="text-xs text-destructive">{error} {!loaded && <button type="button" className="underline" onClick={() => setAttempt(attempt + 1)}>{t("common.retry")}</button>}</p>}
         <DialogFooter><Button type="button" variant="outline" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
           <Button type="submit" disabled={!loaded || busy}>{t("common.save")}</Button></DialogFooter>

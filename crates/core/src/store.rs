@@ -30,6 +30,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0010_pending_seen.sql")),
     Migration::Schema(include_str!("../migrations/0011_mail_recipients.sql")),
     Migration::Schema(include_str!("../migrations/0012_mail_verification.sql")),
+    Migration::Schema(include_str!("../migrations/0013_auto_receive.sql")),
 ];
 
 enum Migration {
@@ -41,7 +42,7 @@ const PROVIDERS_JSON: &str = include_str!("../../../shared/mail-providers.json")
 
 const ACCOUNT_COLUMNS: &str = "id, email, display_name, provider, channel, auth_kind, login_name, \
      server_id, group_id, note, oauth_client_id, oauth_token_endpoint, state, last_error, \
-     created_at";
+     created_at, auto_receive";
 
 const SERVER_COLUMNS: &str = "id, name, imap_host, imap_port, imap_security, tls_accept_invalid, \
      smtp_host, smtp_port, smtp_security";
@@ -320,6 +321,29 @@ impl Store {
             for &id in ids {
                 if processed.insert(id) && update.execute(params![id, note, now])? != 1 {
                     return Err(Error::Invalid("所选账号已发生变化，请重新选择后再修改备注".into()));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(processed.len())
+    }
+
+    /// 给一批邮箱打开或关掉后台自动收取。返回去重后处理的账号数；选择中有已删除账号时整批回滚。
+    pub fn set_accounts_auto_receive(&self, ids: &[i64], on: bool) -> Result<usize> {
+        if ids.is_empty() {
+            return Err(Error::Invalid("请先选择要设置自动收取的邮箱".into()));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let mut processed = HashSet::with_capacity(ids.len());
+        {
+            let mut update = tx.prepare_cached(
+                "UPDATE accounts SET auto_receive = ?2, updated_at = ?3 WHERE id = ?1",
+            )?;
+            for &id in ids {
+                if processed.insert(id) && update.execute(params![id, on, now])? != 1 {
+                    return Err(Error::Invalid("所选账号已发生变化，请重新选择后再设置自动收取".into()));
                 }
             }
         }
@@ -1067,6 +1091,7 @@ fn account_from_row(row: &Row<'_>) -> rusqlite::Result<Account> {
         state: parse_column(row, 12, AccountState::parse)?,
         last_error: row.get(13)?,
         created_at: row.get(14)?,
+        auto_receive: row.get(15)?,
     })
 }
 

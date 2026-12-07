@@ -62,6 +62,8 @@ pub struct AccountDto {
     pub client_id: Option<String>,
     pub unread: u32,
     pub created_at: i64,
+    /// 后台自动收取时要不要收这个邮箱
+    pub auto_receive: bool,
 }
 
 impl AccountDto {
@@ -88,6 +90,7 @@ impl AccountDto {
             client_id: account.oauth_client_id,
             unread,
             created_at: account.created_at,
+            auto_receive: account.auto_receive,
         }
     }
 }
@@ -620,6 +623,7 @@ mod tests {
             state: AccountState::AuthRequired,
             last_error: Some("令牌失效".into()),
             created_at: 1700000000000,
+            auto_receive: true,
         };
         let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 0)).unwrap();
         assert_eq!(
@@ -644,6 +648,7 @@ mod tests {
                 "clientId": "cid",
                 "unread": 0,
                 "createdAt": 1700000000000i64,
+                "autoReceive": true,
             })
         );
     }
@@ -666,6 +671,7 @@ mod tests {
             state: AccountState::Ok,
             last_error: None,
             created_at: 1,
+            auto_receive: false,
         };
         let servers = HashMap::from([(3, server())]);
         let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0)).unwrap();

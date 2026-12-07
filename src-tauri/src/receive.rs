@@ -1,8 +1,9 @@
 //! 手动收信作业的应用级进度。重新打开窗口仍能查看；重复点击不会启动第二批网络任务。
 use crate::{
     dto::AppError,
-    state::{AppState, EVENT_ACCOUNTS_CHANGED},
+    state::{AppState, EVENT_ACCOUNTS_CHANGED, EVENT_RECEIVE_CHANGED},
 };
+use freemail_core::model::{Account, now_ms};
 use freemail_core::receive::{
     self, FolderView, MailContent, MailPage, MailQuery, MailScope, ReceiveFolders, ReceiveMode,
     ReceiveSettings,
@@ -59,15 +60,90 @@ pub struct ReceiveJob {
     id: String,
     /// 这次是增量同步还是全量收取
     mode: ReceiveMode,
+    /// 是后台自动收取发起的，不是在界面上点的
+    auto: bool,
     total: usize,
     done: usize,
     failed: usize,
     messages: usize,
     running: bool,
+    /// 结束的时刻（毫秒时间戳）；还在跑时为空
+    finished_at: Option<i64>,
     errors: Vec<ReceiveFailure>,
 }
 fn job(state: &AppState) -> MutexGuard<'_, Option<ReceiveJob>> {
     state.receive_job.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 占住收取任务的位置。同一时间只跑一批：已有任务在跑时不占，返回 `busy`。
+pub(crate) fn claim(state: &AppState, total: usize, mode: ReceiveMode, auto: bool) -> CommandResult<ReceiveJob> {
+    let snapshot = ReceiveJob {
+        id: state.next_id("receive"),
+        mode,
+        auto,
+        total,
+        done: 0,
+        failed: 0,
+        messages: 0,
+        running: true,
+        finished_at: None,
+        errors: Vec::new(),
+    };
+    let mut current = job(state);
+    if current.as_ref().is_some_and(|j| j.running) {
+        return Err(AppError::new("busy", "已有收取任务正在运行"));
+    }
+    *current = Some(snapshot.clone());
+    Ok(snapshot)
+}
+
+/// 把一批邮箱收完，进度记在 `claim` 占住的任务上。调用前必须先 `claim`。
+pub(crate) async fn run(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    targets: Vec<Account>,
+    settings: &ReceiveSettings,
+    folders: ReceiveFolders,
+    mode: ReceiveMode,
+) {
+    receive::run_accounts(
+        targets,
+        settings.concurrency,
+        |target| {
+            let state = state.clone();
+            let proxy = settings.proxy_url.clone();
+            async move {
+                state
+                    .core
+                    .receive_account_with(&target, folders, mode, proxy.as_deref(), |n| {
+                        if let Some(j) = job(&state).as_mut() {
+                            j.messages += n;
+                        }
+                    })
+                    .await
+            }
+        },
+        |account, result| {
+            if let Some(j) = job(state).as_mut() {
+                j.done += 1;
+                if let Err(error) = result {
+                    j.failed += 1;
+                    j.errors.push(ReceiveFailure {
+                        account_id: account.id,
+                        email: account.email,
+                        message: error.to_string(),
+                    });
+                }
+            }
+        },
+    )
+    .await;
+    if let Some(j) = job(state).as_mut() {
+        j.running = false;
+        j.finished_at = Some(now_ms());
+    }
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
 }
 
 #[tauri::command]
@@ -82,61 +158,10 @@ pub async fn receive_start(
     let mode = mode.unwrap_or_default();
     let targets = state.core.receive_targets(&scope)?;
     let settings = state.core.receive_settings()?;
-    let snapshot = ReceiveJob {
-        id: state.next_id("receive"),
-        mode,
-        total: targets.len(),
-        done: 0,
-        failed: 0,
-        messages: 0,
-        running: true,
-        errors: Vec::new(),
-    };
-    {
-        let mut current = job(&state);
-        if current.as_ref().is_some_and(|j| j.running) {
-            return Err(AppError::new("busy", "已有收取任务正在运行"));
-        }
-        *current = Some(snapshot.clone());
-    }
+    let snapshot = claim(&state, targets.len(), mode, false)?;
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn(async move {
-        receive::run_accounts(
-            targets,
-            settings.concurrency,
-            |target| {
-                let state = state.clone();
-                let proxy = settings.proxy_url.clone();
-                async move {
-                    state
-                        .core
-                        .receive_account_with(&target, folders, mode, proxy.as_deref(), |n| {
-                            if let Some(j) = job(&state).as_mut() {
-                                j.messages += n;
-                            }
-                        })
-                        .await
-                }
-            },
-            |account, result| {
-                if let Some(j) = job(&state).as_mut() {
-                    j.done += 1;
-                    if let Err(error) = result {
-                        j.failed += 1;
-                        j.errors.push(ReceiveFailure {
-                            account_id: account.id,
-                            email: account.email,
-                            message: error.to_string(),
-                        });
-                    }
-                }
-            },
-        )
-        .await;
-        if let Some(j) = job(&state).as_mut() {
-            j.running = false;
-        }
-        let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+        run(&app, &state, targets, &settings, folders, mode).await;
     });
     Ok(snapshot)
 }
@@ -150,10 +175,14 @@ pub async fn receive_settings(state: Shared<'_>) -> CommandResult<ReceiveSetting
 }
 #[tauri::command]
 pub async fn receive_settings_save(
+    app: AppHandle,
     state: Shared<'_>,
     settings: ReceiveSettings,
 ) -> CommandResult<ReceiveSettings> {
-    Ok(state.core.save_receive_settings(settings)?)
+    let saved = state.core.save_receive_settings(settings)?;
+    // 间隔、托盘这些马上按新设置来，不等下一轮
+    crate::auto_receive::settings_changed(&app, &state, &saved);
+    Ok(saved)
 }
 #[tauri::command]
 pub async fn mail_list(

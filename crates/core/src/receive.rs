@@ -12,10 +12,32 @@ pub struct ReceiveSettings {
     /// 打开未读邮件时标为已读并写回服务器。旧版保存的设置里没有这一项，缺省为开。
     #[serde(default = "enabled")]
     pub mark_read_on_open: bool,
+    /// 后台自动收取的总开关。开着也只收各自打开了自动收取的邮箱；一个都没开就什么也不做。
+    #[serde(default = "enabled")]
+    pub auto_receive: bool,
+    /// 隔多少分钟自动收取一次
+    #[serde(default = "auto_interval")]
+    pub auto_interval_minutes: u32,
+    /// 自动收取到新邮件时发系统通知
+    #[serde(default = "enabled")]
+    pub notify_new_mail: bool,
+    /// 通知里直接写出认出来的验证码。通知会留在通知中心、也可能显示在锁屏上，介意的话关掉
+    #[serde(default = "enabled")]
+    pub notify_show_code: bool,
+    /// 关掉主窗口后留在托盘里继续收取，不退出程序
+    #[serde(default)]
+    pub keep_in_tray: bool,
 }
+
+/// 自动收取的间隔：最短一分钟，最长一天。
+pub const AUTO_INTERVAL_MINUTES: std::ops::RangeInclusive<u32> = 1..=1440;
 
 fn enabled() -> bool {
     true
+}
+
+fn auto_interval() -> u32 {
+    5
 }
 
 impl Default for ReceiveSettings {
@@ -24,6 +46,11 @@ impl Default for ReceiveSettings {
             concurrency: 40,
             proxy_url: None,
             mark_read_on_open: true,
+            auto_receive: true,
+            auto_interval_minutes: auto_interval(),
+            notify_new_mail: true,
+            notify_show_code: true,
+            keep_in_tray: false,
         }
     }
 }

@@ -1,33 +1,64 @@
 // 浏览器演示只生成本地示例邮件，不连接任何邮箱，也不持久化代理凭据。
 import { publicMailUrl } from "@/lib/mailUrl";
-import type { Api } from "./api";
-import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, ReceiveJob, ReceiveSettings } from "./types";
+import type { Api, ApiEvents } from "./api";
+import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
 
-type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread">;
+type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "autoReceive">;
+type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 
 /** `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。 */
-export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => []): Pick<Api,
+export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => [], emit: Emit = () => {}): Pick<Api,
   "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
-  let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, markReadOnOpen: true };
+  let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
   // 地址栏带 ?oldCache=1 时模拟"升级前的旧缓存"：每个账号第一次收下来的邮件没有收件人，再收取一次才补上
   const oldCache = new URLSearchParams(location.search).get("oldCache") === "1";
   const refilled = new Set<string>();
   let job: ReceiveJob | null = null;
+  // 自动收取一共来过几封新邮件，用来给它们编号
+  let arrivals = 0;
   const rows = new Map<number, MailRow>();
   const bodies = new Map<number, MailContent>();
   const locallyHidden = new Set<number>();
   const serverPurged = new Set<number>();
   const sent: (OutgoingMail & { id: number; stamp: number })[] = [];
   const baseDate = Date.now();
+  // 后台自动收取：真实程序里是外壳的定时任务，这里照样隔一段时间收一轮。
+  // 地址栏带 ?autoEvery=秒数 时改用这个间隔，验收脚本不用真等上几分钟。
+  const autoEvery = Number(new URLSearchParams(location.search).get("autoEvery")) || 0;
+  // 真实程序收到新邮件会发系统通知，点通知回到窗口并打开那封邮件。浏览器里没有系统通知，
+  // 地址栏带 ?autoOpen=1 时当作通知马上被点了。
+  const autoOpen = new URLSearchParams(location.search).get("autoOpen") === "1";
+  let lastAuto = Date.now();
+  setInterval(() => {
+    const interval = autoEvery > 0 ? autoEvery * 1000 : settings.autoIntervalMinutes * 60000;
+    if (!settings.autoReceive || job?.running || Date.now() - lastAuto < interval) return;
+    const targets = getAccounts().filter((a) => a.autoReceive);
+    if (!targets.length) return;
+    const since = lastAuto - 600000;
+    lastAuto = Date.now();
+    const known = new Set(rows.keys());
+    const round = begin(targets, "incoming", "sync", true);
+    emit("receive://changed", null);
+    void round.finished.then(() => {
+      emit("accounts://changed", null);
+      emit("receive://changed", null);
+      // 和后端同一条规则：这一轮才入库、还没读、邮件时间在上一轮之后的才算新邮件
+      const fresh = [...rows.values()].filter((r) => !known.has(r.id) && !r.seen && r.kind !== "sent" && r.receivedAt > since);
+      if (autoOpen && settings.notifyNewMail && fresh.length) emit("mail://open", { mail: fresh.length === 1 ? fresh[0] : null });
+    });
+  }, 500);
   function members(scope: MailScope) {
     const ids = scope.kind === "accounts" ? new Set(scope.ids) : null;
     return getAccounts().filter((a) => scope.kind === "all" || (scope.kind === "group" ? a.groupId === scope.groupId : ids!.has(a.id)));
   }
   return {
     receiveSettings: async () => ({ ...settings }),
-    receiveSettingsSave: async (s) => { settings = { ...s }; return { ...s }; },
+    receiveSettingsSave: async (s) => {
+      if (!Number.isInteger(s.autoIntervalMinutes) || s.autoIntervalMinutes < 1 || s.autoIntervalMinutes > 1440) throw new Error("自动收取的间隔必须在 1 分钟到 24 小时之间");
+      settings = { ...s }; return { ...s };
+    },
     receiveStatus: async () => job ? structuredClone(job) : null,
     mailSend: async (draft) => {
       const a = getAccounts().find((a) => a.id === draft.accountId);
@@ -39,68 +70,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       if (job?.running) throw new Error("已有收信任务正在进行");
       const targets = members(scope);
       if (!targets.length) throw new Error("所选范围没有账号");
-      const current: ReceiveJob = { id: crypto.randomUUID(), mode, total: targets.length, done: 0, failed: 0, messages: 0, running: true, errors: [] };
-      job = current;
-      let next = 0;
-      async function worker() {
-        while (next < targets.length) {
-          const a = targets[next++];
-          await new Promise((r) => setTimeout(r, 420));
-          if (a.state === "auth_required" || a.state === "error") {
-            current.failed++;
-            current.errors.push({ accountId: a.id, email: a.email, message: "示例账号连接失败，请检查登录状态" });
-          } else {
-            onReceiveAuthorized(a.id);
-            if (folders === "sent") for (const m of sent.filter((m) => m.accountId === a.id)) {
-              if (serverPurged.has(m.id) || locallyHidden.has(m.id)) continue;
-              current.messages++;
-              if (rows.has(m.id)) continue;
-              rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true, code: null, link: null });
-              bodies.set(m.id, { text: m.body, html: null, complete: true, legacy: false });
-            }
-            const aliases = getAliases(a.id);
-            // 旧缓存只在这个账号、这类文件夹第一次收取时出现；之后的收取把收件人补上
-            const stale = oldCache && !refilled.has(a.id + folders);
-            refilled.add(a.id + folders);
-            for (let i = 0; i < (folders === "sent" ? 2 : 54); i++) {
-              const id = a.id * 1000 + i + (folders === "sent" ? 54 : 0);
-              if (serverPurged.has(id) || locallyHidden.has(id)) continue;
-              const known = rows.get(id);
-              if (mode === "full" || !known || known.recipients === null) current.messages++;
-              // 有关联的隐藏地址时，第 2、5、8…封寄给别名（轮流），其余寄给账号本身。
-              // 示例邮件每次收取都按当前的关联重新算收件人：先收信、后关联别名，也能筛出邮件。
-              const alias = folders !== "sent" && aliases.length && i % 3 === 1 ? aliases[((i - 1) / 3) % aliases.length] : null;
-              const recipients: MailRow["recipients"] = stale ? null : alias
-                ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
-                : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
-              if (known) { rows.set(id, { ...known, recipients }); continue; }
-              const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 } as const;
-              // 来信里每六封有一封带验证码（其中一半还带验证链接），另有少数只带验证链接；真实程序里这些是后端收信时认出来的
-              const verification = folders === "sent" ? null : i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
-              if (verification) {
-                const code = verification === "code" ? String(100000 + (id * 7919) % 900000) : null;
-                const link = verification === "link" || i % 12 === 2 ? `https://example.invalid/verify?t=demo${id}` : null;
-                const subject = (code ? "你的登录验证码" : "请确认你的邮箱地址") + " · " + (i + 1);
-                rows.set(id, { ...base, sender: "Example 账号 <no-reply@example.invalid>", subject, code, link });
-                const text = [subject, "", code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "点击下面的链接完成邮箱验证。", ...(link ? [link] : [])].join("\n");
-                const html = `<!doctype html><html><body><p>${code ? `你的验证码是 <strong style="font-size:20px;letter-spacing:2px">${code}</strong>，10 分钟内有效。` : "点击下面的按钮完成邮箱验证。"}</p>${link ? `<p><a href="${link}">验证邮箱地址</a></p>` : ""}</body></html>`;
-                bodies.set(id, { text, html, complete: true, legacy: false });
-                if (i % 3 !== 0) a.unread++;
-                continue;
-              }
-              const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
-              rows.set(id, { ...base, sender: "示例通讯 <news@example.invalid>", subject, code: null, link: null });
-              const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
-              const html = i % 4 === 3 ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记"></body></html>`;
-              bodies.set(id, { text, html, complete: true, legacy: false });
-              if (folders !== "sent" && i % 3 !== 0) a.unread++;
-            }
-          }
-          current.done++;
-        }
-      }
-      void Promise.all(Array.from({ length: Math.min(settings.concurrency, targets.length) }, worker)).then(() => { current.running = false; });
-      return structuredClone(current);
+      return structuredClone(begin(targets, folders, mode, false).current);
     },
     mailList: async (scope, folder, offset, limit, recipient, query) => {
       const owners = new Set(members(scope).map((a) => a.id));
@@ -156,6 +126,82 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     mailDeleteLocal: async (id) => remove(id, locallyHidden),
     mailPurge: async (id) => remove(id, serverPurged),
   };
+  /** 开始收一批邮箱，返回任务和它结束的时刻。`auto` 表示这是后台自动收取的一轮。 */
+  function begin(targets: Owner[], folders: ReceiveFolders, mode: ReceiveMode, auto: boolean) {
+    const current: ReceiveJob = { id: crypto.randomUUID(), mode, auto, total: targets.length, done: 0, failed: 0, messages: 0, running: true, finishedAt: null, errors: [] };
+    job = current;
+    let next = 0;
+    async function worker() {
+      while (next < targets.length) {
+        const a = targets[next++];
+        await new Promise((r) => setTimeout(r, 420));
+        if (a.state === "auth_required" || a.state === "error") {
+          current.failed++;
+          current.errors.push({ accountId: a.id, email: a.email, message: "示例账号连接失败，请检查登录状态" });
+        } else {
+          onReceiveAuthorized(a.id);
+          if (folders === "sent") for (const m of sent.filter((m) => m.accountId === a.id)) {
+            if (serverPurged.has(m.id) || locallyHidden.has(m.id)) continue;
+            current.messages++;
+            if (rows.has(m.id)) continue;
+            rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true, code: null, link: null });
+            bodies.set(m.id, { text: m.body, html: null, complete: true, legacy: false });
+          }
+          const aliases = getAliases(a.id);
+          // 旧缓存只在这个账号、这类文件夹第一次收取时出现；之后的收取把收件人补上
+          const stale = oldCache && !refilled.has(a.id + folders);
+          refilled.add(a.id + folders);
+          for (let i = 0; i < (folders === "sent" ? 2 : 54); i++) {
+            const id = a.id * 1000 + i + (folders === "sent" ? 54 : 0);
+            if (serverPurged.has(id) || locallyHidden.has(id)) continue;
+            const known = rows.get(id);
+            if (mode === "full" || !known || known.recipients === null) current.messages++;
+            // 有关联的隐藏地址时，第 2、5、8…封寄给别名（轮流），其余寄给账号本身。
+            // 示例邮件每次收取都按当前的关联重新算收件人：先收信、后关联别名，也能筛出邮件。
+            const alias = folders !== "sent" && aliases.length && i % 3 === 1 ? aliases[((i - 1) / 3) % aliases.length] : null;
+            const recipients: MailRow["recipients"] = stale ? null : alias
+              ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
+              : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
+            if (known) { rows.set(id, { ...known, recipients }); continue; }
+            const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 } as const;
+            // 来信里每六封有一封带验证码（其中一半还带验证链接），另有少数只带验证链接；真实程序里这些是后端收信时认出来的
+            const verification = folders === "sent" ? null : i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
+            if (verification) {
+              const code = verification === "code" ? String(100000 + (id * 7919) % 900000) : null;
+              const link = verification === "link" || i % 12 === 2 ? `https://example.invalid/verify?t=demo${id}` : null;
+              const subject = (code ? "你的登录验证码" : "请确认你的邮箱地址") + " · " + (i + 1);
+              rows.set(id, { ...base, sender: "Example 账号 <no-reply@example.invalid>", subject, code, link });
+              const text = [subject, "", code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "点击下面的链接完成邮箱验证。", ...(link ? [link] : [])].join("\n");
+              const html = `<!doctype html><html><body><p>${code ? `你的验证码是 <strong style="font-size:20px;letter-spacing:2px">${code}</strong>，10 分钟内有效。` : "点击下面的按钮完成邮箱验证。"}</p>${link ? `<p><a href="${link}">验证邮箱地址</a></p>` : ""}</body></html>`;
+              bodies.set(id, { text, html, complete: true, legacy: false });
+              if (i % 3 !== 0) a.unread++;
+              continue;
+            }
+            const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
+            rows.set(id, { ...base, sender: "示例通讯 <news@example.invalid>", subject, code: null, link: null });
+            const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
+            const html = i % 4 === 3 ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记"></body></html>`;
+            bodies.set(id, { text, html, complete: true, legacy: false });
+            if (folders !== "sent" && i % 3 !== 0) a.unread++;
+          }
+        }
+        if (auto && a.state !== "auth_required" && a.state !== "error") {
+          // 自动收取的每一轮给每个邮箱来一封刚到的新邮件，单数次的带验证码
+          const id = a.id * 1000 + 500 + ++arrivals;
+          const code = arrivals % 2 ? String(100000 + (id * 7919) % 900000) : null;
+          rows.set(id, { id, accountId: a.id, email: a.email, folder: "INBOX", kind: "inbox", sender: code ? "Example 账号 <no-reply@example.invalid>" : "示例通讯 <news@example.invalid>",
+            recipients: [{ name: "", address: a.email.toLowerCase(), kind: "to" }], subject: code ? "你的登录验证码" : "有人回复了你", receivedAt: Date.now(), seen: false, code, link: null });
+          bodies.set(id, { text: code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "这是一封自动收取时刚到的示例邮件。", html: null, complete: true, legacy: false });
+          a.unread++; current.messages++;
+        }
+        current.done++;
+      }
+    }
+    const finished = Promise.all(Array.from({ length: Math.min(settings.concurrency, targets.length) }, worker)).then(() => {
+      current.running = false; current.finishedAt = Date.now();
+    });
+    return { current, finished };
+  }
   function remove(id: number, target: Set<number>) {
     read(id);
     const row = rows.get(id)!;

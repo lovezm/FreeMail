@@ -51,6 +51,20 @@ export async function copyEmails(accounts: AccountDto[]): Promise<void> {
   }
 }
 
+/** 给一批邮箱打开或关掉后台自动收取。 */
+export async function setAutoReceive(ids: number[], on: boolean): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    const count = await api.accountSetAutoReceive(ids, on);
+    if (!on) { toast.success(i18n.t("mail.auto.turnedOff", { count })); return; }
+    // 总开关关着的话邮箱开了也不会收，这时候说清楚
+    const paused = await api.receiveSettings().then((settings) => !settings.autoReceive, () => false);
+    toast.success(i18n.t("mail.auto.turnedOn", { count }), { description: i18n.t(paused ? "mail.auto.turnedOnPaused" : "mail.auto.turnedOnHint") });
+  } catch (error) {
+    showError(error, i18n.t("mail.auto.failed"));
+  }
+}
+
 /** 把一批账号移到某个分组；groupId 为 null 表示移出分组。groupName 只用于提示文字。 */
 export async function moveToGroup(ids: number[], groupId: number | null, groupName?: string): Promise<boolean> {
   if (ids.length === 0) return false;

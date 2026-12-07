@@ -91,6 +91,8 @@ pub struct Account {
     pub state: AccountState,
     pub last_error: Option<String>,
     pub created_at: i64,
+    /// 后台自动收取时要不要收这个邮箱
+    pub auto_receive: bool,
 }
 
 impl Account {
@@ -288,6 +290,7 @@ mod tests {
             state: AccountState::Ok,
             last_error: None,
             created_at: 0,
+            auto_receive: false,
         };
         assert_eq!(account.imap_user(), "a@example.com");
         account.login_name = Some("alice".into());

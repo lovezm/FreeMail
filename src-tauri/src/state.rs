@@ -25,12 +25,20 @@ pub const EVENT_SERVERS_CHANGED: &str = "servers://changed";
 pub const EVENT_PROBE_PROGRESS: &str = "probe://progress";
 pub const EVENT_PROBE_FINISHED: &str = "probe://finished";
 pub const EVENT_MS_LOGIN_FINISHED: &str = "auth://ms-finished";
+/// 收取任务开始或结束了。界面平时不轮询任务状态，后台自动收取起了任务要靠它知道
+pub const EVENT_RECEIVE_CHANGED: &str = "receive://changed";
+/// 收发设置在界面之外被改了（托盘菜单里暂停或恢复自动收取）
+pub const EVENT_RECEIVE_SETTINGS_CHANGED: &str = "receive://settings";
+/// 点了新邮件通知：回到主窗口，带着要打开的那封邮件
+pub const EVENT_MAIL_OPEN: &str = "mail://open";
 
 pub struct AppState {
     pub core: Core,
     pub(crate) receive_job: Mutex<Option<crate::receive::ReceiveJob>>,
     /// 本地 API 服务：监听任务和运行状态
     pub(crate) local_api: crate::local_api::Server,
+    /// 后台自动收取：叫醒定时任务的开关，和发出去的通知各自对应哪封邮件
+    pub(crate) auto: crate::auto_receive::AutoReceive,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
@@ -44,6 +52,7 @@ impl AppState {
             core: open_core(data_dir, keychain_service)?,
             receive_job: Mutex::new(None),
             local_api: Default::default(),
+            auto: Default::default(),
             probing: Mutex::new(HashSet::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),

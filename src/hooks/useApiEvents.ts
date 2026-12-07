@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "@/ipc";
 import type { ApiEvents, Unlisten } from "@/ipc";
+import { openMailFromNotice, RECEIVE_SETTINGS_KEY } from "@/features/mail/useMailbox";
 import { showError } from "@/lib/errors";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
@@ -65,6 +66,10 @@ export function useApiEvents(): void {
     subscribe("probe://progress", (event) => useTasks.getState().handleProgress(event));
     subscribe("probe://finished", (event) => useTasks.getState().handleFinished(event));
     subscribe("auth://ms-finished", (event) => useMsLogin.getState().handleFinished(event));
+    // 后台自动收取起了任务或收完了：去读进度，列表上方的进度条跟着出现
+    subscribe("receive://changed", () => void queryClient.invalidateQueries({ queryKey: ["receive-status"] }));
+    subscribe("receive://settings", () => void queryClient.invalidateQueries({ queryKey: RECEIVE_SETTINGS_KEY }));
+    subscribe("mail://open", ({ mail }) => openMailFromNotice(queryClient, mail));
 
     return () => {
       disposed = true;

@@ -5,7 +5,7 @@ use crate::model::{Channel, SmtpEndpoint};
 use crate::graph::SeenWrite;
 use crate::imap::receive::{SeenRequest, store_seen};
 use crate::receive::{
-    FetchedMail, FolderListing, FolderView, MailContent, MailPage, MailScope, ReceiveFolders,
+    FetchedMail, FolderListing, FolderView, MailContent, MailFilter, MailPage, MailScope, ReceiveFolders,
     ReceiveMode, ReceiveSettings, plan_sync,
 };
 
@@ -100,6 +100,19 @@ impl Core {
     /// 目前最大的邮件编号。编号按入库先后递增、不复用，比它大的就是之后才收下来的邮件。
     pub fn last_mail_id(&self) -> Result<i64> {
         self.store.last_mail_id()
+    }
+    /// 打开了自动收取的邮箱。一个都没有时返回空，不算出错。
+    pub fn auto_receive_targets(&self) -> Result<Vec<Account>> {
+        Ok(self.list_accounts()?.into_iter().filter(|account| account.auto_receive).collect())
+    }
+    /// 一轮收取带来的新邮件，从新到旧，最多给 `limit` 封，`total` 是总数。
+    ///
+    /// "新"指三件事同时成立：编号大于收取前记下的 `last_id`（这一轮才入库）、还没读过、
+    /// 邮件时间晚于 `since`。最后一条挡掉的是积压的旧邮件：第一次收取一个邮箱时，
+    /// 几年前的未读邮件也是这一轮才入库的，但不该当成新邮件去提醒。已发送不算。
+    pub fn new_mail(&self, last_id: i64, since: i64, limit: usize) -> Result<MailPage> {
+        let filter = MailFilter { newer_than: Some(last_id), after: Some(since), unseen: true, ..MailFilter::default() };
+        self.store.mail_search(&MailScope::All, FolderView::All, &filter, 0, limit)
     }
     /// 给升级前收下来的旧邮件补上验证码和验证链接的识别结果，一次最多 `limit` 封。
     /// 返回这次处理了几封；返回 0 说明已经全部补完。
@@ -681,6 +694,79 @@ mod tests {
     use crate::http::fake::{FakeHttp, json};
     use crate::probe::tests::FakeTester;
     use crate::store::tests::memory_store;
+
+    #[test]
+    fn 自动收取只收打开了的邮箱且新邮件不含积压已读和已发送() -> Result<()> {
+        use crate::receive::FolderKind;
+        let store = Arc::new(memory_store());
+        let core = Core::with_parts(
+            store.clone(),
+            Arc::new(FakeHttp::new(|_| unreachable!())),
+            Arc::new(FakeTester::default()),
+        );
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c"] {
+            ids.push(store.insert_account(&NewAccount::microsoft(format!("{name}@example.test"), None), &[])?);
+        }
+        assert!(core.auto_receive_targets()?.is_empty(), "新加的邮箱缺省不自动收取");
+        assert_eq!(core.set_accounts_auto_receive(&[ids[0], ids[2], ids[0]], true)?, 2);
+        let emails = |core: &Core| -> Result<Vec<String>> {
+            Ok(core.auto_receive_targets()?.into_iter().map(|account| account.email).collect())
+        };
+        assert_eq!(emails(&core)?, ["a@example.test", "c@example.test"]);
+        assert!(core.set_accounts_auto_receive(&[ids[1], -5], true).is_err());
+        assert_eq!(emails(&core)?, ["a@example.test", "c@example.test"], "整批没改");
+        core.set_accounts_auto_receive(&[ids[2]], false)?;
+        assert_eq!(emails(&core)?, ["a@example.test"]);
+
+        let mail = |kind: FolderKind, uid: &str, stamp: i64, seen: bool| FetchedMail {
+            folder: kind.as_str().to_string(),
+            kind,
+            remote_id: uid.into(),
+            subject: uid.into(),
+            sender: "sender@example.test".into(),
+            recipients: vec![],
+            received_at: stamp,
+            seen,
+            body: if uid == "code" { "你的验证码是 604815，10 分钟内有效。".into() } else { "正文".into() },
+            html: None,
+            complete: true,
+            inline_images: vec![],
+        };
+        let a = store.get_account(ids[0])?;
+        let b = store.get_account(ids[1])?;
+        // 这一轮之前就在库里的
+        store.save_mail_page(&a, "r1", "fixture", &[mail(FolderKind::Inbox, "before", 9_000, false)])?;
+        let last = core.last_mail_id()?;
+        assert_eq!(core.new_mail(last, 0, 10)?.total, 0);
+        // 这一轮收下来的：一封新的、一封进了垃圾箱的、一封几年前的积压、一封在别处读过的、一封自己发出去的
+        store.save_mail_page(
+            &a,
+            "r2",
+            "fixture",
+            &[
+                mail(FolderKind::Inbox, "code", 9_500, false),
+                mail(FolderKind::Inbox, "backlog", 100, false),
+                mail(FolderKind::Inbox, "read", 9_600, true),
+                mail(FolderKind::Sent, "sent", 9_700, false),
+                // 重新收到的旧邮件编号不变，不算新的
+                mail(FolderKind::Inbox, "before", 9_000, false),
+            ],
+        )?;
+        store.save_mail_page(&b, "r2", "fixture", &[mail(FolderKind::Junk, "junk", 9_800, false)])?;
+        let page = core.new_mail(last, 5_000, 10)?;
+        let found: Vec<_> = page.items.iter().map(|row| (row.subject.as_str(), row.email.as_str(), row.code.as_deref())).collect();
+        assert_eq!(found, [("junk", "b@example.test", None), ("code", "a@example.test", Some("604815"))]);
+        assert_eq!(page.total, 2);
+        // 只要最新的一封时，总数照样是全部
+        let top = core.new_mail(last, 5_000, 1)?;
+        assert_eq!((top.items.len(), top.total, top.items[0].subject.as_str()), (1, 2, "junk"));
+        // 邮件时间要晚于给出的时刻
+        assert_eq!(core.new_mail(last, 9_500, 10)?.total, 1);
+        // 下一轮从新的水位算起
+        assert_eq!(core.new_mail(core.last_mail_id()?, 0, 10)?.total, 0);
+        Ok(())
+    }
 
     #[test]
     fn 分组与多选在启动时固定且空选择不扩大范围() -> Result<()> {

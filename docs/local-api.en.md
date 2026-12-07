@@ -6,7 +6,7 @@ When enabled, scripts on this computer or on the same network can read the mail 
 
 - Read-only: the API cannot send or delete mail and never changes read status.
 - Off by default. It listens on `0.0.0.0:18765` and requires a token unless you change that.
-- The service runs only while FreeMail is open. Closing the window quits the app and stops the API.
+- The service runs only while FreeMail is open. Closing the window quits the app and stops the API. With the keep-in-tray setting on (in the send and receive settings), closing the window leaves FreeMail running in the background, and the API stays available.
 
 ## Turning it on
 

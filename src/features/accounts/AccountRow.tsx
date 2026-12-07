@@ -1,4 +1,5 @@
 import { memo, type MouseEvent } from "react";
+import { Clock } from "lucide-react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
@@ -30,6 +31,7 @@ export const AccountRow = memo(function AccountRow({
   onEdit,
   onContextMenu,
 }: AccountRowProps) {
+  const { t } = useTranslation();
   const kind = statusOf(account);
   const [local, domain] = splitEmail(account.email);
   const dimmed = kind === "new" || kind === "probing";
@@ -67,6 +69,9 @@ export const AccountRow = memo(function AccountRow({
                 {domain && <span className={account.note ? undefined : "text-faint"}>@{domain}</span>}
               </span>
             </span>
+            {account.autoReceive && (
+              <Clock data-auto-receive aria-label={t("mail.auto.badge")} className="size-3 shrink-0 text-primary/70" />
+            )}
             {account.unread > 0 && (
               <span className="shrink-0 font-mono text-[11px] font-medium text-primary tabular-nums">
                 {formatUnread(account.unread)}
@@ -107,6 +112,7 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
           <span className="font-medium">{t(`status.${kind}`)}</span>
         </div>
         <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
+        {account.autoReceive && <div className="mt-1 text-[12px] text-muted-foreground">{t("mail.auto.badge")}</div>}
         <div className="mt-2 border-t pt-1.5 text-[11px] text-muted-foreground">{t("accounts.editHint")}</div>
         {account.lastError && kind !== "ok" && (
           <p className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">{account.lastError}</p>

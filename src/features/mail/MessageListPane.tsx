@@ -30,6 +30,7 @@ const NO_ACCOUNTS: AccountDto[] = [];
 const NO_MAIL: MailRow[] = [];
 const PAGE_SIZE = 50;
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
+const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
 
 /** 标题按当前范围切换，但任务指示始终跟踪全局的后台任务。 */
 export function MessageListPane() {
@@ -58,6 +59,7 @@ export function MessageListPane() {
     return [...new Set(recipient ? [...owned, recipient] : owned)].sort();
   }, [aliases, single, recipient]);
   const search = useReader((s) => s.search);
+  const jumps = useReader((s) => s.jumps);
   // 「今天」从当天零点算起；程序开过了夜，下一次刷新界面时跟着换
   const midnight = new Date().setHours(0, 0, 0, 0);
   const query = useMemo(() => toMailQuery(search, midnight), [search, midnight]);
@@ -137,7 +139,7 @@ export function MessageListPane() {
     <MailSearchBar />
     {job && <JobStrip key={job.id} job={job} />}
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
-    <MailList key={JSON.stringify([scope, folder, recipient, query])} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
+    <MailList key={JSON.stringify([scope, folder, recipient, query, jumps])} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => setSettingsOpen(false)} onReturnFocus={() => settingsButton.current?.focus()} />}
   </div>;
 }
@@ -148,8 +150,11 @@ function JobStrip({ job }: { job: ReceiveJob }) {
   return <div className="shrink-0 border-b bg-primary/[0.035] px-3 py-2 text-[11px]">
     <div className="flex items-center justify-between gap-2" role="status">
       {/* 状态文字单独成一个元素：现有的验收脚本按"收信结束"整段匹配 */}
-      <span className="flex items-center gap-1.5 font-medium"><span>{t(job.running ? "mail.globalRunning" : "mail.completed")}</span>
-        <span className="rounded border px-1 py-px text-[10px] font-normal text-muted-foreground">{t("mail.modeLabel." + job.mode)}</span></span>
+      <span className="flex items-center gap-1.5 font-medium" data-job={job.auto ? "auto" : "manual"}>
+        <span>{t(job.auto ? (job.running ? "mail.autoRunning" : "mail.autoCompleted") : (job.running ? "mail.globalRunning" : "mail.completed"))}</span>
+        <span className="rounded border px-1 py-px text-[10px] font-normal text-muted-foreground">{t("mail.modeLabel." + job.mode)}</span>
+        {/* 自动收取是在背后跑的，结束以后写上时间，一眼看得出上次是什么时候收的 */}
+        {job.auto && job.finishedAt !== null && <time className="text-[10px] font-normal text-muted-foreground tabular-nums">{t("mail.finishedAt", { time: timeFormat.format(job.finishedAt) })}</time>}</span>
       <span className="text-muted-foreground tabular-nums">{t("mail.progress", { done: job.done, total: job.total, messages: job.messages })}</span>
     </div>
     {job.running && <progress aria-label={t("mail.globalRunning")} value={job.done} max={Math.max(1, job.total)} className="mt-1 h-1 w-full accent-primary" />}

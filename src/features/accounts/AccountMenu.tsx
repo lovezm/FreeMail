@@ -2,7 +2,7 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { useQuery } from "@tanstack/react-query";
 import { useReader, useStartReceive } from "@/features/mail/useMailbox";
 import { api, type MailScope } from "@/ipc";
-import { Download, MailOpen, Check, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
+import { Download, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, LogIn, PencilLine, Plug, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
@@ -16,7 +16,7 @@ import type { AccountDto, GroupDto } from "@/ipc";
 import { canRelogin, canSwitchToGraph } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
-import { copyEmails, moveToGroup, reloginAccount, reprobeAccounts, switchAccountToGraph } from "./actions";
+import { copyEmails, moveToGroup, reloginAccount, reprobeAccounts, setAutoReceive, switchAccountToGraph } from "./actions";
 import { copyFourPart } from "./accountExport";
 import { copyLocalApiUrl } from "@/features/local-api/localApi";
 
@@ -36,6 +36,8 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
   const commonGroupId = targets.length && targets.every((account) => account.groupId === targets[0].groupId)
     ? targets[0].groupId
     : undefined;
+  // 所选邮箱都开着时这一项是关闭，否则是把没开的也打开
+  const allAuto = targets.length > 0 && targets.every((account) => account.autoReceive);
 
   return (
     <>
@@ -53,6 +55,10 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
         <PencilLine />{t("accounts.menu.edit")}
       </ContextMenuItem>}
       <MailMenu scope={{ kind: "accounts", ids }} />
+      <ContextMenuItem data-auto-receive onSelect={() => void setAutoReceive(ids, !allAuto)}>
+        <Clock />
+        {t(allAuto ? "mail.auto.menuOff" : "mail.auto.menuOn")}
+      </ContextMenuItem>
       <ContextMenuItem disabled={allProbing} onSelect={() => void reprobeAccounts(ids)}>
         <RefreshCw />
         {t("accounts.menu.reprobe")}
@@ -135,6 +141,8 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
 /** 在分组的组头上点右键时的菜单内容。group 为 null 表示“未分组”。 */
 export function GroupMenuItems({ group }: { group: GroupDto | null }) {
   const { t } = useTranslation();
+  const members = useAccounts().data?.filter((account) => account.groupId === (group?.id ?? null)) ?? [];
+  const allAuto = members.length > 0 && members.every((account) => account.autoReceive);
   return (
     <>
       <ContextMenuLabel className="max-w-64 truncate text-[11.5px] font-normal text-muted-foreground">
@@ -142,6 +150,10 @@ export function GroupMenuItems({ group }: { group: GroupDto | null }) {
       </ContextMenuLabel>
       <ContextMenuSeparator />
       <MailMenu scope={{ kind: "group", groupId: group?.id ?? null }} />
+      <ContextMenuItem data-auto-receive disabled={!members.length} onSelect={() => void setAutoReceive(members.map((account) => account.id), !allAuto)}>
+        <Clock />
+        {t(allAuto ? "mail.auto.groupOff" : "mail.auto.groupOn")}
+      </ContextMenuItem>
       {group && (
         <ContextMenuItem onSelect={() => useUi.getState().openGroupRename(group)}>
           <PencilLine />

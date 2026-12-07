@@ -1,0 +1,453 @@
+//! 后台自动收取：到点把打开了自动收取的邮箱收一轮，有新邮件就发系统通知；
+//! 设置里开了「关闭窗口后留在托盘」时，关掉主窗口程序继续在托盘里收。
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use freemail_core::model::now_ms;
+use freemail_core::receive::{MailPage, MailRow, ReceiveFolders, ReceiveMode, ReceiveSettings};
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Notify;
+
+use crate::receive;
+use crate::state::{AppState, EVENT_MAIL_OPEN, EVENT_RECEIVE_CHANGED, EVENT_RECEIVE_SETTINGS_CHANGED};
+
+/// 隔多久看一次是不是到点了。判断到没到点用的是墙上时钟，不是累计睡了多久：
+/// 电脑睡眠时计时器不走，醒来后最多等这么久就会发现早该收了，补收一轮。
+const TICK: Duration = Duration::from_secs(15);
+/// 启动后先等一会儿再收第一轮，让窗口先出来。
+const FIRST_ROUND_DELAY: Duration = Duration::from_secs(8);
+/// 判断"是不是新来的邮件"时往回多算的时间：邮件上写的时间是对方服务器的，路上也要花时间。
+const SLACK_MS: i64 = 10 * 60 * 1000;
+/// 一条通知里最多列出几封邮件，再多只说还有几封。
+const NOTICE_MAILS: usize = 3;
+/// 记住最近多少条通知各自对应哪封邮件；更早的通知点了只回到主窗口。
+const NOTICES_KEPT: usize = 64;
+/// 通知里一段文字最多多少个字。系统本来也会截断，这里只是不把超长的主题整个交出去。
+const NOTICE_TEXT: usize = 80;
+
+const TRAY_ID: &str = "main";
+const MAIN_WINDOW: &str = "main";
+
+#[derive(Default)]
+pub struct AutoReceive {
+    /// 设置改了、或者托盘里点了立即收取时叫醒定时任务，不用等到下一次醒来
+    wake: Notify,
+    /// 托盘里点了「收取全部邮箱」：下一轮不看时间也不看开关，收全部邮箱
+    forced: AtomicBool,
+    notices: Mutex<Notices>,
+}
+
+/// 发出去的通知。点通知时系统只告诉我们是哪一条，要打开哪封邮件得自己记着。
+#[derive(Default)]
+struct Notices {
+    next: i32,
+    sent: VecDeque<(i32, Option<serde_json::Value>)>,
+}
+
+impl AutoReceive {
+    fn remember(&self, mail: Option<serde_json::Value>) -> i32 {
+        let mut notices = self.notices.lock().unwrap_or_else(|e| e.into_inner());
+        notices.next = notices.next.wrapping_add(1).max(1);
+        let id = notices.next;
+        notices.sent.push_back((id, mail));
+        while notices.sent.len() > NOTICES_KEPT {
+            notices.sent.pop_front();
+        }
+        id
+    }
+
+    fn mail_of(&self, notice: i32) -> Option<serde_json::Value> {
+        let notices = self.notices.lock().unwrap_or_else(|e| e.into_inner());
+        notices.sent.iter().find(|(id, _)| *id == notice).and_then(|(_, mail)| mail.clone())
+    }
+}
+
+/// 点了通知以后交给界面的内容。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenMail {
+    /// 要打开的邮件；通知里是好几封时为空，只回到全部邮件的列表
+    mail: Option<serde_json::Value>,
+}
+
+/// 程序启动时调用一次：登记通知的点击、按设置放好托盘、起定时任务。
+pub fn start(app: &AppHandle, state: Arc<AppState>) {
+    // 通知的点击要在发第一条通知之前就有人接着：在那之前发出去的通知，点了不会回报
+    let handle = app.clone();
+    let listening = app.notification().on_action(move |performed| {
+        if performed.action_id() == "tap" {
+            let state = handle.state::<Arc<AppState>>();
+            let mail = performed.notification().and_then(|notice| state.auto.mail_of(notice.id()));
+            show_main_window(&handle);
+            let _ = handle.emit(EVENT_MAIL_OPEN, OpenMail { mail });
+        }
+    });
+    if let Err(error) = listening {
+        eprintln!("登记通知的点击时出错：{error}");
+    }
+    match state.core.receive_settings() {
+        Ok(settings) => sync_tray(app, &settings),
+        Err(error) => eprintln!("读取收发设置时出错：{error}"),
+    }
+
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let launched = now_ms();
+        // 上一轮开始的时刻；启动后还没收过时为空
+        let mut last_round: Option<i64> = None;
+        let mut pause = FIRST_ROUND_DELAY;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {}
+                _ = state.auto.wake.notified() => {}
+            }
+            pause = TICK;
+            let forced = state.auto.forced.swap(false, Ordering::Relaxed);
+            let settings = match state.core.receive_settings() {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("读取收发设置时出错：{error}");
+                    continue;
+                }
+            };
+            let now = now_ms();
+            let due = settings.auto_receive && is_due(last_round, now, settings.auto_interval_minutes);
+            if !(forced || due) {
+                continue;
+            }
+            // 只提醒程序开着的这段时间里来的邮件：上一轮之后的，第一轮则是启动之后的
+            let since = last_round.unwrap_or(launched) - SLACK_MS;
+            match round(&app, &state, &settings, forced, since).await {
+                Round::Done => last_round = Some(now),
+                // 没有邮箱开着自动收取：不记时间，等有邮箱打开以后马上收第一轮
+                Round::Idle => {}
+                // 界面上正收着：等它结束，下一次醒来再试
+                Round::Busy => {
+                    if forced {
+                        state.auto.forced.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 到没到该收的时候。系统时间被往回拨过的话直接算到点，免得等上很久。
+fn is_due(last_round: Option<i64>, now: i64, interval_minutes: u32) -> bool {
+    match last_round {
+        None => true,
+        Some(at) => now < at || now - at >= i64::from(interval_minutes) * 60_000,
+    }
+}
+
+enum Round {
+    Done,
+    Idle,
+    Busy,
+}
+
+async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSettings, everyone: bool, since: i64) -> Round {
+    let targets = if everyone { state.core.list_accounts() } else { state.core.auto_receive_targets() };
+    let targets = match targets {
+        Ok(targets) if targets.is_empty() => return Round::Idle,
+        Ok(targets) => targets,
+        Err(error) => {
+            eprintln!("自动收取读取邮箱列表时出错：{error}");
+            return Round::Idle;
+        }
+    };
+    let before = match state.core.last_mail_id() {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("自动收取读取邮件编号时出错：{error}");
+            return Round::Idle;
+        }
+    };
+    // 只收新邮件：已读状态和服务器上的删除也顺带同步，和界面上点「收取」是一回事
+    if receive::claim(state, targets.len(), ReceiveMode::Sync, true).is_err() {
+        return Round::Busy;
+    }
+    let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
+    receive::run(app, state, targets, settings, ReceiveFolders::Incoming, ReceiveMode::Sync).await;
+    if settings.notify_new_mail {
+        notify(app, state, before, since, settings.notify_show_code);
+    }
+    Round::Done
+}
+
+fn notify(app: &AppHandle, state: &AppState, before: i64, since: i64, show_code: bool) {
+    let page = match state.core.new_mail(before, since, NOTICE_MAILS) {
+        Ok(page) => page,
+        Err(error) => {
+            eprintln!("自动收取查新邮件时出错：{error}");
+            return;
+        }
+    };
+    let Some(notice) = Notice::compose(&page, show_code) else { return };
+    let id = state.auto.remember(notice.mail);
+    if let Err(error) = app.notification().builder().id(id).title(notice.title).body(notice.body).show() {
+        eprintln!("发新邮件通知时出错：{error}");
+    }
+}
+
+/// 一条新邮件通知的文字。
+struct Notice {
+    title: String,
+    body: String,
+    /// 只有一封时，点通知直接打开它
+    mail: Option<serde_json::Value>,
+}
+
+impl Notice {
+    /// 没有新邮件时不发通知。一封时标题是发件人，正文是验证码、主题和收到它的邮箱；
+    /// 多封合成一条，列出最新的几封。
+    fn compose(page: &MailPage, show_code: bool) -> Option<Self> {
+        let code = |row: &MailRow| row.code.as_deref().filter(|_| show_code).map(|code| format!("验证码 {code}"));
+        let subject = |row: &MailRow| if row.subject.trim().is_empty() { "（无主题）".to_owned() } else { clip(&row.subject) };
+        match (page.total, page.items.as_slice()) {
+            (0, _) | (_, []) => None,
+            (1, [row]) => {
+                let mut lines: Vec<String> = code(row).into_iter().collect();
+                lines.push(subject(row));
+                lines.push(row.email.clone());
+                Some(Self { title: sender_name(&row.sender), body: lines.join("\n"), mail: serde_json::to_value(row).ok() })
+            }
+            (total, rows) => {
+                let mut lines: Vec<String> = rows
+                    .iter()
+                    .map(|row| {
+                        let what = code(row).map_or_else(|| subject(row), |code| format!("{code} · {}", subject(row)));
+                        format!("{}：{what}", sender_name(&row.sender))
+                    })
+                    .collect();
+                if total > rows.len() {
+                    lines.push(format!("还有 {} 封", total - rows.len()));
+                }
+                Some(Self { title: format!("收到 {total} 封新邮件"), body: lines.join("\n"), mail: None })
+            }
+        }
+    }
+}
+
+/// 发件人的称呼：有名字用名字，没有就用地址。缓存里的发件人是「名字 <地址>」或者只有地址。
+fn sender_name(sender: &str) -> String {
+    let sender = sender.trim();
+    let name = match sender.strip_suffix('>').and_then(|rest| rest.rsplit_once('<')) {
+        Some((name, address)) => {
+            let name = name.trim().trim_matches('"').trim();
+            if name.is_empty() { address.trim() } else { name }
+        }
+        None => sender,
+    };
+    if name.is_empty() { "新邮件".to_owned() } else { clip(name) }
+}
+
+fn clip(text: &str) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(NOTICE_TEXT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// 把主窗口叫出来：藏在托盘里、最小化了、被别的窗口挡住，都回到眼前。
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// 关主窗口时是不是改成藏起来。托盘没放成的话不藏：藏起来就再也找不回窗口了。
+pub fn keeps_in_tray(app: &AppHandle) -> bool {
+    app.tray_by_id(TRAY_ID).is_some()
+        && app.state::<Arc<AppState>>().core.receive_settings().is_ok_and(|settings| settings.keep_in_tray)
+}
+
+/// 收发设置改了以后调用：托盘跟着设置走，定时任务马上按新的间隔重新算。
+pub fn settings_changed(app: &AppHandle, state: &AppState, settings: &ReceiveSettings) {
+    sync_tray(app, settings);
+    state.auto.wake.notify_one();
+}
+
+/// 让托盘和设置一致：开了「留在托盘」就放上图标，关了就收起来。
+fn sync_tray(app: &AppHandle, settings: &ReceiveSettings) {
+    if let Err(error) = place_tray(app, settings) {
+        eprintln!("放置托盘图标时出错：{error}");
+    }
+}
+
+fn place_tray(app: &AppHandle, settings: &ReceiveSettings) -> tauri::Result<()> {
+    let existing = app.tray_by_id(TRAY_ID);
+    if !settings.keep_in_tray {
+        if let Some(tray) = existing {
+            tray.set_visible(false)?;
+        }
+        return Ok(());
+    }
+    let menu = Menu::with_items(
+        app,
+        &[
+            &MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?,
+            &MenuItem::with_id(app, "receive", "收取全部邮箱", true, None::<&str>)?,
+            &MenuItem::with_id(app, "toggle", if settings.auto_receive { "暂停自动收取" } else { "恢复自动收取" }, true, None::<&str>)?,
+            &MenuItem::with_id(app, "quit", "退出 FreeMail", true, None::<&str>)?,
+        ],
+    )?;
+    if let Some(tray) = existing {
+        tray.set_menu(Some(menu))?;
+        return tray.set_visible(true);
+    }
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("FreeMail")
+        .menu(&menu)
+        // macOS 的习惯是点图标出菜单；别的系统左键回到窗口，右键出菜单
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "receive" => {
+                let state = app.state::<Arc<AppState>>();
+                state.auto.forced.store(true, Ordering::Relaxed);
+                state.auto.wake.notify_one();
+            }
+            "toggle" => toggle_auto_receive(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event
+                && !cfg!(target_os = "macos")
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+/// 托盘菜单里的暂停或恢复：改的就是收发设置里的总开关，界面上看到的是同一个。
+fn toggle_auto_receive(app: &AppHandle) {
+    let state = app.state::<Arc<AppState>>();
+    let saved = state.core.receive_settings().and_then(|mut settings| {
+        settings.auto_receive = !settings.auto_receive;
+        state.core.save_receive_settings(settings)
+    });
+    match saved {
+        Ok(settings) => {
+            settings_changed(app, &state, &settings);
+            let _ = app.emit(EVENT_RECEIVE_SETTINGS_CHANGED, ());
+        }
+        Err(error) => eprintln!("切换自动收取时出错：{error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freemail_core::receive::FolderKind;
+
+    fn row(id: i64, sender: &str, subject: &str, code: Option<&str>) -> MailRow {
+        MailRow {
+            id,
+            account_id: 1,
+            email: "me@example.test".into(),
+            folder: "INBOX".into(),
+            kind: FolderKind::Inbox,
+            subject: subject.into(),
+            sender: sender.into(),
+            recipients: None,
+            received_at: 1,
+            seen: false,
+            code: code.map(String::from),
+            link: None,
+        }
+    }
+
+    fn text(page: &MailPage, show_code: bool) -> Option<(String, String, Option<i64>)> {
+        Notice::compose(page, show_code).map(|notice| (notice.title, notice.body, notice.mail.map(|mail| mail["id"].as_i64().unwrap())))
+    }
+
+    #[test]
+    fn 没有新邮件不发通知() {
+        assert!(text(&MailPage { total: 0, items: vec![] }, true).is_none());
+    }
+
+    #[test]
+    fn 一封新邮件的通知写出发件人验证码主题和邮箱() {
+        let page = MailPage { total: 1, items: vec![row(7, "Example 账号 <no-reply@example.test>", "你的登录验证码", Some("604815"))] };
+        assert_eq!(
+            text(&page, true).unwrap(),
+            ("Example 账号".into(), "验证码 604815\n你的登录验证码\nme@example.test".into(), Some(7))
+        );
+        // 设置里关掉以后通知里不出现验证码
+        assert_eq!(text(&page, false).unwrap().1, "你的登录验证码\nme@example.test");
+        let plain = MailPage { total: 1, items: vec![row(8, "news@example.test", "  ", None)] };
+        assert_eq!(text(&plain, true).unwrap(), ("news@example.test".into(), "（无主题）\nme@example.test".into(), Some(8)));
+    }
+
+    #[test]
+    fn 多封新邮件合成一条并说明还有几封() {
+        let page = MailPage {
+            total: 5,
+            items: vec![
+                row(3, "\"A\" <a@example.test>", "第一封", None),
+                row(2, "<b@example.test>", "登录", Some("123456")),
+                row(1, "", "第三封", None),
+            ],
+        };
+        let (title, body, mail) = text(&page, true).unwrap();
+        assert_eq!(title, "收到 5 封新邮件");
+        assert_eq!(body, "A：第一封\nb@example.test：验证码 123456 · 登录\n新邮件：第三封\n还有 2 封");
+        assert_eq!(mail, None, "好几封的通知点了只回到列表");
+        assert!(!text(&page, false).unwrap().1.contains("123456"));
+        // 正好列得完时不写还有几封
+        let two = MailPage { total: 2, items: vec![row(2, "a@example.test", "甲", None), row(1, "b@example.test", "乙", None)] };
+        assert_eq!(text(&two, true).unwrap().1, "a@example.test：甲\nb@example.test：乙");
+    }
+
+    #[test]
+    fn 超长的主题只取开头一段() {
+        let long = "长".repeat(500);
+        let page = MailPage { total: 1, items: vec![row(1, "a@example.test", &long, None)] };
+        let body = text(&page, true).unwrap().1;
+        assert_eq!(body.lines().next().unwrap().chars().count(), NOTICE_TEXT + 1);
+    }
+
+    #[test]
+    fn 到点的判断按墙上时钟算() {
+        let minute = 60_000;
+        assert!(is_due(None, 0, 5), "启动后第一轮马上收");
+        assert!(!is_due(Some(1_000), 1_000 + 5 * minute - 1, 5));
+        assert!(is_due(Some(1_000), 1_000 + 5 * minute, 5));
+        // 睡了一夜醒来：早就过了间隔
+        assert!(is_due(Some(1_000), 1_000 + 600 * minute, 5));
+        // 系统时间被往回拨了
+        assert!(is_due(Some(10 * minute), minute, 5));
+    }
+
+    #[test]
+    fn 通知对应的邮件只记最近的一批() {
+        let auto = AutoReceive::default();
+        let first = auto.remember(Some(serde_json::json!({ "id": 1 })));
+        let several = auto.remember(None);
+        assert_ne!(first, several);
+        assert_eq!(auto.mail_of(first).unwrap()["id"], 1);
+        assert!(auto.mail_of(several).is_none());
+        assert!(auto.mail_of(9_999).is_none());
+        for _ in 0..NOTICES_KEPT {
+            auto.remember(None);
+        }
+        assert!(auto.mail_of(first).is_none(), "太早的通知不再记着");
+    }
+}

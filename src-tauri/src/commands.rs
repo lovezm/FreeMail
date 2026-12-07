@@ -160,6 +160,19 @@ pub async fn account_set_note(
     Ok(count)
 }
 
+/// 给一批邮箱打开或关掉后台自动收取。
+#[tauri::command]
+pub async fn account_set_auto_receive(
+    app: AppHandle,
+    state: Shared<'_>,
+    ids: Vec<i64>,
+    on: bool,
+) -> CommandResult<usize> {
+    let count = state.core.set_accounts_auto_receive(&ids, on)?;
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(count)
+}
+
 /// 导出账号文本，交给界面复制到剪贴板。`ids` 为 null 表示全部。
 #[tauri::command]
 pub async fn account_export(

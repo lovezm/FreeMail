@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { create } from "zustand";
@@ -28,14 +28,30 @@ export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFold
   search: MailSearch; setSearch(change: Partial<MailSearch>): void;
   /** 清掉所有搜索与筛选条件。`cleared` 每清一次加一，搜索框据此把还没生效的字也清掉 */
   clearSearch(): void; cleared: number;
+  /** 每从通知跳进来一次加一。列表据此从第一页重新开始，不停在之前翻到的那一页 */
+  jumps: number;
   selected: { scope: string; row: MailRow } | null; select(scope: string, row: MailRow | null): void }>((set) => ({
   folder: "all", setFolder: (folder) => set({ folder, selected: null }),
   recipient: null, setRecipient: (recipient) => set({ recipient, selected: null }),
   // 搜索与筛选跟着列表走，换范围、换文件夹都保留；打开着的邮件不在结果里时由列表自己取消
   search: NO_SEARCH, setSearch: (change) => set((s) => ({ search: { ...s.search, ...change } })),
   cleared: 0, clearSearch: () => set((s) => ({ search: NO_SEARCH, cleared: s.cleared + 1 })),
+  jumps: 0,
   selected: null, select: (scope, row) => set({ selected: row ? { scope, row } : null }),
 }));
+
+/**
+ * 点了新邮件通知以后：回到全部邮件、去掉筛选，打开通知里的那封。通知里是好几封时 `mail` 为空，只回到列表。
+ * 列表要重新取：手里的旧结果还没有这封新邮件，拿它来对会把刚选中的邮件当成"已经不在了"而取消。
+ */
+export function openMailFromNotice(qc: QueryClient, mail: MailRow | null) {
+  useUi.getState().showAllInboxes();
+  const scope: MailScope = { kind: "all" };
+  useReader.setState((s) => ({ folder: "all", recipient: null, search: NO_SEARCH, cleared: s.cleared + 1, jumps: s.jumps + 1,
+    selected: mail ? { scope: JSON.stringify([scope, "all"]), row: mail } : null }));
+  void qc.resetQueries({ queryKey: ["mail-list"] });
+  void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
+}
 
 export function useJobStatus() {
   return useQuery({ queryKey: ["receive-status"], queryFn: api.receiveStatus,

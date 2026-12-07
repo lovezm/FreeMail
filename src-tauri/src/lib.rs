@@ -1,5 +1,6 @@
 //! FreeMail 桌面外壳。这里只做三件事：启动、把核心库的操作注册成命令、把进度推给界面。
 
+mod auto_receive;
 mod commands;
 mod mail_clipboard;
 mod translation;
@@ -19,6 +20,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let mut data_dir = app.path().app_data_dir()?;
             // 开发构建的数据单独存放，不和正式安装的数据混在一起
@@ -42,8 +44,20 @@ pub fn run() {
             // 升级前收下来的旧邮件还没识别过验证码，在后台补上
             receive::backfill_verifications(app.handle().clone(), state.clone());
             // 本地 API 服务：设置里开着就开始监听。端口被占用之类的问题只记在状态里，不影响启动
-            local_api::start(app.handle(), state);
+            local_api::start(app.handle(), state.clone());
+            // 后台自动收取、新邮件通知和托盘
+            auto_receive::start(app.handle(), state);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 设置里开了「留在托盘」时，关主窗口只是把它藏起来，程序接着在后台收取
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && auto_receive::keeps_in_tray(window.app_handle())
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             updates::check_app_update,
@@ -83,6 +97,7 @@ pub fn run() {
             commands::account_token_refresh,
             commands::account_set_group,
             commands::account_set_note,
+            commands::account_set_auto_receive,
             commands::account_export,
             commands::account_export_save,
             commands::group_list,
@@ -101,6 +116,13 @@ pub fn run() {
             commands::imap_test,
             commands::imap_add,
         ])
-        .run(tauri::generate_context!())
-        .expect("FreeMail 启动失败");
+        .build(tauri::generate_context!())
+        .expect("FreeMail 启动失败")
+        .run(|_app, _event| {
+            // macOS：窗口藏起来以后点 Dock 上的图标，把它叫回来
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = _event {
+                auto_receive::show_main_window(_app);
+            }
+        });
 }

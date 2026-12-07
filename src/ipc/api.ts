@@ -23,6 +23,7 @@ import type {
   MailFolder,
   MailPage,
   MailQuery,
+  MailRow,
   MailScope,
   MsLoginFinishedEvent,
   MsLoginStartOptions,
@@ -53,6 +54,12 @@ export interface ApiEvents {
   "probe://progress": ProbeProgressEvent;
   "probe://finished": ProbeFinishedEvent;
   "auth://ms-finished": MsLoginFinishedEvent;
+  /** 收取任务开始或结束了。后台自动收取起的任务界面事先不知道，靠它去读进度 */
+  "receive://changed": null;
+  /** 收发设置在界面之外被改了（托盘菜单里暂停或恢复自动收取） */
+  "receive://settings": null;
+  /** 点了新邮件通知。mail 是要打开的那封；通知里是好几封时为 null，只回到全部邮件 */
+  "mail://open": { mail: MailRow | null };
 }
 
 export interface Api {
@@ -114,6 +121,8 @@ export interface Api {
   accountSetGroup(ids: number[], groupId: number | null): Promise<void>;
   /** 仅修改备注，null 表示清空；任一账号不存在时整批不变。 */
   accountSetNote(ids: number[], note: string | null): Promise<number>;
+  /** 给一批邮箱打开或关掉后台自动收取；任一账号不存在时整批不变。 */
+  accountSetAutoReceive(ids: number[], on: boolean): Promise<number>;
   /** 导出账号文本，用于复制到剪贴板。ids 为 null 表示全部账号 */
   accountExport(ids: number[] | null): Promise<ExportText>;
   /** 仅复制显式选中的账号；结果不含明文。 */

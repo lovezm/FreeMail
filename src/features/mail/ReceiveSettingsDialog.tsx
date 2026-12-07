@@ -25,6 +25,7 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
   const [auto, setAuto] = useState<Pick<ReceiveSettings, "autoReceive" | "notifyNewMail" | "notifyShowCode" | "keepInTray">>(
     { autoReceive: true, notifyNewMail: true, notifyShowCode: true, keepInTray: false });
   const [every, setEvery] = useState("5");
+  const [historyDays, setHistoryDays] = useState(365);
   const watched = useAccounts().data?.filter((a) => a.autoReceive).length ?? 0;
   const qc = useQueryClient();
   const [loaded, setLoaded] = useState(false);
@@ -41,7 +42,7 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
       setConcurrency(String(s.concurrency)); setRoute(s.proxyPool ? "pool" : s.proxyUrl !== null ? "url" : "direct");
       setProxy(s.proxyUrl ?? ""); setSavedProxy(s.proxyUrl); setMarkRead(s.markReadOnOpen);
       setAuto({ autoReceive: s.autoReceive, notifyNewMail: s.notifyNewMail, notifyShowCode: s.notifyShowCode, keepInTray: s.keepInTray });
-      setEvery(String(s.autoIntervalMinutes)); setLoaded(true);
+      setEvery(String(s.autoIntervalMinutes)); setHistoryDays(s.historyDays); setLoaded(true);
     }).catch((e: unknown) => { if (live) setError(errorMessage(e)); });
     return () => { live = false; };
   }, [attempt]);
@@ -57,7 +58,7 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
       // 选了代理池时固定代理留着不删，改回"固定代理"还在。框是藏起来的，
       // 里面没填对就留原来存的那个，免得因为看不见的内容存不上
       const kept = route === "pool" ? (proxyLooksValid(proxy) ? proxy.trim() : savedProxy) : null;
-      await api.receiveSettingsSave({ concurrency: n, proxyUrl: enabled ? proxy.trim() : kept, proxyPool: route === "pool", markReadOnOpen: markRead, ...auto, autoIntervalMinutes: minutes });
+      await api.receiveSettingsSave({ concurrency: n, proxyUrl: enabled ? proxy.trim() : kept, proxyPool: route === "pool", markReadOnOpen: markRead, ...auto, autoIntervalMinutes: minutes, historyDays });
       void qc.invalidateQueries({ queryKey: RECEIVE_SETTINGS_KEY });
       // 默认走不走代理池变了，各代理"在用"的数字跟着变
       void qc.invalidateQueries({ queryKey: PROXIES_KEY });
@@ -75,6 +76,15 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
             <Label htmlFor="receive-threads">{t("mail.threads")}</Label>
             <Input id="receive-threads" type="number" min="1" max="128" required step="1" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} />
             <p className="text-xs text-muted-foreground">{t("mail.threadsHint")}</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="receive-history">{t("mail.history")}</Label>
+            <select id="receive-history" value={historyDays} onChange={(e) => setHistoryDays(Number(e.target.value))}
+              className="h-9 w-full rounded-md border bg-background px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+              {(HISTORY_CHOICES.includes(historyDays) ? HISTORY_CHOICES : [...HISTORY_CHOICES, historyDays]).map((days) =>
+                <option key={days} value={days}>{HISTORY_CHOICES.includes(days) ? t(`mail.historyChoice.${days}`) : t("mail.historyDays", { count: days })}</option>)}
+            </select>
+            <p className="text-xs leading-relaxed text-muted-foreground">{t("mail.historyHint")}</p>
           </div>
           <div role="radiogroup" aria-label={t("mail.proxyDefault")} className="grid gap-2 border-t pt-4">
             <div className="flex items-start justify-between gap-3">
@@ -133,6 +143,9 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     </DialogContent>
   </Dialog>;
 }
+
+/** 只收最近多少天的几个选项，0 是不限 */
+const HISTORY_CHOICES = [30, 90, 180, 365, 730, 0];
 
 /** 和核心库的核对大致一样：http、socks5、socks5h，有主机，用户名和密码要么都有要么都没有。 */
 function proxyLooksValid(raw: string): boolean {

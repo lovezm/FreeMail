@@ -9,7 +9,7 @@ type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void
 /** `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。 */
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => [], emit: Emit = () => {}): Pick<Api,
   "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
-  let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false };
+  let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
   // 地址栏带 ?oldCache=1 时模拟"升级前的旧缓存"：每个账号第一次收下来的邮件没有收件人，再收取一次才补上
@@ -57,6 +57,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     receiveSettings: async () => ({ ...settings }),
     receiveSettingsSave: async (s) => {
       if (!Number.isInteger(s.autoIntervalMinutes) || s.autoIntervalMinutes < 1 || s.autoIntervalMinutes > 1440) throw new Error("自动收取的间隔必须在 1 分钟到 24 小时之间");
+      if (!Number.isInteger(s.historyDays) || s.historyDays < 0 || s.historyDays > 36500) throw new Error("只收最近多少天的邮件：请填 0（不限）到 36500 之间");
       settings = { ...s }; return { ...s };
     },
     receiveStatus: async () => job ? structuredClone(job) : null,

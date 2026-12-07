@@ -1,7 +1,6 @@
 //! 增量同步：服务器端是一个可以在测试里随时改动的收件箱，走真实的环回字节流。
 use super::*;
 use crate::receive::{LocalState, SyncPlan, plan_sync};
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -13,6 +12,8 @@ struct Mailbox {
     omitted: Option<u32>,
     /// 上面那封邮件是否真的已被别的客户端删除
     omitted_is_gone: bool,
+    /// `UID SEARCH SINCE` 的回答：（要求的日期，落在那天以后的邮件编号）
+    recent: Option<(&'static str, Vec<u32>)>,
 }
 
 fn mailbox(validity: u32, mails: &[(u32, bool)]) -> Arc<Mutex<Mailbox>> {
@@ -37,6 +38,11 @@ fn serve(state: Arc<Mutex<Mailbox>>) -> impl FnMut(&str) -> Option<String> + Sen
             out += "* LIST () \"/\" INBOX\r\n";
         } else if cmd == r#"EXAMINE "INBOX""# {
             out += &format!("* OK [UIDVALIDITY {}] valid\r\n", state.validity);
+        } else if let Some(date) = cmd.strip_prefix("UID SEARCH SINCE ") {
+            let (expected, recent) = state.recent.as_ref().expect("没设日期范围却按日期查了");
+            assert_eq!(date, *expected);
+            let ids: Vec<String> = recent.iter().map(u32::to_string).collect();
+            out += &format!("* SEARCH {}\r\n", ids.join(" "));
         } else if cmd == "UID SEARCH ALL" {
             let ids: Vec<String> = state.mails.keys().map(u32::to_string).collect();
             out += &format!("* SEARCH {}\r\n", ids.join(" "));
@@ -103,6 +109,11 @@ fn cached(id: i64, remote_id: &str, seen: bool) -> LocalState {
 
 /// 对着假服务器做一次增量同步，用给定的本地缓存来对账。
 async fn run_sync(state: &Arc<Mutex<Mailbox>>, cache: &[LocalState]) -> Outcome {
+    run_sync_since(state, cache, None).await
+}
+
+/// 和服务层的对账一样：早于日期范围的邮件本地没有就不下载。
+async fn run_sync_since(state: &Arc<Mutex<Mailbox>>, cache: &[LocalState], since: Option<i64>) -> Outcome {
     let (ep, auth, server) = fixture(serve(state.clone())).await;
     let mut plans = Vec::new();
     let mut fetched = Vec::new();
@@ -110,9 +121,10 @@ async fn run_sync(state: &Arc<Mutex<Mailbox>>, cache: &[LocalState]) -> Outcome 
         &ep,
         &auth,
         ReceiveFolders::Incoming,
+        since,
         |listing| {
             assert_eq!((listing.folder.as_str(), listing.kind), ("INBOX", FolderKind::Inbox));
-            let plan = plan_sync(&listing.mails, cache, &HashSet::new());
+            let plan = plan_sync(&listing.mails, cache, &listing.older);
             let wanted = plan.fetch.clone();
             plans.push(plan);
             Ok(wanted)
@@ -256,6 +268,7 @@ async fn 只下载属于当前编号空间的标识() {
         &ep,
         &auth,
         ReceiveFolders::Incoming,
+        None,
         // 调用方给了过期的、乱写的和重复的标识
         |_| Ok(vec!["imap:999:1".into(), "乱写".into(), "imap:7:2".into(), "imap:7:2".into()]),
         |mails| {
@@ -280,6 +293,7 @@ async fn 调用方对账出错时整次同步失败且不下载() {
         &ep,
         &auth,
         ReceiveFolders::Incoming,
+        None,
         |_| Err(Error::NotFound),
         |_| panic!("不应保存"),
     )
@@ -293,7 +307,7 @@ async fn 全量收取不发清单命令() {
     let state = mailbox(7, &[(1, false), (2, true)]);
     let (ep, auth, server) = fixture(serve(state.clone())).await;
     let mut count = 0;
-    fetch(&ep, &auth, ReceiveFolders::Incoming, |mails| {
+    fetch(&ep, &auth, ReceiveFolders::Incoming, None, |mails| {
         count += mails.len();
         Ok(())
     })
@@ -301,4 +315,40 @@ async fn 全量收取不发清单命令() {
     .unwrap();
     assert_eq!(count, 2);
     assert!(server.await.unwrap().iter().all(|c| !c.ends_with("(UID FLAGS)")));
+}
+
+/// 2025-06-01 08:00 UTC
+const SINCE: i64 = 1_748_764_800_000;
+
+#[tokio::test]
+async fn 限了日期的全量只按日期查编号() {
+    let state = mailbox(7, &[(1, false), (2, true), (3, false)]);
+    state.lock().unwrap().recent = Some(("1-Jun-2025", vec![2, 3]));
+    let (ep, auth, server) = fixture(serve(state.clone())).await;
+    let mut fetched = Vec::new();
+    fetch(&ep, &auth, ReceiveFolders::Incoming, Some(SINCE), |mails| {
+        fetched.extend(mails.iter().map(|m| m.remote_id.clone()));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(fetched, ["imap:7:2", "imap:7:3"]);
+    let commands = server.await.unwrap();
+    assert!(!commands.contains(&"UID SEARCH ALL".to_string()), "{commands:?}");
+}
+
+#[tokio::test]
+async fn 限了日期的增量清单照旧完整但不下载更早的新邮件() {
+    // 1、2 早于范围：1 本地已经有，2 本地没有；3、4 在范围里，3 本地已有
+    let state = mailbox(7, &[(1, true), (2, false), (3, false), (4, false)]);
+    state.lock().unwrap().recent = Some(("1-Jun-2025", vec![3, 4]));
+    let cache = [cached(10, "imap:7:1", false), cached(11, "imap:7:3", false)];
+    let out = run_sync_since(&state, &cache, Some(SINCE)).await;
+    out.result.as_ref().unwrap();
+    // 只下载范围里本地没有的 4
+    assert_eq!(out.fetched, vec![("imap:7:4".into(), false)]);
+    // 本地已有的旧邮件照常对账：没被当成服务器上删了，已读状态跟着服务器改
+    assert_eq!(out.plans[0].remove, Vec::<i64>::new());
+    assert_eq!(out.plans[0].seen, vec![(10, true)]);
+    assert!(out.commands.contains(&"UID FETCH 1:4 (UID FLAGS)".to_string()), "{:?}", out.commands);
 }

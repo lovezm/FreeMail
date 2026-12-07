@@ -173,29 +173,40 @@ fn list_command(caps: &async_imap::types::Capabilities) -> &'static str {
     }
 }
 
-/// 全量：把范围内每个文件夹的邮件全部下载一遍。
+/// 全量：把范围内每个文件夹的邮件全部下载一遍；给了 `since`（毫秒）就只下载那天以后的。
 /// 常规收信只同步收件箱与垃圾箱；已发送是独立的一次获取。
 pub async fn fetch(
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
     scope: ReceiveFolders,
+    since: Option<i64>,
     save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<()> {
-    walk(endpoint, auth, scope, None, save).await.map(|_| ())
+    walk(endpoint, auth, scope, since, None, save).await.map(|_| ())
 }
 
 /// 增量：每个文件夹先取一份不含正文的清单交给 `choose`，只下载它点名的邮件。
 ///
-/// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。
+/// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。给了 `since` 时，
+/// 清单里会标出那天以前的邮件（`older`）。
 /// 返回值是这次在服务器上看到的文件夹名，调用方据此清掉已经不存在的文件夹的缓存。
 pub(crate) async fn sync(
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
     scope: ReceiveFolders,
+    since: Option<i64>,
     mut choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
     save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<Vec<String>> {
-    walk(endpoint, auth, scope, Some(&mut choose), save).await
+    walk(endpoint, auth, scope, since, Some(&mut choose), save).await
+}
+
+/// `SEARCH SINCE` 用的日期：服务器按天比（不看时分），所以取那一刻所在的那天，宁多勿少。
+fn search_date(since_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(since_ms)
+        .unwrap_or_default()
+        .format("%-d-%b-%Y")
+        .to_string()
 }
 
 type Chooser<'a> = &'a mut (dyn FnMut(&FolderListing) -> Result<Vec<String>> + Send);
@@ -259,6 +270,7 @@ async fn walk(
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
     scope: ReceiveFolders,
+    since: Option<i64>,
     mut choose: Option<Chooser<'_>>,
     mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<Vec<String>> {
@@ -325,13 +337,33 @@ async fn walk(
         let validity = validity
             .filter(|v| *v != 0)
             .ok_or_else(|| Error::Protocol(format!("文件夹「{folder}」缺少有效的 UIDVALIDITY")))?;
-        let mut ids = search(&mut session, "ALL").await?;
+        let recent = match since {
+            Some(since) => Some(search(&mut session, &format!("SINCE {}", search_date(since))).await?),
+            None => None,
+        };
+        let mut ids = match (&choose, &recent) {
+            // 全量又限了日期：只要那天以后的
+            (None, Some(recent)) => recent.clone(),
+            _ => search(&mut session, "ALL").await?,
+        };
         if let Some(choose) = choose.as_mut() {
+            // 增量的清单还是要全部：本地已有的更早的邮件也要知道它在服务器上还在不在、读没读
             let mails = listing(&mut session, validity, &ids).await?;
+            let older = match &recent {
+                Some(recent) => {
+                    let recent: BTreeSet<u32> = recent.iter().copied().collect();
+                    ids.iter()
+                        .filter(|uid| !recent.contains(uid))
+                        .map(|uid| format!("imap:{validity}:{uid}"))
+                        .collect()
+                }
+                None => Default::default(),
+            };
             let wanted = choose(&FolderListing {
                 folder: folder.clone(),
                 kind,
                 mails,
+                older,
             })?;
             // 只接受属于当前文件夹当前编号空间的标识。保持调用方给的先后顺序
             // （新邮件排在要补齐的旧缓存前面），只去掉重复项。

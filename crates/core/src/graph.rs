@@ -18,8 +18,8 @@ use crate::{
 const BASE: &str = "https://graph.microsoft.com/v1.0/";
 const SELECT: &str =
     "?$top=8&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body";
-/// 增量同步的轻量清单：只要标识和已读状态，一页取到接口允许的上限（1000）。
-const LISTING: &str = "?$top=1000&$select=id,isRead";
+/// 增量同步的轻量清单：只要标识、已读状态和收到的时间，一页取到接口允许的上限（1000）。
+const LISTING: &str = "?$top=1000&$select=id,isRead,receivedDateTime";
 /// 取单封邮件时要的字段，与全量收取一致。
 const ONE: &str = "$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body";
 const MAX_RETRIES: usize = 3;
@@ -218,16 +218,35 @@ struct StatePage {
 struct State {
     id: String,
     is_read: bool,
+    received_date_time: Option<String>,
+}
+
+/// 只收 `since`（毫秒）以后的邮件时附在地址后面的条件。
+fn since_filter(since: Option<i64>) -> String {
+    since
+        .and_then(DateTime::from_timestamp_millis)
+        .map(|since| format!("&$filter=receivedDateTime%20ge%20{}", since.format("%Y-%m-%dT%H:%M:%SZ")))
+        .unwrap_or_default()
+}
+
+/// 清单里这封邮件是不是早于 `since`。看不出时间的当成在范围里，宁可多下载一封。
+fn is_older(received: Option<&str>, since: Option<i64>) -> bool {
+    match (received.and_then(|text| DateTime::parse_from_rfc3339(text).ok()), since) {
+        (Some(received), Some(since)) => received.timestamp_millis() < since,
+        _ => false,
+    }
 }
 
 /// 增量：每个文件夹先取一份只含标识和已读状态的清单交给 `choose`，只下载它点名的邮件。
 ///
-/// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。
+/// `choose` 收到的是这个文件夹的完整清单，返回要下载正文的邮件标识。给了 `since` 时，
+/// 清单里会标出那以前的邮件（`older`）。
 /// 返回值是这次处理过的文件夹名。
 pub(crate) async fn sync<F>(
     http: &dyn HttpClient,
     token: impl Fn() -> F + Send,
     folders: ReceiveFolders,
+    since: Option<i64>,
     mut choose: impl FnMut(&FolderListing) -> Result<Vec<String>> + Send,
     mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<Vec<String>>
@@ -237,6 +256,7 @@ where
     let mut present = Vec::new();
     for (well_known, label, kind) in folder_table(folders) {
         let mut mails = Vec::new();
+        let mut older = HashSet::new();
         let mut next = Some(format!(
             "{BASE}me/mailFolders/{well_known}/messages{LISTING}"
         ));
@@ -250,6 +270,9 @@ where
                 if state.id.is_empty() {
                     return Err(Error::Protocol("Graph 未返回有效邮件标识".into()));
                 }
+                if is_older(state.received_date_time.as_deref(), since) {
+                    older.insert(state.id.clone());
+                }
                 mails.push(RemoteState {
                     remote_id: state.id,
                     seen: state.is_read,
@@ -262,6 +285,7 @@ where
             folder: (*label).to_owned(),
             kind: *kind,
             mails,
+            older,
         })?;
         present.push((*label).to_owned());
 
@@ -291,16 +315,19 @@ pub async fn fetch(
         http,
         || std::future::ready(Ok(access_token.to_owned())),
         folders,
+        None,
         save,
     )
     .await
 }
 
 /// 每页从令牌管理器获取有效令牌，支持耗时超过令牌有效期的大邮箱。
+/// 给了 `since`（毫秒）就只取那以后收到的邮件。
 pub async fn fetch_refreshing<F>(
     http: &dyn HttpClient,
     token: impl Fn() -> F + Send,
     folders: ReceiveFolders,
+    since: Option<i64>,
     mut save: impl FnMut(&[FetchedMail]) -> Result<()> + Send,
 ) -> Result<()>
 where
@@ -308,7 +335,8 @@ where
 {
     for (well_known, label, kind) in folder_table(folders) {
         let mut next = Some(format!(
-            "{BASE}me/mailFolders/{well_known}/messages{SELECT}"
+            "{BASE}me/mailFolders/{well_known}/messages{SELECT}{}",
+            since_filter(since)
         ));
         let mut visited = HashSet::new();
         while let Some(raw) = next {
@@ -565,6 +593,7 @@ mod tests {
             &http,
             || std::future::ready(Ok(count.fetch_add(1, Ordering::SeqCst).to_string())),
             ReceiveFolders::Incoming,
+            None,
             |page| {
                 assert_eq!(page.len(), 1);
                 rows.extend_from_slice(page);
@@ -854,6 +883,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 只收最近的邮件时全量带上日期条件增量标出更早的() {
+        let since = DateTime::parse_from_rfc3339("2025-06-01T00:00:00Z").unwrap().timestamp_millis();
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = urls.clone();
+        let http = FakeHttp::new(move |call| {
+            log.lock().unwrap().push(call.url.clone());
+            if call.url.contains("/inbox/") && call.url.contains("$select=id,isRead,receivedDateTime") {
+                json(200, &value!({"value":[
+                    {"id":"old","isRead":true,"receivedDateTime":"2025-05-31T23:59:59Z"},
+                    {"id":"new","isRead":false,"receivedDateTime":"2025-06-01T00:00:00Z"},
+                    {"id":"undated","isRead":false}
+                ]}).to_string())
+            } else {
+                json(200, r#"{"value":[]}"#)
+            }
+        });
+        let token = || std::future::ready(Ok("t".to_string()));
+        fetch_refreshing(&http, token, ReceiveFolders::Incoming, Some(since), |_| Ok(())).await.unwrap();
+        let mut older = None;
+        sync(
+            &http,
+            token,
+            ReceiveFolders::Incoming,
+            Some(since),
+            |listing| {
+                if listing.kind == FolderKind::Inbox {
+                    older = Some(listing.older.clone());
+                    // 清单本身还是完整的：本地已有的旧邮件要靠它对账
+                    assert_eq!(listing.mails.len(), 3);
+                }
+                Ok(vec![])
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        // 看不出时间的当成在范围里
+        assert_eq!(older.unwrap(), HashSet::from(["old".to_string()]));
+        let urls = urls.lock().unwrap();
+        let full: Vec<&String> = urls.iter().filter(|url| url.contains("$select=id,subject")).collect();
+        assert_eq!(full.len(), 2, "{urls:?}");
+        assert!(
+            full.iter().all(|url| url.ends_with("&$filter=receivedDateTime%20ge%202025-06-01T00:00:00Z")),
+            "{urls:?}"
+        );
+        assert!(!urls.iter().any(|url| url.contains("isRead,receivedDateTime") && url.contains("$filter")), "增量的清单不加条件");
+    }
+
+    #[tokio::test]
     async fn 增量清单翻页且只为点名的邮件逐封请求() {
         let next = format!("{BASE}me/mailFolders/inbox/messages?$skiptoken=p2");
         let http = FakeHttp::new(move |call| {
@@ -876,6 +954,7 @@ mod tests {
             &http,
             || std::future::ready(Ok(count.fetch_add(1, Ordering::SeqCst).to_string())),
             ReceiveFolders::Incoming,
+            None,
             |listing| {
                 listings.push(listing.clone());
                 // 只有收件箱里的 3 号是本地没有的
@@ -900,6 +979,7 @@ mod tests {
                     RemoteState { remote_id: "2".into(), seen: false },
                     RemoteState { remote_id: "3".into(), seen: false },
                 ],
+                older: HashSet::new(),
             }
         );
         assert!(listings[1].mails.is_empty());
@@ -909,7 +989,7 @@ mod tests {
 
         let calls = http.calls();
         // 清单请求一页取到上限，而且不要正文
-        assert!(calls[0].url.ends_with("/inbox/messages?$top=1000&$select=id,isRead"), "{}", calls[0].url);
+        assert!(calls[0].url.ends_with("/inbox/messages?$top=1000&$select=id,isRead,receivedDateTime"), "{}", calls[0].url);
         // 两页清单、一封正文、一页垃圾箱清单：共 4 次，每次都重新取令牌
         assert_eq!(calls.len(), 4);
         assert_eq!(
@@ -942,6 +1022,7 @@ mod tests {
             &http,
             || std::future::ready(Ok("t".to_string())),
             ReceiveFolders::Sent,
+            None,
             |listing| Ok(listing.mails.iter().map(|m| m.remote_id.clone()).collect()),
             |page| {
                 saved.extend(page.iter().map(|m| m.remote_id.clone()));
@@ -968,6 +1049,7 @@ mod tests {
             &http,
             || std::future::ready(Ok("t".to_string())),
             ReceiveFolders::Sent,
+            None,
             |_| panic!("清单不完整，不应对账"),
             |_| panic!("不应保存"),
         )

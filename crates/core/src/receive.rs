@@ -30,6 +30,10 @@ pub struct ReceiveSettings {
     /// 关掉主窗口后留在托盘里继续收取，不退出程序
     #[serde(default)]
     pub keep_in_tray: bool,
+    /// 只收最近多少天的邮件，0 是不限。邮件多的邮箱第一次收取不用从头下载几万封。
+    /// 已经收下来的更早的邮件留着不动。旧版保存的设置里没有这一项，缺省一年
+    #[serde(default = "history_days")]
+    pub history_days: u32,
 }
 
 /// 邮箱和它的分组都没有单独设置时走哪条路。
@@ -61,6 +65,20 @@ fn auto_interval() -> u32 {
     5
 }
 
+fn history_days() -> u32 {
+    365
+}
+
+/// 只收最近多少天：最多一百年，0 是不限。
+pub const HISTORY_DAYS_MAX: u32 = 36_500;
+
+impl ReceiveSettings {
+    /// 这一轮只收这个时间（毫秒）以后的邮件；不限时是 `None`。
+    pub(crate) fn since(&self, now_ms: i64) -> Option<i64> {
+        (self.history_days > 0).then(|| now_ms - i64::from(self.history_days) * 86_400_000)
+    }
+}
+
 impl Default for ReceiveSettings {
     fn default() -> Self {
         Self {
@@ -73,6 +91,7 @@ impl Default for ReceiveSettings {
             notify_new_mail: true,
             notify_show_code: true,
             keep_in_tray: false,
+            history_days: history_days(),
         }
     }
 }
@@ -361,6 +380,8 @@ pub(crate) struct FolderListing {
     pub folder: String,
     pub kind: FolderKind,
     pub mails: Vec<RemoteState>,
+    /// 清单里早于"只收最近多少天"的邮件。本地没有的不下载；本地已经有的照常对账
+    pub older: HashSet<String>,
 }
 
 /// 本地缓存里一封邮件的状态。
@@ -642,6 +663,10 @@ mod tests {
         let off: ReceiveSettings =
             serde_json::from_str(r#"{"concurrency":8,"proxyUrl":null,"markReadOnOpen":false}"#).unwrap();
         assert!(!off.mark_read_on_open);
+        // 只收最近多少天：旧版没有这一项，缺省一年；0 是不限
+        assert_eq!(old.history_days, 365);
+        assert_eq!(old.since(400 * 86_400_000), Some(35 * 86_400_000));
+        assert_eq!(ReceiveSettings { history_days: 0, ..old }.since(1), None);
         // 接口不传收取方式时沿用全量
         assert_eq!(ReceiveMode::default(), ReceiveMode::Full);
         assert_eq!(serde_json::to_string(&ReceiveMode::Sync).unwrap(), r#""sync""#);

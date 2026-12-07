@@ -273,6 +273,8 @@ impl Core {
             getrandom::fill(&mut nonce)
                 .map_err(|_| Error::Protocol("生成本次同步标识失败".into()))?;
             let round = format!("{:032x}", u128::from_be_bytes(nonce));
+            // 只收最近多少天：全量只下载这以后的，增量不下载这以前、本地还没有的
+            let since = self.receive_settings()?.since(crate::model::now_ms());
             let route = self.receive_route(&account).await?;
             let source = route.source(&account);
             // 先把本机改过、还没写回的已读状态补上，这样接下来看到的服务器状态就是改过之后的。
@@ -290,11 +292,11 @@ impl Core {
                 ReceiveRoute::Imap(ep, auth, resource) => (
                     resource,
                     match mode {
-                        ReceiveMode::Full => crate::imap::receive::fetch(&ep, &auth, folders, &mut save)
+                        ReceiveMode::Full => crate::imap::receive::fetch(&ep, &auth, folders, since, &mut save)
                             .await
                             .map(|()| None),
                         ReceiveMode::Sync => {
-                            crate::imap::receive::sync(&ep, &auth, folders, reconcile, &mut save)
+                            crate::imap::receive::sync(&ep, &auth, folders, since, reconcile, &mut save)
                                 .await
                                 .map(Some)
                         }
@@ -313,11 +315,11 @@ impl Core {
                     (
                         Some(Resource::Graph),
                         if incremental {
-                            crate::graph::sync(self.http.as_ref(), token, folders, reconcile, &mut save)
+                            crate::graph::sync(self.http.as_ref(), token, folders, since, reconcile, &mut save)
                                 .await
                                 .map(Some)
                         } else {
-                            crate::graph::fetch_refreshing(self.http.as_ref(), token, folders, &mut save)
+                            crate::graph::fetch_refreshing(self.http.as_ref(), token, folders, since, &mut save)
                                 .await
                                 .map(|()| None)
                         },
@@ -331,7 +333,7 @@ impl Core {
             }
             match result? {
                 // 全量：成功遍历了每个文件夹，按批次号清掉这一轮没再出现的旧邮件
-                None => self.store.finish_mail_round(&account, &round, folders),
+                None => self.store.finish_mail_round(&account, &round, folders, since),
                 // 增量：每个文件夹已经各自对过账，这里只清掉服务器上已经没有的文件夹
                 Some(present) => self
                     .store
@@ -349,8 +351,10 @@ impl Core {
         listing: &FolderListing,
     ) -> Result<Vec<String>> {
         let local = self.store.mail_states(account.id, source, &listing.folder)?;
-        let hidden = self.store.hidden_mail(account.id, source, &listing.folder)?;
-        let plan = plan_sync(&listing.mails, &local, &hidden);
+        // 早于"只收最近多少天"的邮件和仅从本机删除过的一样：本地没有就不下载
+        let mut skip = self.store.hidden_mail(account.id, source, &listing.folder)?;
+        skip.extend(listing.older.iter().cloned());
+        let plan = plan_sync(&listing.mails, &local, &skip);
         self.store.apply_sync(account, &plan)?;
         Ok(plan.fetch)
     }

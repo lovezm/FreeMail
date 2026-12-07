@@ -13,6 +13,8 @@ struct Server {
     inbox: BTreeMap<String, bool>,
     /// 修改已读状态的请求一律用这个状态码应答
     patch_status: u16,
+    /// 清单里标成很多年前收到的邮件
+    ancient: std::collections::BTreeSet<String>,
 }
 
 type Shared = Arc<Mutex<Server>>;
@@ -58,7 +60,14 @@ fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
     }
     let items: Vec<serde_json::Value> = if rest.contains("$top=1000") {
         // 增量同步的轻量清单
-        server.inbox.iter().map(|(id, read)| serde_json::json!({"id": id, "isRead": read})).collect()
+        server
+            .inbox
+            .iter()
+            .map(|(id, read)| match server.ancient.contains(id) {
+                true => serde_json::json!({"id": id, "isRead": read, "receivedDateTime": "2001-01-01T00:00:00Z"}),
+                false => serde_json::json!({"id": id, "isRead": read}),
+            })
+            .collect()
     } else {
         server.inbox.iter().map(|(id, read)| message(id, *read)).collect()
     };
@@ -85,6 +94,7 @@ impl Fixture {
         let server = Arc::new(Mutex::new(Server {
             inbox: mails.iter().map(|(id, read)| (id.to_string(), *read)).collect(),
             patch_status: 200,
+            ancient: Default::default(),
         }));
         let handler = server.clone();
         let http = Arc::new(FakeHttp::new(move |call| answer(&handler, call)));
@@ -167,7 +177,7 @@ async fn 增量只下载新邮件并同步已读与删除() -> Result<()> {
     let urls: Vec<&str> = calls.iter().map(|c| c.url.as_str()).collect();
     // 收件箱清单、m3 的正文、垃圾箱清单：没有任何整页带正文的请求
     assert_eq!(urls.len(), 3, "{urls:?}");
-    assert!(urls[0].ends_with("/inbox/messages?$top=1000&$select=id,isRead"));
+    assert!(urls[0].ends_with("/inbox/messages?$top=1000&$select=id,isRead,receivedDateTime"));
     assert!(urls[1].contains("/inbox/messages/m3?"));
     assert!(urls[2].contains("/junkemail/messages?$top=1000"));
     Ok(())
@@ -395,5 +405,29 @@ async fn 多个账号的邮件分别写回各自的服务器() -> Result<()> {
     let outcome = f.core.set_mail_seen(&all, true).await?;
     assert_eq!(outcome, SeenOutcome { synced: 2, pending: 0, errors: vec![] });
     assert_eq!(f.patches().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn 增量不下载范围以前的新邮件但本地已有的旧邮件照常对账() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    f.receive(ReceiveMode::Sync).await?;
+    {
+        let mut server = f.server.lock().unwrap();
+        // m1 本地已有、m2 本地没有，两封都是很多年前的；m3 是新邮件
+        server.ancient.extend(["m1".to_string(), "m2".to_string()]);
+        server.inbox.insert("m1".into(), true);
+        server.inbox.insert("m2".into(), false);
+        server.inbox.insert("m3".into(), false);
+    }
+    f.receive(ReceiveMode::Sync).await?;
+    // m2 没下载；m1 没被当成服务器上删了，已读状态跟着服务器改
+    assert_eq!(f.cache(), [("m1".to_string(), true), ("m3".to_string(), false)]);
+
+    // 改成不限以后，下一次增量把 m2 补上
+    let settings = f.core.receive_settings()?;
+    f.core.save_receive_settings(ReceiveSettings { history_days: 0, ..settings })?;
+    f.receive(ReceiveMode::Sync).await?;
+    assert_eq!(f.cache().len(), 3);
     Ok(())
 }

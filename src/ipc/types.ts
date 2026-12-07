@@ -410,6 +410,8 @@ export interface ReceiveSettings {
   notifyShowCode: boolean;
   /** 关掉主窗口后留在托盘里继续收取 */
   keepInTray: boolean;
+  /** 只收最近多少天的邮件，0 是不限。已经收下来的更早的邮件不动 */
+  historyDays: number;
 }
 /** token：要求令牌；none：不验证，能连上端口的都能读 */
 export type LocalApiAuth = "token" | "none";

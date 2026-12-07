@@ -145,6 +145,9 @@ impl Store {
         if !crate::receive::AUTO_INTERVAL_MINUTES.contains(&settings.auto_interval_minutes) {
             return Err(Error::Invalid("自动收取的间隔必须在 1 分钟到 24 小时之间".into()));
         }
+        if settings.history_days > crate::receive::HISTORY_DAYS_MAX {
+            return Err(Error::Invalid("只收最近多少天的邮件：请填 0（不限）到 36500 之间".into()));
+        }
         if let Some(proxy) = &settings.proxy_url {
             let url = proxy.trim();
             if url.is_empty() {
@@ -350,18 +353,25 @@ impl Store {
     }
 
     // 只有成功遍历本次指定的每个远端文件夹后才对账；限流、断线或退出均保留未遍历的旧邮件。
+    /// 全量收取结束：这一轮没再出现的旧邮件说明服务器上已经没有了，删掉。
+    ///
+    /// 只收了 `since` 以后的邮件时，更早的那些这一轮本来就不会出现，留着不动。
+    /// 服务器按天、按它自己的时区比日期，所以边界上多留两天，宁可留着也不误删。
     pub(crate) fn finish_mail_round(
         &self,
         account: &Account,
         round: &str,
         folders: ReceiveFolders,
+        since: Option<i64>,
     ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         check_owner(&tx, account)?;
+        let keep_before = since.map(|since| since + 2 * 86_400_000);
         tx.execute(
-            "DELETE FROM received_mail WHERE account_id=?1 AND round<>?2 AND (kind='sent')=?3",
-            params![account.id, round, folders == ReceiveFolders::Sent],
+            "DELETE FROM received_mail WHERE account_id=?1 AND round<>?2 AND (kind='sent')=?3
+               AND (?4 IS NULL OR received_at >= ?4)",
+            params![account.id, round, folders == ReceiveFolders::Sent, keep_before],
         )?;
         tx.commit()?;
         Ok(())
@@ -889,6 +899,29 @@ mod tests {
         }
     }
     #[test]
+    fn 限了日期的全量收尾只删范围里没再出现的() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "window@example.test");
+        let day = 86_400_000;
+        let since = 100 * day;
+        db.save_mail_page(&a, "r1", "fixture", &[
+            message(FolderKind::Inbox, "long-ago", 10 * day),
+            // 边界上两天之内的也留着：服务器按天、按自己的时区比日期
+            message(FolderKind::Inbox, "edge", since + day),
+            message(FolderKind::Inbox, "gone", since + 5 * day),
+            message(FolderKind::Inbox, "kept", since + 6 * day),
+        ])?;
+        db.save_mail_page(&a, "r2", "fixture", &[message(FolderKind::Inbox, "kept", since + 6 * day)])?;
+        db.finish_mail_round(&a, "r2", ReceiveFolders::Incoming, Some(since))?;
+        let scope = MailScope::Accounts { ids: vec![a.id] };
+        let mut left: Vec<String> =
+            db.mail_list(&scope, FolderView::All, 0, 50)?.items.into_iter().map(|m| m.subject).collect();
+        left.sort();
+        assert_eq!(left, ["edge", "kept", "long-ago"]);
+        Ok(())
+    }
+
+    #[test]
     fn 删除后新账号编号不复用且旧作业不能留下邮件() -> Result<()> {
         let db = memory_store();
         let a = add(&db, "same@example.test");
@@ -975,10 +1008,10 @@ mod tests {
         // 模拟失败：已写的更新可见，未读到的旧垃圾邮件不被清空。
         assert_eq!(db.mail_list(&only_a, FolderView::Junk, 0, 50)?.total, 1);
         assert_eq!(db.mail_body(id)?, "updated");
-        db.finish_mail_round(&a, "retry", ReceiveFolders::Incoming)?;
+        db.finish_mail_round(&a, "retry", ReceiveFolders::Incoming, None)?;
         assert_eq!(db.mail_list(&only_a, FolderView::Junk, 0, 50)?.total, 0);
         assert_eq!(db.mail_list(&only_a, FolderView::Sent, 0, 50)?.total, 1);
-        db.finish_mail_round(&a, "empty-sent", ReceiveFolders::Sent)?;
+        db.finish_mail_round(&a, "empty-sent", ReceiveFolders::Sent, None)?;
         assert_eq!(db.mail_list(&only_a, FolderView::Sent, 0, 50)?.total, 0);
         assert_eq!(
             db.mail_list(&only_a, FolderView::Inbox, 0, 50)?.items[0].id,
@@ -1018,7 +1051,7 @@ mod tests {
             let db = open()?;
             db.save_mail_page(&a, "r2", "srv1", &[inbox.clone(), junk.clone(), message(FolderKind::Inbox, "v2:42", 1)])?;
             db.save_mail_page(&b, "r2", "srv1", std::slice::from_ref(&inbox))?;
-            db.finish_mail_round(&a, "r2", ReceiveFolders::Incoming)?;
+            db.finish_mail_round(&a, "r2", ReceiveFolders::Incoming, None)?;
             let scope = MailScope::Accounts {ids: vec![a.id]};
             let items = db.mail_list(&scope, FolderView::All, 0, 10)?.items;
             assert_eq!(items.len(), 2);
@@ -1244,7 +1277,7 @@ mod tests {
         assert_eq!(db.queue_seen(&[mail_id(&db, "m1")], true)?, vec![a.id]);
         // 服务器给的仍是未读：全量收取再写一遍
         db.save_mail_page(&a, "r2", "fixture", &page)?;
-        db.finish_mail_round(&a, "r2", ReceiveFolders::Incoming)?;
+        db.finish_mail_round(&a, "r2", ReceiveFolders::Incoming, None)?;
         assert_eq!(seen_map(&db), vec![("m1".into(), true), ("m2".into(), false)]);
         assert_eq!(db.mail_unread_counts()?.get(&a.id), Some(&1));
 
@@ -1922,6 +1955,8 @@ mod tests {
             assert!(store.save_receive_settings(ReceiveSettings { auto_interval_minutes: minutes, ..settings.clone() }).is_err());
         }
         assert_eq!(store.receive_settings()?.auto_interval_minutes, 5, "没存成的不留下痕迹");
+        assert_eq!(settings.history_days, 365, "旧设置补上只收一年");
+        assert!(store.save_receive_settings(ReceiveSettings { history_days: 36_501, ..settings.clone() }).is_err());
         store.save_receive_settings(ReceiveSettings {
             auto_receive: false,
             auto_interval_minutes: 1440,

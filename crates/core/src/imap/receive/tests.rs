@@ -124,7 +124,7 @@ async fn run(
         password: "fixture".into(),
     };
     let mut mails = Vec::new();
-    let done = fetch(&ep, &auth, scope, |rows| {
+    let done = fetch(&ep, &auth, scope, None, |rows| {
         mails.extend_from_slice(rows);
         Ok(())
     })
@@ -335,7 +335,7 @@ async fn 大邮件跨过旧前缀从嵌套部件读取两个版本而不下载�
         Some(answer)
     }).await;
     let mut result = vec![];
-    fetch(&ep, &auth, ReceiveFolders::Incoming, |page| {
+    fetch(&ep, &auth, ReceiveFolders::Incoming, None, |page| {
         result.extend_from_slice(page);
         Ok(())
     })

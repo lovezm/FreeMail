@@ -106,6 +106,9 @@ async (p) => {
   assert((await call("receiveSettings")).autoIntervalMinutes === 5, "没通过校验的不该存进去");
 
   at("保存设置");
+  const history = p.getByLabel("只收最近的邮件");
+  assert(await history.inputValue() === "365", "只收最近一年是缺省");
+  await history.selectOption("90");
   await every.fill("10");
   await toggle("新邮件通知").click();
   assert(await toggle("通知里显示验证码").count() === 0, "关了通知以后不用再问显不显示验证码");
@@ -114,8 +117,10 @@ async (p) => {
   const saved = await call("receiveSettings");
   assert(saved.autoReceive && saved.autoIntervalMinutes === 10 && !saved.notifyNewMail && saved.notifyShowCode && saved.keepInTray, "设置没有按改的存下来：" + JSON.stringify(saved));
   assert(saved.concurrency === 40 && saved.proxyUrl === null && saved.markReadOnOpen, "别的设置不该被带着改掉");
+  assert(saved.historyDays === 90, "只收最近三个月没存上：" + saved.historyDays);
   await openSettings();
   assert(await every.inputValue() === "10" && !(await isOn("新邮件通知")) && await isOn("关闭窗口后留在托盘"), "再打开时应是保存后的值");
+  assert(await history.inputValue() === "90", "再打开时应是三个月");
 
   at("总开关关掉后不再收");
   await toggle("自动收取").click();

@@ -1,7 +1,7 @@
 //! 本地数据库。这是唯一直接接触 SQLite 的模块，凭据在这里加密后落盘。
 
 mod mail;
-mod apple_alias;
+mod alias;
 pub(crate) mod forward;
 mod proxy;
 
@@ -37,6 +37,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0015_viewed_mail.sql")),
     Migration::Schema(include_str!("../migrations/0016_folder_state.sql")),
     Migration::Schema(include_str!("../migrations/0017_forward_rules.sql")),
+    Migration::Schema(include_str!("../migrations/0018_mail_aliases.sql")),
 ];
 
 enum Migration {
@@ -188,6 +189,9 @@ impl Store {
                 Ok(_) => {}
                 Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message == "apple_mail_alias_is_not_an_account" => {
                     return Err(Error::Invalid(crate::imap::presets::apple_hidden_hint().into()));
+                }
+                Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message == "mail_alias_is_not_an_account" => {
+                    return Err(Error::Invalid(crate::alias::ALIAS_LOGIN_HINT.into()));
                 }
                 Err(e) if is_unique_violation(&e) => {
                     return Err(Error::Invalid(format!("账号 {} 已存在", account.email)));

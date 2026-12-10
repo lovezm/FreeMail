@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { useAliases } from "@/features/aliases/useAliases";
 import { proxyLabel, useProxies } from "@/features/proxy/proxy";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
@@ -32,6 +33,7 @@ export function ForwardRuleEditor({ rule, onDone }: { rule: ForwardRule | null; 
   const groupList = useGroups().data;
   const groups = groupList ?? [];
   const proxies = useProxies();
+  const aliases = useAliases().data ?? [];
   const [name, setName] = useState(rule?.name ?? "");
   const [enabled, setEnabled] = useState(rule?.enabled ?? true);
   const [scopeKind, setScopeKind] = useState<ForwardScope["kind"]>(rule?.scope.kind ?? "all");
@@ -69,6 +71,13 @@ export function ForwardRuleEditor({ rule, onDone }: { rule: ForwardRule | null; 
 
   const changed = () => { setError(""); setTest(null); };
   const setCondition = <K extends keyof ForwardConditions>(key: K, value: ForwardConditions[K]) => { changed(); setConditions((current) => ({ ...current, [key]: value })); };
+  /** 从别名簿选一个地址追加到收件地址框里；已经有了就不重复加 */
+  const addRecipient = (address: string) => {
+    const current = conditions.recipient;
+    const words = current.split(/[,，、\n]/).map((word) => word.trim().toLowerCase()).filter(Boolean);
+    if (!address || words.includes(address.toLowerCase())) return;
+    setCondition("recipient", words.length ? `${current.replace(/[\s,，、]+$/, "")}, ${address}` : address);
+  };
   const toggleIn = (set: (update: (current: ReadonlySet<number>) => ReadonlySet<number>) => void, id: number) => {
     changed();
     set((current) => { const next = new Set(current); if (!next.delete(id)) next.add(id); return next; });
@@ -173,8 +182,16 @@ export function ForwardRuleEditor({ rule, onDone }: { rule: ForwardRule | null; 
           </div>
           {(["sender", "subject", "recipient"] as const).map((key) => <div key={key} className="grid grid-cols-[7rem_minmax(0,1fr)] items-start gap-2">
             <Label htmlFor={ids + key} className="pt-2 text-[13px] font-normal">{t(`forward.condition.${key}`)}</Label>
-            <Textarea id={ids + key} rows={1} value={conditions[key]} spellCheck={false} autoComplete="off" placeholder={t(`forward.condition.${key}Placeholder`)}
-              className="min-h-8 resize-y py-1.5 text-[12px] md:text-[12px]" onChange={(e) => setCondition(key, e.target.value)} />
+            <div className="grid min-w-0 gap-1">
+              <Textarea id={ids + key} rows={1} value={conditions[key]} spellCheck={false} autoComplete="off" placeholder={t(`forward.condition.${key}Placeholder`)}
+                className="min-h-8 resize-y py-1.5 text-[12px] md:text-[12px]" onChange={(e) => setCondition(key, e.target.value)} />
+              {key === "recipient" && aliases.length > 0 && <select aria-label={t("forward.condition.fromAliases")} value="" data-forward-aliases
+                onChange={(e) => addRecipient(e.target.value)}
+                className="h-7 min-w-0 justify-self-start rounded-md border bg-background px-2 text-[12px] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+                <option value="">{t("forward.condition.fromAliases")}</option>
+                {aliases.map((alias) => <option key={alias.address} value={alias.address}>{alias.note ? `${alias.address} · ${alias.note}` : alias.address}</option>)}
+              </select>}
+            </div>
           </div>)}
           <label className="flex items-center gap-2 text-[13px]">
             <Switch checked={conditions.verificationOnly} aria-label={t("forward.condition.verificationOnlyLabel")} onCheckedChange={(on) => setCondition("verificationOnly", on)} />

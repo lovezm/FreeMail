@@ -9,7 +9,7 @@ import { useServers } from "@/hooks/useServers";
 import type { ServerDto } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
 import relay from "../../../shared/apple-private-mail.json";
-import { AppleAliasDirectory } from "@/features/apple-mail/AppleAliases";
+import { AliasBookPanel } from "@/features/aliases/AliasBook";
 import { ServerEditor } from "./ServerEditor";
 
 export function ServerManager({ onClose, onReturnFocus }: { onClose(): void; onReturnFocus(): void }) {
@@ -51,7 +51,8 @@ export function ServerManager({ onClose, onReturnFocus }: { onClose(): void; onR
           <Button variant="ghost" size="icon-sm" aria-label={t("common.close")}
             disabled={busy} onClick={onClose}><X /></Button>
         </header>
-        {editor === "apple" ? <AppleAliasDirectory onBack={() => setEditor(null)} onOpen={onClose} /> : editor !== null ? (
+        {/* 苹果隐藏地址是别名簿里的一类：这里打开的就是按苹果类型筛选的别名簿 */}
+        {editor === "apple" ? <AliasBookPanel initial={{ kind: "apple" }} onBack={() => setEditor(null)} onOpen={onClose} /> : editor !== null ? (
           <ServerEditor key={editor === "new" ? "new" : editor.id}
             initial={editor === "new" ? null : editor}
             accountCount={editor === "new" ? 0 : (servers.find((s) => s.id === editor.id)?.accountCount ?? editor.accountCount)}

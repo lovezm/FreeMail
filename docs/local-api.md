@@ -99,9 +99,9 @@ curl 'http://127.0.0.1:18765/api/mails/latest?email=user@example.com'
 
 | 参数 | 用在 | 说明 |
 | --- | --- | --- |
-| `email` | 所有邮件接口，必填 | 邮箱地址，或已关联的隐藏地址。不分大小写。地址里的加号写成 `+` 或 `%2B` 都可以。 |
+| `email` | 所有邮件接口，必填 | 邮箱地址、别名簿里登记的地址、加号地址，或登记了整域的域名下任意地址，也可以是 `*@域名`。不分大小写。地址里的加号写成 `+` 或 `%2B` 都可以。见「别名、加号地址与域名邮箱」。 |
 | `token` | 验证令牌时必填 | 访问密钥或这个邮箱的单独令牌 |
-| `folder` | 除「指定的一封」外 | `all`（默认，收件箱加垃圾箱）、`inbox`、`junk`、`sent` |
+| `folder` | 除「指定的一封」外 | `all`（默认，收件箱加垃圾箱）、`inbox`、`junk`、`sent`。`email` 是别名、加号地址或域名地址时不能用 `sent`，见「别名、加号地址与域名邮箱」 |
 | `limit` | 列表 | 每页多少封，1 到 100，默认 20 |
 | `offset` | 列表 | 跳过前面多少封，默认 0 |
 | `refresh` | 除「指定的一封」外 | `1` 表示先向邮箱服务器收取一次新邮件再返回，见下 |
@@ -125,6 +125,7 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=令�
   "ok": true,
   "email": "user@example.com",
   "account": "user@example.com",
+  "via": "account",
   "total": 37,
   "offset": 0,
   "limit": 2,
@@ -203,6 +204,7 @@ curl 'http://127.0.0.1:18765/api/code?email=user@example.com&token=令牌'
   "ok": true,
   "email": "user@example.com",
   "account": "user@example.com",
+  "via": "account",
   "code": "482913",
   "link": "https://example.org/verify?t=abc",
   "mail": { "id": 412, "subject": "你的验证码", "from": "Example <no-reply@example.org>", "timestamp": 1796523600000 }
@@ -266,9 +268,24 @@ curl 'http://127.0.0.1:18765/api/code?email=user@example.com&since=1796523590000
 
 同一个邮箱最多同时有 4 个请求在等，超出的返回 429。客户端的超时时间要比 `wait` 长一些。
 
-### 隐藏地址
+### 别名、加号地址与域名邮箱
 
-`email` 可以填已经在 FreeMail 里关联了收件账号的 Apple 隐藏邮件地址。这时只返回**寄给这个隐藏地址**的邮件，`account` 是实际的收件账号；隐藏地址的单独令牌用隐藏地址本身来算，它读不了这个账号里寄给别的地址的邮件。
+`email` 不一定是登录账号本身。FreeMail 按下面的顺序找收信邮箱，找到第一条就停：
+
+| 顺序 | `email` 是 | 收信邮箱 | 返回哪些邮件 | `via` |
+| --- | --- | --- | --- | --- |
+| 1 | 已添加的邮箱本身 | 这个邮箱 | 这个邮箱里的全部邮件 | `account` |
+| 2 | 别名簿里登记的地址（苹果隐藏地址、加号别名、其他），或者登记过的 `*@域名` 本身 | 登记的收信邮箱 | 只要**寄给这个地址**的；传 `*@域名` 时是寄到这个域名下任何地址的 | `alias`；`*@域名` 是 `domain` |
+| 3 | 加号地址 `name+tag@域名`，而 `name@域名` 是已添加的邮箱或登记过的完整地址。有好几个加号时从后往前逐级去掉，`a+b+c@域名` 先看 `a+b@域名` 再看 `a@域名`，先找到的算数 | 本体所在的邮箱 | 只要寄给这个加号地址的 | `plus` |
+| 4 | 某个整域登记的域名下的任意地址 | 登记的收信邮箱 | 只要寄给这个地址的 | `domain` |
+
+- 应答里的 `account` 是实际的收信邮箱，`via` 说明是靠哪一条找到的。
+- 整域登记不会盖过同域名的真实账号：`colleague@mydomain.example` 已经添加过时，它走第 1 条。
+- "寄给"看的是邮件头里的收件人、抄送和投递地址。完整地址连同它的加号变体都算（`shop@example.com` 也认 `shop+2fa@example.com`）；`*@域名` 只认域名完全相同的，不认子域名。
+- 别名、加号地址和域名地址只管**收进来**的邮件（收件箱和垃圾箱）：带 `folder=sent` 返回 400，用 `/api/mail?id=` 读已发送邮件返回 404。否则 `*@域名` 的令牌能读到你发给这个域名下所有人的邮件。要读已发送，请用收信邮箱本身。
+- 升级前收下来、还没补齐收件人的旧邮件不知道寄给了谁，按这些地址查不到，收取一次这个邮箱后就有了。
+- 单独令牌始终按**请求里写的那个地址**计算：`shop@mydomain.example` 的令牌只能读寄给它的邮件，读不了收信邮箱本身，也读不了别的地址；收信邮箱自己的令牌也不能拿来读它的加号地址。`*@mydomain.example` 的令牌能读这个邮箱里寄到整个域名的邮件，发出去之前请想清楚。
+- 别名只在本机的别名簿里登记，FreeMail 不会去服务商那里创建或修改别名。
 
 ### 邮箱清单
 
@@ -277,8 +294,22 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
 ```
 
 ```json
-{ "ok": true, "accounts": [{ "email": "user@example.com", "aliases": ["sample-alias9x@icloud.com"] }] }
+{
+  "ok": true,
+  "accounts": [
+    {
+      "email": "user@example.com",
+      "aliases": ["*@mydomain.example", "sample-alias9x@icloud.com"],
+      "aliasDetails": [
+        { "address": "*@mydomain.example", "kind": "domain", "note": "域名全收" },
+        { "address": "sample-alias9x@icloud.com", "kind": "apple", "note": null }
+      ]
+    }
+  ]
+}
 ```
+
+`aliases` 是归这个邮箱的别名地址，`aliasDetails` 另外带上类型（`apple` 苹果隐藏地址、`plus` 加号别名、`domain` 整个域名、`other` 其他）和备注。
 
 ## 错误
 
@@ -287,7 +318,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
 | 400 | `bad_request` | 参数缺失或不合法 |
 | 401 | `unauthorized` | 没带令牌，或令牌不对。不会透露邮箱是否存在 |
 | 403 | `forbidden` | 从网页里发起的请求；不验证时用域名访问，或请求邮箱清单 |
-| 404 | `not_found` | 没有这个邮箱、这封邮件或这个接口 |
+| 404 | `not_found` | 没有这个邮箱、这封邮件或这个接口。地址是别名时，先在别名簿里登记 |
 | 405 | `method_not_allowed` | 用了 GET 以外的方法 |
 | 429 | `too_many_requests` | 这个邮箱已经有 4 个带 `wait` 的请求在等。等其中一个结束再试 |
 | 500 | `internal` | 读取本机数据时出错 |

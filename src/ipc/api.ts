@@ -6,11 +6,13 @@ import type {
   AccountEdit,
   AccountSecrets,
   AccountUpdateResult,
-  AppleMailAlias,
+  AliasInput,
   ConnTestReport,
   ExportCopyResult,
   ExportSaveResult,
   ExportText,
+  DiscoverOptions,
+  Discovery,
   ForwardResult,
   ForwardRule,
   ForwardRuleInput,
@@ -23,6 +25,7 @@ import type {
   LocalApiSettings,
   LocalApiState,
   MailContent,
+  MailAlias,
   MailFolder,
   MailPage,
   MailQuery,
@@ -79,9 +82,15 @@ export interface Api {
   checkAppUpdate(): Promise<UpdateCheckResult>;
   openAppReleases(): Promise<void>;
 
-  appleAliasList(): Promise<AppleMailAlias[]>;
-  appleAliasSave(address: string, accountId: number): Promise<void>;
-  appleAliasRemove(address: string): Promise<void>;
+  // ---------- 别名簿（本机的对应关系，不在服务商那里创建或修改别名） ----------
+  aliasList(): Promise<MailAlias[]>;
+  /** 登记或修改一条别名。地址已登记到别的邮箱时，只有 allowMove（在别名簿里编辑）才改过去 */
+  aliasSave(input: AliasInput, allowMove?: boolean): Promise<MailAlias>;
+  aliasRemove(address: string): Promise<void>;
+  /** 自动发现：邮件里出现过、还没登记的收件地址。accountId 为 null 表示所有邮箱；已被认出的、已忽略的按 show 决定列不列 */
+  aliasDiscover(accountId: number | null, show: DiscoverOptions): Promise<Discovery>;
+  /** 在自动发现里忽略这个地址（只对这个邮箱），或者恢复 */
+  aliasDismiss(accountId: number, address: string, dismissed: boolean): Promise<void>;
 
   /** mode 不传时为全量 */
   receiveStart(scope: MailScope, folders: ReceiveFolders, mode?: ReceiveMode): Promise<ReceiveJob>;
@@ -99,7 +108,7 @@ export interface Api {
   localApiNewKey(): Promise<string>;
   /** 某个邮箱的单独令牌：小写十六进制的 HMAC-SHA256(访问密钥, 小写邮箱) */
   localApiToken(key: string, email: string): Promise<string>;
-  /** 给出 recipient 时只返回邮件头里有这个收件地址的邮件 */
+  /** 给出 recipient 时只返回邮件头里有这个收件地址（连同它的加号变体；*@域名 是整个域名）的邮件 */
   mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null, query?: MailQuery | null): Promise<MailPage>;
   mailSend(draft: OutgoingMail): Promise<void>;
   mailContent(id: number): Promise<MailContent>;

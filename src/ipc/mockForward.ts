@@ -9,6 +9,7 @@
 //   · 其余：HTTP 200 成功
 // 验收脚本可以 import("/src/ipc/mockForward.ts") 读 mockForwardLog，核对每一次"发送"。
 
+import { recipientMatches, splitAddress, wildcardDomain } from "@/features/aliases/aliasMatch";
 import type { Api, ApiEvents } from "./api";
 import type { AccountDto, AppError, ForwardConditions, ForwardFormat, ForwardResult, ForwardRule, ForwardRuleInput, GroupDto, MailRow } from "./types";
 
@@ -137,7 +138,15 @@ function matches(conditions: ForwardConditions, row: MailRow): boolean {
   if (conditions.verificationOnly && !row.code && !row.link) return false;
   const hit = (rule: string, fields: string[]) => { const list = terms(rule); return !list.length || list.some((term) => fields.some((field) => field.includes(term))); };
   const recipients = [...(row.recipients ?? []).map((r) => r.address.toLowerCase()), row.email.toLowerCase()];
-  return hit(conditions.sender, [row.sender.toLowerCase()]) && hit(conditions.subject, [row.subject.toLowerCase()]) && hit(conditions.recipient, recipients);
+  const wanted = terms(conditions.recipient);
+  return hit(conditions.sender, [row.sender.toLowerCase()]) && hit(conditions.subject, [row.subject.toLowerCase()])
+    && (!wanted.length || wanted.some((term) => recipients.some((address) => recipientHits(term, address))));
+}
+
+/** 收件地址条件里的一个词：*@域名 要求域名正好相同；其他词按包含算，完整地址也认它的加号变体 */
+function recipientHits(term: string, address: string): boolean {
+  if (wildcardDomain(term) !== null) return recipientMatches(term, address);
+  return address.includes(term) || (!!splitAddress(term) && recipientMatches(term, address));
 }
 
 function cleanCondition(text: string): string {

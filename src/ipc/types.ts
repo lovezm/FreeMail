@@ -15,10 +15,69 @@ export type AccountState = "new" | "ok" | "auth_required" | "error";
 
 export type ImapSecurity = "tls" | "starttls" | "none";
 
-/** Apple 隐藏地址只绑定本机收件账号，不是独立登录账号。 */
-export interface AppleMailAlias {
+/**
+ * 别名的种类。apple：苹果隐藏地址；plus：加号别名（name+tag@example.com）；
+ * domain：整个域名（写成 *@域名，寄到这个域名下任何地址的邮件都在同一个邮箱里收）；other：其他（服务商的别名、转发来的地址等）。
+ */
+export type AliasKind = "apple" | "plus" | "domain" | "other";
+
+/** 别名簿里的一条：寄到这个地址的邮件在哪个邮箱里收。只是本机的对应关系，不是登录账号，也不在服务商那里创建别名。 */
+export interface MailAlias {
+  /** 小写的地址；整个域名写成 *@域名 */
+  address: string;
+  /** 实际收信的邮箱 */
+  accountId: number;
+  kind: AliasKind;
+  note: string | null;
+  /** 毫秒时间戳 */
+  createdAt: number;
+}
+
+/** 登记或修改一条别名时提交的内容 */
+export interface AliasInput {
   address: string;
   accountId: number;
+  kind: AliasKind;
+  note: string | null;
+}
+
+/** 自动发现的一个收件地址：出现在某个邮箱的邮件里、既不是登录账号也还没登记的地址 */
+export interface FoundAddress {
+  address: string;
+  /** 在哪个邮箱的邮件里出现 */
+  accountId: number;
+  /** 出现在几封邮件里 */
+  hits: number;
+  /** 最近一封的邮件时间（毫秒时间戳） */
+  lastAt: number;
+  /** 一键登记时预填的类型 */
+  kind: AliasKind;
+  /** 已有的规则能认出它时，写是哪条：*@域名、某个已登记的地址、邮箱本身，或者（见 belongsTo）别的邮箱名下的本体 */
+  coveredBy: string | null;
+  /** 加号地址的本体是别的邮箱或登记在别的邮箱下时，写那个邮箱的编号：它只能跟着本体，不能登记到这个邮箱 */
+  belongsTo: number | null;
+  /** 在这个邮箱里忽略过 */
+  dismissed: boolean;
+  /** 这个地址的域名能不能整域登记 */
+  wholeDomain: boolean;
+}
+
+/** 自动发现时要不要连同已被认出的、已忽略的地址一起列出 */
+export interface DiscoverOptions {
+  covered: boolean;
+  dismissed: boolean;
+}
+
+/** 自动发现的结果：先按开关挑出要列的地址，再取出现最多的若干个 */
+export interface Discovery {
+  /** 按出现次数从多到少、最近时间从新到旧排 */
+  addresses: FoundAddress[];
+  /** 按这次的开关没有列出的地址个数（已被认出或已忽略） */
+  hidden: number;
+  /** 已忽略的地址个数，不管这次列没列出；没有打开"已被认出"时，不含已被认出的 */
+  dismissed: number;
+  /** 符合开关的地址超过上限，只列出了出现最多的那些 */
+  truncated: boolean;
 }
 
 export interface AccountDto {

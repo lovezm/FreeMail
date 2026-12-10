@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use freemail_core::Error;
+use freemail_core::alias::{AliasInput, DiscoverOptions, Discovery, MailAlias};
 use freemail_core::auth::microsoft::LoginMode;
 use freemail_core::model::{Account, MailServer};
 use freemail_core::proxy::{ProxyEntry, ProxyImportReport, ProxyRoute, ProxyScheme, ProxyTestReport};
@@ -45,21 +46,32 @@ fn account_dto(state: &AppState, account: Account) -> freemail_core::Result<Acco
     Ok(AccountDto::new(account, probing, &servers_by_id(state)?, unread, fresh))
 }
 
-// ---------- Apple 隐藏邮件地址（本机目录，不更改苹果转发设置） ----------
+// ---------- 别名簿（本机的对应关系，不在服务商那里创建或修改别名） ----------
+// 不另发事件：别名列表由界面自己刷新；删邮箱时数据库级联删掉别名和忽略记录，界面靠 accounts://changed 刷新。
 
 #[tauri::command]
-pub async fn apple_alias_list(state: Shared<'_>) -> CommandResult<Vec<freemail_core::model::AppleMailAlias>> {
-    Ok(state.core.apple_alias_list()?)
+pub async fn alias_list(state: Shared<'_>) -> CommandResult<Vec<MailAlias>> {
+    Ok(state.core.alias_list()?)
 }
 
 #[tauri::command]
-pub async fn apple_alias_save(state: Shared<'_>, address: String, account_id: i64) -> CommandResult<()> {
-    Ok(state.core.apple_alias_save(&address, account_id)?)
+pub async fn alias_save(state: Shared<'_>, input: AliasInput, allow_move: bool) -> CommandResult<MailAlias> {
+    Ok(state.core.alias_save(&input, allow_move)?)
 }
 
 #[tauri::command]
-pub async fn apple_alias_remove(state: Shared<'_>, address: String) -> CommandResult<()> {
-    Ok(state.core.apple_alias_remove(&address)?)
+pub async fn alias_remove(state: Shared<'_>, address: String) -> CommandResult<()> {
+    Ok(state.core.alias_remove(&address)?)
+}
+
+#[tauri::command]
+pub async fn alias_discover(state: Shared<'_>, account_id: Option<i64>, show: DiscoverOptions) -> CommandResult<Discovery> {
+    Ok(state.core.alias_discover(account_id, show)?)
+}
+
+#[tauri::command]
+pub async fn alias_dismiss(state: Shared<'_>, account_id: i64, address: String, dismissed: bool) -> CommandResult<()> {
+    Ok(state.core.alias_dismiss(account_id, &address, dismissed)?)
 }
 
 // ---------- 账号 ----------

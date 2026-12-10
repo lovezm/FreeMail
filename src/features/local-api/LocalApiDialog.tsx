@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { useAppleAliases } from "@/features/apple-mail/AppleAliases";
+import { useAliases } from "@/features/aliases/useAliases";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api, type LocalApiSettings } from "@/ipc";
@@ -24,7 +24,8 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
   const qc = useQueryClient();
   const query = useQuery({ queryKey: LOCAL_API_KEY, queryFn: () => api.localApiState(), staleTime: 0 });
   const accounts = useAccounts().data;
-  const aliases = useAppleAliases().data;
+  // 别名簿里的地址（含 *@域名）也能直接拿来读邮件
+  const aliases = useAliases().data;
   // 关掉以后焦点回到打开前的位置；那里已经不在了，再回到 onReturnFocus 指定的按钮
   const returnFocus = useReturnFocus(true, onReturnFocus);
   const [form, setForm] = useState<(Omit<LocalApiSettings, "port"> & { port: string }) | null>(null);

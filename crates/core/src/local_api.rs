@@ -7,6 +7,8 @@
 //! - 请求带访问密钥本身，可以读所有邮箱；
 //! - 请求带某个邮箱的单独令牌，只能读这一个邮箱。单独令牌是
 //!   `HMAC-SHA256(密钥 = 访问密钥, 内容 = 小写的邮箱地址)` 的小写十六进制。
+//!   地址是别名、加号地址或域名地址时，令牌按请求里写的那个地址算，只能读寄给它的邮件；
+//!   `*@域名` 的令牌能读这个邮箱里寄到整个域名的邮件。
 //!
 //! 令牌放在查询参数 `token` 或请求头 `Authorization: Bearer` 里。完整说明见 `docs/local-api.md`。
 
@@ -25,6 +27,7 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
+use crate::alias::Via;
 use crate::model::{Account, now_ms};
 use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted};
 use crate::secrets::{hex, unhex};
@@ -263,20 +266,17 @@ fn host_is_literal(host: Option<&str>) -> bool {
 /// 请求里的 `email` 对应到本机的哪个账号。
 struct Mailbox {
     account: Account,
-    /// 传入的是隐藏地址时，只看寄给它的邮件
+    /// 传入的是别名、加号地址或整域登记的地址时，只看寄给它的邮件（可以是 `*@域名`）
     alias: Option<String>,
+    /// 是靠哪一条认出来的，写进应答的 `via`
+    via: Via,
 }
 
+/// 依次看登录账号、别名簿里登记的地址、加号地址、整域登记，见 `Store::resolve_address`。
 fn find_mailbox(core: &Core, email: &str) -> Result<Option<Mailbox>> {
-    if let Some(account) = core.find_account_by_email(email)? {
-        return Ok(Some(Mailbox { account, alias: None }));
-    }
-    for alias in core.apple_alias_list()? {
-        if alias.address.eq_ignore_ascii_case(email) {
-            return Ok(Some(Mailbox { account: core.get_account(alias.account_id)?, alias: Some(email.to_owned()) }));
-        }
-    }
-    Ok(None)
+    Ok(core
+        .resolve_address(email)?
+        .map(|(account, found)| Mailbox { account, alias: found.recipient, via: found.via }))
 }
 
 /// "名字 <地址>" 里的地址；本来就只有地址时原样返回。
@@ -445,14 +445,20 @@ impl LocalApi {
                 if check_token(&settings.key, token, None) != Some(Access::All) {
                     return Ok(denied());
                 }
-                let aliases = core.apple_alias_list()?;
+                let aliases = core.alias_list()?;
                 let accounts: Vec<Value> = core
                     .list_accounts()?
                     .iter()
                     .map(|account| {
-                        let owned: Vec<&str> =
-                            aliases.iter().filter(|a| a.account_id == account.id).map(|a| a.address.as_str()).collect();
-                        json!({ "email": account.email, "aliases": owned })
+                        let owned: Vec<_> = aliases.iter().filter(|a| a.account_id == account.id).collect();
+                        json!({
+                            "email": account.email,
+                            "aliases": owned.iter().map(|a| a.address.as_str()).collect::<Vec<_>>(),
+                            "aliasDetails": owned
+                                .iter()
+                                .map(|a| json!({ "address": a.address, "kind": a.kind, "note": a.note }))
+                                .collect::<Vec<_>>(),
+                        })
                     })
                     .collect();
                 Ok(done(json!({ "accounts": accounts })))
@@ -469,7 +475,7 @@ impl LocalApi {
                     return Ok(fail(
                         404,
                         "not_found",
-                        "FreeMail 里没有这个邮箱。如果它是隐藏地址，请先在程序里把它关联到收件账号",
+                        "FreeMail 里没有这个邮箱。如果它是别名，请先在别名簿里登记",
                     ));
                 };
                 let (view, folders) = match query.get("folder").unwrap_or("all") {
@@ -479,15 +485,20 @@ impl LocalApi {
                     "sent" => (FolderView::Sent, ReceiveFolders::Sent),
                     _ => return Ok(bad("folder 只能是 all、inbox、junk 或 sent")),
                 };
+                // 别名簿说的是"寄到这个地址的邮件在哪个邮箱里收"，只管收进来的邮件。
+                // 不然 `*@域名` 的令牌能读到用户发给整个域名的全部发件；也不为它去收取已发送
+                if mailbox.alias.is_some() && view == FolderView::Sent {
+                    return Ok(bad("别名、加号地址和域名地址只能读收到的邮件，folder 不能是 sent"));
+                }
                 let scope = MailScope::Accounts { ids: vec![mailbox.account.id] };
                 let alias = mailbox.alias.as_deref();
-                let mut body = json!({ "email": email, "account": mailbox.account.email });
+                let mut body = json!({ "email": email, "account": mailbox.account.email, "via": mailbox.via.as_str() });
 
                 if path == "/api/mail" {
                     let Some(id) = query.get("id").and_then(|id| id.parse::<i64>().ok()) else {
                         return Ok(bad("请用 id 参数给出邮件编号"));
                     };
-                    // 编号必须属于这个邮箱；email 是隐藏地址时，还必须是寄给它的
+                    // 编号必须属于这个邮箱；email 是别名、加号地址或域名地址时，还必须是寄给它的
                     let Some(row) = core.mail_row_for(mailbox.account.id, alias, id)? else {
                         return Ok(fail(404, "not_found", "这个邮箱里没有这封邮件"));
                     };

@@ -1,22 +1,31 @@
 // 浏览器演示只生成本地示例邮件，不连接任何邮箱，也不持久化代理凭据。
 import { publicMailUrl } from "@/lib/mailUrl";
+import { recipientMatches } from "@/features/aliases/aliasMatch";
 import type { Api, ApiEvents } from "./api";
-import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
+import type { AccountDto, MailAlias, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
 
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "fresh" | "autoReceive">;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 
+/** 整域登记的别名在示例邮件里轮流寄给这几个地址 */
+const DOMAIN_LOCALS = ["shop", "bank", "news"];
+
 /**
- * `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。
+ * `getAliases` 给出别名簿里归某个账号的别名；示例邮件里每三封有一封寄给其中一个（整个域名轮流寄给 shop@、bank@、news@）。
  * `onArrived` 收到每个邮箱这一轮新到的邮件（真实程序里是转发规则入队的那些）：第一次收取的积压不算。
+ * 返回值里另有 `mailRows`：模拟收下来的全部邮件，别名簿的自动发现按它现算。
  */
-export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
+export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => MailAlias[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[] } {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
   // 地址栏带 ?oldCache=1 时模拟"升级前的旧缓存"：每个账号第一次收下来的邮件没有收件人，再收取一次才补上
   const oldCache = new URLSearchParams(location.search).get("oldCache") === "1";
+  // 地址栏带 ?found=1 时，示例邮件里另有一些寄给转发地址和加号地址的，给别名簿的"发现的地址"用：
+  // 第 4、16、28…封寄给 team-<邮箱编号>@forward.example.net，第 10、22、34…封寄给"邮箱本地部分+news@域名"，
+  // 投递地址都是邮箱本身。这两个位置和别名、抄送的位置都不重叠；不带参数时示例邮件和原来一样
+  const found = new URLSearchParams(location.search).get("found") === "1";
   const refilled = new Set<string>();
   let job: ReceiveJob | null = null;
   // 自动收取一共来过几封新邮件，用来给它们编号
@@ -63,6 +72,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     return getAccounts().filter((a) => scope.kind === "all" || (scope.kind === "group" ? a.groupId === scope.groupId : ids!.has(a.id)));
   }
   return {
+    mailRows: () => [...rows.values()],
     receiveSettings: async () => ({ ...settings }),
     receiveSettingsSave: async (s) => {
       if (!Number.isInteger(s.autoIntervalMinutes) || s.autoIntervalMinutes < 1 || s.autoIntervalMinutes > 1440) throw new Error("自动收取的间隔必须在 1 分钟到 24 小时之间");
@@ -101,7 +111,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
           && (!query?.verification || !!r.code || !!r.link);
       };
       const all = [...rows.values()].filter((r) => owners.has(r.accountId) && (folder === "all" ? r.kind !== "sent" : r.kind === folder)
-        && (!address || !!r.recipients?.some((to) => to.address === address)) && matches(r)).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
+        && (!address || !!r.recipients?.some((to) => recipientMatches(address, to.address))) && matches(r)).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
       return { total: all.length, items: all.slice(offset, offset + limit) };
     },
     mailBody: async (id) => read(id).text,
@@ -192,11 +202,17 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             if (serverPurged.has(id) || locallyHidden.has(id)) continue;
             const known = rows.get(id);
             if (mode === "full" || !known || known.recipients === null) current.messages++;
-            // 有关联的隐藏地址时，第 2、5、8…封寄给别名（轮流），其余寄给账号本身。
-            // 示例邮件每次收取都按当前的关联重新算收件人：先收信、后关联别名，也能筛出邮件。
-            const alias = folders !== "sent" && aliases.length && i % 3 === 1 ? aliases[((i - 1) / 3) % aliases.length] : null;
+            // 有登记的别名时，第 2、5、8…封寄给别名（轮流），其余寄给账号本身。
+            // 示例邮件每次收取都按当前的别名簿重新算收件人：先收信、后登记别名，也能筛出邮件。
+            const turn = (i - 1) / 3;
+            const picked = folders !== "sent" && aliases.length && i % 3 === 1 ? aliases[turn % aliases.length] : null;
+            const alias = !picked ? null : picked.kind === "domain" ? `${DOMAIN_LOCALS[Math.floor(turn / aliases.length) % DOMAIN_LOCALS.length]}@${picked.address.slice(2)}` : picked.address;
+            const [local, domain] = [a.email.slice(0, a.email.lastIndexOf("@")), a.email.slice(a.email.lastIndexOf("@") + 1)].map((part) => part.toLowerCase());
+            const extra = !found || folders === "sent" || alias ? null : i % 12 === 3 ? `team-${a.id}@forward.example.net` : i % 12 === 9 ? `${local}+news@${domain}` : null;
+            const self = { name: "", address: a.email.toLowerCase(), kind: "delivered" } as const;
             const recipients: MailRow["recipients"] = stale ? null : alias
-              ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
+              ? [{ name: picked?.kind === "apple" ? "Hide My Email" : "", address: alias, kind: "to" }, self]
+              : extra ? [{ name: "", address: extra, kind: "to" }, self]
               : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
             if (known) { rows.set(id, { ...known, recipients }); continue; }
             if (counting.has(a.id)) { freshIds.add(id); arrived.push(id); }

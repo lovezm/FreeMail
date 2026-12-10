@@ -319,7 +319,8 @@ pub enum Wanted {
 /// 查邮件列表时的附加条件；都不填就是不筛选。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MailFilter<'a> {
-    /// 邮件头里有这个收件地址（收件人、抄送或投递地址，不分大小写）。旧缓存不知道收件人，不会被选中。
+    /// 邮件头里有这个收件地址（收件人、抄送或投递地址，不分大小写）：完整地址连同它的加号变体，
+    /// 或者 `*@域名` 这个域名下的任何地址。旧缓存不知道收件人，不会被选中。
     pub recipient: Option<&'a str>,
     /// 发件人里有这段文字（英文字母不分大小写）
     pub sender: Option<&'a str>,
@@ -353,7 +354,7 @@ pub struct MailQuery {
 }
 
 impl MailQuery {
-    /// 换成查询条件。`recipient` 是另外那个"只看寄给某个隐藏地址"的筛选，两边同时生效。
+    /// 换成查询条件。`recipient` 是另外那个"只看寄给某个别名"的筛选，两边同时生效。
     pub fn filter<'a>(&'a self, recipient: Option<&'a str>) -> MailFilter<'a> {
         MailFilter {
             recipient,

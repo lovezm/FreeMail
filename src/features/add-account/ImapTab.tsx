@@ -6,7 +6,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { AppleAliasLink, useAppleAliases } from "@/features/apple-mail/AppleAliases";
+import { AliasLink } from "@/features/aliases/AliasLink";
+import { openReceivingAccount, useAliases } from "@/features/aliases/useAliases";
+import { useAccounts } from "@/hooks/useAccounts";
 import { isApplePrivateDomain } from "@/lib/applePrivateMail";
 import { useServers } from "@/hooks/useServers";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
@@ -61,12 +63,17 @@ export function ImapTab({ onDone }: { onDone(): void }) {
   const domain = emailDomain(form.email);
   const isIcloud = domain === "icloud.com";
   const exclusiveRelayDomain = isApplePrivateDomain(domain);
-  const aliases = useAppleAliases(isIcloud || exclusiveRelayDomain);
+  // 别名簿里登记过的完整地址不能作为登录账号添加：苹果隐藏地址进入关联模式，其他类型提示去收信邮箱里看
+  const aliases = useAliases();
+  const accounts = useAccounts().data;
   const address = form.email.trim().toLowerCase();
   const [chosenAlias, setChosenAlias] = useState("");
   const emailInput = useRef<HTMLInputElement>(null);
-  const linked = !!aliases.data?.some((a) => a.address.toLowerCase() === address);
-  const relayMode = exclusiveRelayDomain || (isIcloud && (linked || chosenAlias === address));
+  const registered = aliases.data?.find((a) => a.address === address && a.kind !== "domain");
+  const linked = registered?.kind === "apple";
+  const relayMode = exclusiveRelayDomain || linked || (isIcloud && chosenAlias === address);
+  const aliasMode = !relayMode && !!registered;
+  const receiver = registered && accounts?.find((a) => a.id === registered.accountId);
   const directory = servers.data ?? [];
   const matched = domain ? directory.find((s) => s.domains.includes(domain)) : undefined;
   const selected = serverChoice === "auto" ? matched : directory.find((s) => String(s.id) === serverChoice);
@@ -113,7 +120,7 @@ export function ImapTab({ onDone }: { onDone(): void }) {
   const portNumber = Number(portText);
   const portValid = /^\d{1,5}$/.test(portText) && portNumber >= 1 && portNumber <= 65535;
   const emailValid = EMAIL_RE.test(form.email.trim());
-  const ready = !relayMode && (!isIcloud || aliases.isSuccess) && !microsoft && emailValid && form.password !== "" && ((!!selected && !servers.isError) || (manual && form.host.trim() !== "" && portValid));
+  const ready = !relayMode && !aliasMode && (!isIcloud || aliases.isSuccess) && !microsoft && emailValid && form.password !== "" && ((!!selected && !servers.isError) || (manual && form.host.trim() !== "" && portValid));
 
   const config: ImapConfigInput = {
     email: form.email.trim(),
@@ -192,14 +199,23 @@ export function ImapTab({ onDone }: { onDone(): void }) {
           </fieldset>}
           {relayMode ? <>
             <Callout tone="info" icon={<Info />}><p className="font-semibold">{t("appleMail.title")}</p><p className="mt-1">{t("appleMail.explain")}</p></Callout>
-            <AppleAliasLink key={address} address={address} onOpen={onDone} onAddMailbox={() => {
+            <AliasLink key={address} address={address} kind="apple" onOpen={onDone} onAddMailbox={() => {
               setForm(INITIAL_FORM); setChosenAlias(""); setServerChoice("auto"); setCustomLogin(false);
               setShowPassword(false); setSaveError(null); setTest({ status: "idle" }); confirmedDomain.current = "";
               emailInput.current?.focus();
             }} />
-          </> : <>
+          </> : aliasMode && registered ? <Callout tone="info" icon={<Info />}>
+            <p data-imap-alias>{t("aliases.isAlias", { email: receiver?.email ?? "…" })}</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button type="button" size="xs" variant="outline" disabled={!receiver}
+                onClick={() => openReceivingAccount(registered.accountId, registered.address, onDone)}>{t("aliases.open")}</Button>
+              {/* 其实是给这个地址开了独立邮箱：去别名簿里移除它，再回来添加 */}
+              <Button type="button" size="xs" variant="outline"
+                onClick={() => { onDone(); useUi.getState().openAliasBook({ accountId: registered.accountId, search: registered.address }); }}>{t("aliases.openBook")}</Button>
+            </div>
+          </Callout> : <>
           {isIcloud && !microsoft && <p className="text-xs leading-relaxed text-muted-foreground">{t("appleMail.primaryHint")}</p>}
-          {isIcloud && aliases.isError && <p role="alert" className="text-xs text-danger">{t("appleMail.readError")} <button type="button" className="underline" onClick={() => void aliases.refetch()}>{t("common.retry")}</button></p>}
+          {isIcloud && aliases.isError && <p role="alert" className="text-xs text-danger">{t("aliases.readError")} <button type="button" className="underline" onClick={() => void aliases.refetch()}>{t("common.retry")}</button></p>}
           {microsoft ? (
             <Callout tone="info" icon={<Info />}>
               <p>{t("imap.microsoftAuth")}</p>
@@ -363,12 +379,12 @@ export function ImapTab({ onDone }: { onDone(): void }) {
           <button type="submit" className="hidden" tabIndex={-1} aria-hidden="true" />
         </form>
 
-        {!relayMode && <aside className="scroll-thin w-[256px] shrink-0 overflow-y-auto border-l bg-muted/30 px-4 py-4">
+        {!relayMode && !aliasMode && <aside className="scroll-thin w-[256px] shrink-0 overflow-y-auto border-l bg-muted/30 px-4 py-4">
           <Diagnostics test={test} security={selected?.security ?? form.security} />
         </aside>}
       </div>
 
-      {relayMode ? <TabFooter note={<><Info />{t("appleMail.localOnly")}</>} /> : <TabFooter
+      {relayMode ? <TabFooter note={<><Info />{t("appleMail.localOnly")}</>} /> : aliasMode ? <TabFooter note={<><Info />{t("aliases.localOnly")}</>} /> : <TabFooter
         note={
           saveError ? (
             // 保存失败的原因紧挨着“保存”按钮显示，不挤占表单的高度

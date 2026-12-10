@@ -237,14 +237,6 @@ pub struct MailServerInput {
     pub domains: Vec<String>,
 }
 
-/// 用户在本机登记的 Apple 隐藏地址，邮件实际由 account_id 对应账号接收。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppleMailAlias {
-    pub address: String,
-    pub account_id: i64,
-}
-
 /// 取邮箱地址里的域名（小写）。地址里没有合法域名时返回 `None`。
 pub fn domain_of(email: &str) -> Option<String> {
     let (local, domain) = email.trim().rsplit_once('@')?;

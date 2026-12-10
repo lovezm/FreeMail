@@ -1,7 +1,7 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
-// 覆盖：阅读窗格的"收件人"和"抄送"、关联隐藏地址后邮件列表上方的"收件地址"筛选、
-// 从隐藏地址目录"打开收件邮箱"后只剩寄给该别名的邮件、列表里的别名标记、换账号后筛选不生效、
-// 先收信后关联别名、升级前的旧缓存没有收件人时的说明与补齐。
+// 覆盖：阅读窗格的"收件人"和"抄送"、登记隐藏地址后邮件列表上方的"收件地址"筛选、
+// 从邮局服务器管理的苹果入口（按苹果类型筛选的别名簿）"打开收件邮箱"后只剩寄给该别名的邮件、
+// 列表里的别名标记、换账号后筛选不生效、先收信后登记别名、升级前的旧缓存没有收件人时的说明与补齐。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-recipient open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=mail-recipient run-code --filename=tests/browser/mail-recipient.playwright.js
@@ -38,18 +38,21 @@ async (p) => {
     await p.getByText("收信结束", { exact: true }).waitFor();
   };
   const dialog = p.getByRole("dialog");
+  const form = dialog.locator("[data-alias-form]");
   const openDirectory = async () => {
     await p.getByRole("button", { name: "更多", exact: true }).click();
     await p.getByRole("menuitem", { name: "邮局服务器管理" }).click();
     await dialog.getByRole("button", { name: /Apple 隐私邮箱/ }).click();
-    await dialog.getByLabel("已在 Apple 创建的隐藏地址").waitFor();
+    await form.getByLabel("别名地址").waitFor();
+    assert(await dialog.getByRole("combobox", { name: "按类型筛选" }).inputValue() === "apple", "苹果入口打开的别名簿应按苹果类型筛选");
   };
-  // 在隐藏地址目录里登记一条"别名 → 收件账号"
+  // 在别名簿里登记一条"别名 → 收信邮箱"，类型按地址自动猜成苹果隐藏地址
   const link = async (address, accountId) => {
-    await dialog.getByLabel("已在 Apple 创建的隐藏地址").fill(address);
-    await dialog.getByLabel("实际接收转发邮件的账号").selectOption(String(accountId));
-    await dialog.getByRole("button", { name: "保存本机关联" }).click();
-    await dialog.locator("li").filter({ hasText: address }).waitFor();
+    await form.getByLabel("别名地址").fill(address);
+    assert(await form.getByLabel("类型").inputValue() === "apple", "iCloud 地址应自动猜成苹果隐藏地址");
+    await form.getByLabel("收信邮箱").selectOption(String(accountId));
+    await form.getByRole("button", { name: "登记", exact: true }).click();
+    await dialog.locator('li[data-alias="' + address + '"]').waitFor();
   };
   const results = {};
   let stage = "准备";
@@ -151,19 +154,19 @@ async (p) => {
   assert(await filter.inputValue() === ALIAS_A, "回到原账号后筛选仍在");
   await counted(9);
 
-  at("解除关联后仍能改回全部");
+  at("移除别名后仍能改回全部");
   await openDirectory();
   const entry = dialog.locator("li").filter({ hasText: ALIAS_A });
-  await entry.getByRole("button", { name: "解除 " + ALIAS_A + " 的本机关联" }).click();
-  await entry.getByRole("button", { name: "确认解除" }).click();
+  await entry.getByRole("button", { name: "移除别名 " + ALIAS_A }).click();
+  await entry.getByRole("button", { name: "确认移除" }).click();
   await entry.waitFor({ state: "detached" });
   await p.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   // 正在用的筛选不会凭空消失：选项里还留着它，改回全部后才不再出现
-  assert(await filter.inputValue() === ALIAS_A, "解除关联后正在用的筛选应保留到用户改回全部");
+  assert(await filter.inputValue() === ALIAS_A, "移除别名后正在用的筛选应保留到用户改回全部");
   await filter.selectOption("");
   await counted(54);
-  assert((await filter.locator("option").allInnerTexts()).join("|") === ["全部收件地址", ALIAS_B].join("|"), "解除关联的别名应从筛选项里消失");
+  assert((await filter.locator("option").allInnerTexts()).join("|") === ["全部收件地址", ALIAS_B].join("|"), "移除的别名应从筛选项里消失");
 
   at("先收信后关联别名");
   // other 早就收过信了；这时才关联别名，再收取一次就能按别名筛出邮件

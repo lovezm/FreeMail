@@ -1,4 +1,5 @@
 use super::*;
+use crate::alias::{AliasInput, AliasKind};
 use crate::model::{AccountState, Channel, NewAccount, SecretKind};
 use crate::probe::tests::FakeTester;
 use crate::receive::{FetchedMail, Recipient};
@@ -118,7 +119,7 @@ impl Fixture {
         store.save_mail_page(&other, "round", "source", &[mail("elsewhere", 1_767_225_900_000, &["other@example.test"])]).unwrap();
         let http = Arc::new(crate::http::fake::FakeHttp::new(|_| panic!("本地 API 的测试不应访问网络")));
         let core = Core::with_parts(store.clone(), http, Arc::new(FakeTester::default()));
-        core.apple_alias_save(ALIAS, owner.id).unwrap();
+        core.alias_save(&AliasInput { address: ALIAS.into(), account_id: owner.id, kind: AliasKind::Apple, note: None }, false).unwrap();
         let settings = LocalApiSettings {
             enabled: true,
             host: "0.0.0.0".into(),
@@ -325,6 +326,7 @@ async fn 传入隐藏地址只返回寄给它的邮件() {
     assert_eq!(subjects(&list), ["主题 alias-new", "主题 alias-old"]);
     assert_eq!(list.body["account"], json!("owner@example.test"));
     assert_eq!(list.body["email"], json!(ALIAS));
+    assert_eq!(list.body["via"], json!("alias"));
 
     // 账号里最新的一封不是寄给隐藏地址的：它的"最新一封"不能是这一封
     f.deliver(&f.owner, &[mail("direct-newest", 1_767_226_000_000, &["owner@example.test"])]);
@@ -345,6 +347,120 @@ async fn 传入隐藏地址只返回寄给它的邮件() {
     assert_eq!(read.body["mail"]["html"], json!("<p>正文 alias-old</p>"));
     // 隐藏地址的令牌也不能当成收件账号的令牌用
     assert_eq!(f.get(&format!("/api/mails?email=owner@example.test&token={token}")).await.status, 401);
+}
+
+#[tokio::test]
+async fn 整域地址和加号地址找到收信邮箱且只返回寄给它的() {
+    let f = Fixture::new();
+    let input = AliasInput { address: "*@catchall.example".into(), account_id: f.owner.id, kind: AliasKind::Domain, note: Some("全收".into()) };
+    f.core.alias_save(&input, false).unwrap();
+    f.deliver(
+        &f.owner,
+        &[
+            mail("shop", 1_767_225_650_000, &["shop@catchall.example"]),
+            mail("bank", 1_767_225_660_000, &["Bank+2fa@catchall.example"]),
+            mail("news", 1_767_225_670_000, &["owner+news@example.test"]),
+            mail("sub", 1_767_225_680_000, &["shop@sub.catchall.example"]),
+        ],
+    );
+    // 同一个域名下的真实账号
+    let mut account = NewAccount::microsoft("colleague@catchall.example", None);
+    account.state = AccountState::Ok;
+    let colleague = f.store.get_account(f.store.insert_account(&account, &[(SecretKind::RefreshToken, "refresh")]).unwrap()).unwrap();
+    f.deliver(&colleague, &[mail("colleague", 1_767_225_690_000, &["colleague@catchall.example"])]);
+
+    let fixture = &f;
+    let list = move |email: &str, token: &str| {
+        let target = format!("/api/mails?email={email}&token={token}");
+        async move { fixture.get(&target).await }
+    };
+    let shop = list("shop@catchall.example", KEY).await;
+    assert_eq!(shop.status, 200, "{:?}", shop.body);
+    assert_eq!((&shop.body["via"], &shop.body["account"]), (&json!("domain"), &json!("owner@example.test")));
+    assert_eq!(subjects(&shop), ["主题 shop"]);
+    let whole = list("*@catchall.example", KEY).await;
+    assert_eq!((&whole.body["via"], &whole.body["email"]), (&json!("domain"), &json!("*@catchall.example")));
+    assert_eq!(subjects(&whole), ["主题 bank", "主题 shop"], "不认子域名");
+    let plus = list("owner+news@example.test", KEY).await;
+    assert_eq!((&plus.body["via"], &plus.body["account"]), (&json!("plus"), &json!("owner@example.test")));
+    assert_eq!(subjects(&plus), ["主题 news"]);
+    // 同域名的真实账号优先，读到的是它自己的邮件
+    let real = list("colleague@catchall.example", KEY).await;
+    assert_eq!((&real.body["via"], &real.body["account"]), (&json!("account"), &json!("colleague@catchall.example")));
+    assert_eq!(subjects(&real), ["主题 colleague"]);
+
+    // 单独令牌只认请求里写的那个地址
+    let shop_token = mailbox_token(KEY, "shop@catchall.example");
+    let domain_token = mailbox_token(KEY, "*@catchall.example");
+    assert_eq!(subjects(&list("shop@catchall.example", &shop_token).await), ["主题 shop"]);
+    assert_eq!(list("*@catchall.example", &shop_token).await.status, 401);
+    assert_eq!(list("owner@example.test", &shop_token).await.status, 401);
+    assert_eq!(subjects(&list("*@catchall.example", &domain_token).await), ["主题 bank", "主题 shop"]);
+    assert_eq!(list("shop@catchall.example", &domain_token).await.status, 401);
+    assert_eq!(list("owner+news@example.test", &mailbox_token(KEY, "owner@example.test")).await.status, 401);
+    assert_eq!(subjects(&list("owner+news@example.test", &mailbox_token(KEY, "owner+news@example.test")).await), ["主题 news"]);
+    // 单封邮件：编号要属于这个邮箱，而且是寄到这个域名的
+    let news = f.id_of(&f.owner, "主题 news");
+    let bank = f.id_of(&f.owner, "主题 bank");
+    let one = |id: i64| {
+        let target = format!("/api/mail?email=*@catchall.example&id={id}&token={domain_token}");
+        async move { fixture.get(&target).await }
+    };
+    assert_eq!(one(news).await.status, 404);
+    assert_eq!(one(bank).await.body["mail"]["subject"], json!("主题 bank"));
+
+    // 没登记的地址：404 里提示去别名簿登记
+    let missing = list("someone@nowhere.example", KEY).await;
+    assert_eq!((missing.status, error_code(&missing)), (404, "not_found"));
+    assert!(missing.body["error"]["message"].as_str().unwrap().contains("别名簿"));
+
+    // 邮箱清单里带上整域登记和备注
+    let accounts = f.get(&format!("/api/accounts?token={KEY}")).await;
+    assert_eq!(accounts.body["accounts"][0]["aliases"], json!(["*@catchall.example", ALIAS]));
+    assert_eq!(
+        accounts.body["accounts"][0]["aliasDetails"],
+        json!([
+            { "address": "*@catchall.example", "kind": "domain", "note": "全收" },
+            { "address": ALIAS, "kind": "apple", "note": null },
+        ])
+    );
+
+    // 别名、加号地址和域名地址只管收进来的邮件：读不到用户发给它们（或发到整个域名）的已发送邮件
+    let team = AliasInput { address: "team@lists.example.org".into(), account_id: f.owner.id, kind: AliasKind::Other, note: None };
+    f.core.alias_save(&team, false).unwrap();
+    f.deliver(
+        &f.owner,
+        &[
+            mail_in(FolderKind::Sent, "sent-team", 1_767_225_700_000, &["team@lists.example.org"]),
+            mail_in(FolderKind::Sent, "sent-boss", 1_767_225_710_000, &["boss@catchall.example"]),
+        ],
+    );
+    let sent = move |email: &str, token: &str| {
+        let target = format!("/api/mails?email={email}&folder=sent&token={token}");
+        async move { fixture.get(&target).await }
+    };
+    let team_token = mailbox_token(KEY, "team@lists.example.org");
+    for (email, token) in [
+        ("team@lists.example.org", team_token.as_str()),
+        ("*@catchall.example", domain_token.as_str()),
+        ("boss@catchall.example", KEY),
+        ("owner+news@example.test", KEY),
+    ] {
+        let refused = sent(email, token).await;
+        assert_eq!((refused.status, error_code(&refused)), (400, "bad_request"), "{email}");
+        assert!(refused.body["error"]["message"].as_str().unwrap().contains("只能读收到的邮件"), "{email}");
+    }
+    // 不写 folder 时也只有收进来的邮件；按编号也读不到已发送
+    assert!(subjects(&list("team@lists.example.org", &team_token).await).is_empty());
+    assert_eq!(subjects(&list("*@catchall.example", &domain_token).await), ["主题 bank", "主题 shop"]);
+    let sent_scope = MailScope::Accounts { ids: vec![f.owner.id] };
+    let sent_rows = f.store.mail_list(&sent_scope, FolderView::Sent, 0, 10).unwrap().items;
+    let boss = sent_rows.iter().find(|row| row.subject == "主题 sent-boss").unwrap().id;
+    assert_eq!(one(boss).await.status, 404);
+    // 账号本身的令牌照常能读已发送
+    let own = sent("owner@example.test", &mailbox_token(KEY, "owner@example.test")).await;
+    assert_eq!(own.status, 200, "{:?}", own.body);
+    assert_eq!(subjects(&own), ["主题 sent-boss", "主题 sent-team"]);
 }
 
 #[tokio::test]
@@ -484,8 +600,8 @@ async fn 健康检查不需要令牌而邮箱清单只认访问密钥() {
     assert_eq!(
         accounts.body["accounts"],
         json!([
-            { "email": "owner@example.test", "aliases": [ALIAS] },
-            { "email": "other@example.test", "aliases": [] },
+            { "email": "owner@example.test", "aliases": [ALIAS], "aliasDetails": [{ "address": ALIAS, "kind": "apple", "note": null }] },
+            { "email": "other@example.test", "aliases": [], "aliasDetails": [] },
         ])
     );
     assert_eq!(f.get("/api/accounts").await.status, 401);

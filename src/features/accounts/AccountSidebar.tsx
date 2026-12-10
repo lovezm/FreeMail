@@ -26,6 +26,7 @@ type Filter = "all" | StatusGroup;
 const ServerManager = lazy(() => import("@/features/servers/ServerManager").then((m) => ({ default: m.ServerManager })));
 const LocalApiDialog = lazy(() => import("@/features/local-api/LocalApiDialog").then((m) => ({ default: m.LocalApiDialog })));
 const ForwardRulesDialog = lazy(() => import("@/features/forward/ForwardRulesDialog").then((m) => ({ default: m.ForwardRulesDialog })));
+const AliasBookDialog = lazy(() => import("@/features/aliases/AliasBook").then((m) => ({ default: m.AliasBookDialog })));
 
 /**
  * 顶部一排按钮按侧栏内容宽度收放：「新建分组」「更多」「添加账号」三个，窄时收紧间距、"添加账号"只留图标。
@@ -48,7 +49,7 @@ export function AccountSidebar() {
   const accounts = data ?? NO_ACCOUNTS;
   const groupQuery = useGroups();
   const groups = groupQuery.data ?? NO_GROUPS;
-  // 邮局服务器管理、本地 API、转发规则从「更多」菜单或命令面板打开。关掉以后焦点回到打开前的位置，
+  // 邮局服务器管理、别名簿、本地 API、转发规则从「更多」菜单或命令面板打开。关掉以后焦点回到打开前的位置，
   // 那里已经不在了才回到这个按钮（从菜单打开时，打开前的位置就是这个按钮）
   const moreButtonRef = useRef<HTMLButtonElement>(null);
   const serverManagerOpen = useUi((state) => state.serverManagerOpen);
@@ -65,6 +66,7 @@ export function AccountSidebar() {
   const openAddDialog = useUi((state) => state.openAddDialog);
   const localApiOpen = useUi((state) => state.localApiOpen);
   const forwardOpen = useUi((state) => state.forwardOpen);
+  const aliasBook = useUi((state) => state.aliasBook);
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
   const counts = useMemo(() => {
@@ -262,6 +264,9 @@ export function AccountSidebar() {
       </Suspense>}
       {forwardOpen && <Suspense fallback={null}>
         <ForwardRulesDialog onClose={() => useUi.getState().closeForward()} onReturnFocus={returnToMore} />
+      </Suspense>}
+      {aliasBook && <Suspense fallback={null}>
+        <AliasBookDialog options={aliasBook} onClose={() => useUi.getState().closeAliasBook()} onReturnFocus={returnToMore} />
       </Suspense>}
     </div>
   );

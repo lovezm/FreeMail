@@ -44,7 +44,7 @@ async p => {
             if (Object.keys(args).length) throw Error("打开发布页不应接收外部地址");
             s.opens++; if (s.openFails) throw Error("测试打开浏览器失败"); return;
           }
-          if (["account_list", "group_list", "server_list", "apple_alias_list"].includes(command)) return [];
+          if (["account_list", "group_list", "server_list", "alias_list"].includes(command)) return [];
           if (command === "receive_status") return null;
           if (command === "mail_list") return { items: [], total: 0 };
           if (command.startsWith("plugin:event|")) return 1;

@@ -14,9 +14,10 @@ import { createMockReceive } from "./mockReceive";
 import { createMockLocalApi } from "./mockLocalApi";
 import { createMockProxy } from "./mockProxy";
 import { createMockForward } from "./mockForward";
+import { aliasLoginHint, createMockAliases } from "./mockAliases";
 import builtins from "../../shared/mail-providers.json";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
-import { applePrivateMailHint, isApplePrivateDomain, normalizeHiddenAddress } from "@/lib/applePrivateMail";
+import { applePrivateMailHint, isApplePrivateDomain } from "@/lib/applePrivateMail";
 import type { Api, ApiEvents } from "./api";
 import type {
   AccountDto,
@@ -422,15 +423,17 @@ function toServerDto(server: MockServer): ServerDto {
   };
 }
 
-const appleAliases = new Map<string, number>();
-function normalizeAppleAlias(raw: string): string {
-  const normalized = normalizeHiddenAddress(raw);
-  if (!normalized) throw appError("invalid", "请填写有效的 Apple 隐藏邮件地址");
-  return normalized;
+// 别名簿：自动发现按收下来的示例邮件现算，邮件由下面的 createMockReceive 生成
+const aliasBook = createMockAliases(() => accounts, () => mailRows());
+/** 登记成别名的完整地址不能作为登录账号添加，返回给用户的说明；不是别名时为 null */
+function aliasHint(email: string): string | null {
+  const kind = aliasBook.exactKind(email);
+  return kind ? aliasLoginHint(kind) : null;
 }
 
 function newAccount(fields: Partial<MockAccount> & Pick<MockAccount, "email" | "provider">): MockAccount {
-  if (appleAliases.has(fields.email.trim().toLowerCase())) throw appError("invalid", applePrivateMailHint);
+  const hint = aliasHint(fields.email);
+  if (hint) throw appError("invalid", hint);
   return {
     id: nextAccountId++,
     displayName: null,
@@ -751,7 +754,9 @@ async function runConnTest(target: ConnTarget, login: { name: string; password: 
 function resolveImapConfig(config: ImapConfigInput): ConnTarget & { serverId: number | null } {
   if (!EMAIL_RE.test(config.email.trim())) throw appError("invalid", "邮箱地址格式不正确");
   const domain = domainOf(config.email);
-  if (isApplePrivateDomain(domain) || appleAliases.has(config.email.trim().toLowerCase())) throw appError("invalid", applePrivateMailHint);
+  if (isApplePrivateDomain(domain)) throw appError("invalid", applePrivateMailHint);
+  const hint = aliasHint(config.email);
+  if (hint) throw appError("invalid", hint);
   const host = config.host?.trim();
   const server = config.serverId != null ? findServer(config.serverId)
     : !host ? servers.find((s) => s.domains.includes(domain)) : undefined;
@@ -842,7 +847,9 @@ function parseImportText(text: string, options: ImportOptions | undefined): Impo
     const [email, password] = parts;
     if (!EMAIL_RE.test(email)) return reject("邮箱地址格式不正确");
     const domain = domainOf(email);
-    if (isApplePrivateDomain(domain) || appleAliases.has(email.toLowerCase())) return reject(applePrivateMailHint);
+    if (isApplePrivateDomain(domain)) return reject(applePrivateMailHint);
+    const hint = aliasHint(email);
+    if (hint) return reject(hint);
 
     let target: ImportTarget | null = null;
     if (parts.length === 4) {
@@ -966,8 +973,8 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
     return;
   }
 
-  if (loginHint && (isApplePrivateDomain(domainOf(loginHint)) || appleAliases.has(loginHint.trim().toLowerCase()))) {
-    emit("auth://ms-finished", { flowId, ok: false, cancelled: false, account: null, error: applePrivateMailHint });
+  if (loginHint && (isApplePrivateDomain(domainOf(loginHint)) || aliasHint(loginHint))) {
+    emit("auth://ms-finished", { flowId, ok: false, cancelled: false, account: null, error: aliasHint(loginHint) ?? applePrivateMailHint });
     return;
   }
 
@@ -1008,38 +1015,23 @@ const forward = createMockForward(() => accounts, () => groups, () => proxyHosts
 const { hosts: proxyHosts, ...proxyApi } = createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
   (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null), () => forward.proxyIdsInUse());
 
+const { mailRows, ...receiveApi } = createMockReceive(() => accounts, id => {
+  const account = accounts.find(a => a.id === id);
+  if (account?.provider !== "microsoft" || !account.refreshToken) return;
+  if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
+}, aliasBook.aliasesOf, emit, (rows) => forward.arrived(rows));
+
 export const mockApi: Api = {
   appVersion: async () => __APP_VERSION__,
   // 浏览器不请求 GitHub，预览中的状态明确标为模拟结果。
   checkAppUpdate: async () => ({ status: "noRelease", latestVersion: null }),
   openAppReleases: async () => { window.open("https://github.com/lovezm/FreeMail/releases", "_blank", "noopener,noreferrer"); },
-  ...createMockReceive(() => accounts, id => {
-    const account = accounts.find(a => a.id === id);
-    if (account?.provider !== "microsoft" || !account.refreshToken) return;
-    if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
-  }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort(), emit, (rows) => forward.arrived(rows)),
+  ...receiveApi,
   copySensitive: async (text) => navigator.clipboard.writeText(await text),
   ...createMockLocalApi(),
   ...proxyApi,
   ...forward.api,
-  async appleAliasList() {
-    return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
-  },
-  async appleAliasSave(raw, accountId) {
-    const address = normalizeAppleAlias(raw);
-    const target = accounts.find((a) => a.id === accountId);
-    if (!target) throw appError("invalid", "实际收件账号已不存在，请重新选择");
-    if (target.email.toLowerCase() === address) throw appError("invalid", "隐藏地址与实际收件邮箱必须不同");
-    if (isApplePrivateDomain(domainOf(target.email))) throw appError("invalid", "请选择实际收件邮箱，而不是另一个 Apple 隐私转发地址");
-    if (findByEmail(address)) throw appError("invalid", "这个地址已经是登录账号，不能再登记为隐藏地址");
-    if (appleAliases.has(address) && appleAliases.get(address) !== accountId) {
-      throw appError("invalid", "隐藏地址已经关联其他收件账号，请先移除原关联");
-    }
-    appleAliases.set(address, accountId);
-  },
-  async appleAliasRemove(address) {
-    appleAliases.delete(normalizeAppleAlias(address));
-  },
+  ...aliasBook.api,
 
   // ---------- 账号 ----------
 
@@ -1052,7 +1044,7 @@ export const mockApi: Api = {
     await sleep(between(160, 300));
     const doomed = new Set(ids);
     accounts = accounts.filter((account) => !doomed.has(account.id));
-    for (const [address,id] of appleAliases) if (doomed.has(id)) appleAliases.delete(address);
+    aliasBook.forget(doomed);
     emit("accounts://changed", null);
     emit("servers://changed", null);
   },
@@ -1431,7 +1423,7 @@ export const mockApi: Api = {
   async imapPreset(email) {
     await sleep(between(120, 260));
     const domain = domainOf(email);
-    if (!domain || isApplePrivateDomain(domain) || appleAliases.has(email.trim().toLowerCase())) return null;
+    if (!domain || isApplePrivateDomain(domain) || aliasBook.exactKind(email)) return null;
     return IMAP_PRESETS[domain] ?? null;
   },
 

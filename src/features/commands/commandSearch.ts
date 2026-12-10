@@ -1,4 +1,4 @@
-// 命令面板的检索：把命令、邮箱、分组按输入的词打分排序。纯函数，单元测试直接 import，运行时不 import 任何东西。
+// 命令面板的检索：把命令、邮箱、别名、分组按输入的词打分排序。纯函数，单元测试直接 import，运行时不 import 任何东西。
 // 不做拼音和子序列模糊匹配：每个词必须在文字里原样出现。
 
 /** NFKC 规范化（全角的 Ｑ 也能匹配 q）、小写、合并空白、去掉首尾空白 */
@@ -73,16 +73,18 @@ export function topMatches<T extends Searchable>(items: readonly T[], terms: rea
   return { items: top.map((entry) => entry.item), total };
 }
 
-/** 跳转的目标：一个邮箱，或一个分组（id 为 null 是「未分组」） */
+/** 跳转的目标：一个邮箱、一个别名（id 是收信邮箱），或一个分组（id 为 null 是「未分组」） */
 export interface JumpEntry extends Searchable {
-  kind: "account" | "group";
+  kind: "account" | "group" | "alias";
   id: number | null;
-  /** 显示的主文字：邮箱地址或组名 */
+  /** 显示的主文字：邮箱地址、别名地址或组名 */
   label: string;
-  /** 显示的副文字：邮箱的备注和所在分组 */
+  /** 显示的副文字：邮箱的备注和所在分组；别名的备注和收信邮箱 */
   detail: string;
-  /** 分组里有几个邮箱；邮箱条目为 0 */
+  /** 分组里有几个邮箱；邮箱和别名条目为 0 */
   count: number;
+  /** 别名条目：打开收信邮箱后按这个地址筛选 */
+  address?: string;
 }
 
 interface AccountLike {
@@ -96,12 +98,19 @@ interface GroupLike {
   id: number;
   name: string;
 }
+interface AliasLike {
+  address: string;
+  accountId: number;
+  note: string | null;
+}
 
 /**
  * 建跳转用的索引。邮箱的主要文字是地址，次要文字是备注和显示名；不放分组名，免得输入组名时刷出一堆邮箱。
  * 指向已删除分组的邮箱和侧栏一样算未分组；有未分组的邮箱时加一条「未分组」。
+ * 别名的主要文字是别名地址，次要文字是备注和收信邮箱；收信邮箱已不在的别名不列。
  */
-export function buildJumpIndex(accounts: readonly AccountLike[], groups: readonly GroupLike[], ungroupedLabel: string): { accounts: JumpEntry[]; groups: JumpEntry[] } {
+export function buildJumpIndex(accounts: readonly AccountLike[], groups: readonly GroupLike[], ungroupedLabel: string, aliases: readonly AliasLike[] = []):
+  { accounts: JumpEntry[]; groups: JumpEntry[]; aliases: JumpEntry[] } {
   const names = new Map(groups.map((group) => [group.id, group.name]));
   const counts = new Map<number | null, number>();
   const accountEntries = accounts.map((account): JumpEntry => {
@@ -122,38 +131,54 @@ export function buildJumpIndex(accounts: readonly AccountLike[], groups: readonl
   if (ungrouped > 0) {
     groupEntries.push({ kind: "group", id: null, label: ungroupedLabel, detail: "", count: ungrouped, primary: normalizeText(ungroupedLabel), secondary: "" });
   }
-  return { accounts: accountEntries, groups: groupEntries };
+  const emails = new Map(accounts.map((account) => [account.id, account.email]));
+  const aliasEntries = aliases.flatMap((alias): JumpEntry[] => {
+    const mailbox = emails.get(alias.accountId);
+    if (mailbox === undefined) return [];
+    return [{
+      kind: "alias", id: alias.accountId, label: alias.address, address: alias.address, count: 0,
+      detail: [alias.note, "→ " + mailbox].filter(Boolean).join(" · "),
+      primary: normalizeText(alias.address), secondary: normalizeText([alias.note ?? "", mailbox].join(" ")),
+    }];
+  });
+  return { accounts: accountEntries, groups: groupEntries, aliases: aliasEntries };
 }
 
 export const ACCOUNT_LIMIT = 8;
 export const GROUP_LIMIT = 5;
+export const ALIAS_LIMIT = 5;
 
 export type ResultSection<C> =
   | { key: "commands"; items: C[] }
-  | { key: "groups" | "accounts"; items: JumpEntry[] };
+  | { key: "groups" | "accounts" | "aliases"; items: JumpEntry[] };
 
 /**
- * 排出面板里的几节结果。查询为空时只列命令；查询里有 @ 时邮箱排最前，否则命令在前。
- * 邮箱最多 8 个、分组最多 5 个，命令不限；moreAccounts、moreGroups 是没显示出来的符合条件的邮箱数和分组数。
+ * 排出面板里的几节结果。查询为空时只列命令；查询里有 @ 时依次是邮箱、别名、分组、命令，否则命令在前、别名排最后。
+ * 邮箱最多 8 个、别名和分组各最多 5 个，命令不限；moreAccounts、moreGroups、moreAliases 是没显示出来的符合条件的个数。
  */
 export function arrangeResults<C extends Searchable>(
-  input: { commands: readonly C[]; accounts: readonly JumpEntry[]; groups: readonly JumpEntry[] },
+  input: { commands: readonly C[]; accounts: readonly JumpEntry[]; groups: readonly JumpEntry[]; aliases?: readonly JumpEntry[] },
   query: string,
-): { sections: ResultSection<C>[]; moreAccounts: number; moreGroups: number } {
+): { sections: ResultSection<C>[]; moreAccounts: number; moreGroups: number; moreAliases: number } {
   const terms = splitQuery(query);
-  if (!terms.length) return { sections: input.commands.length ? [{ key: "commands", items: [...input.commands] }] : [], moreAccounts: 0, moreGroups: 0 };
+  if (!terms.length) return { sections: input.commands.length ? [{ key: "commands", items: [...input.commands] }] : [], moreAccounts: 0, moreGroups: 0, moreAliases: 0 };
   const commands = topMatches(input.commands, terms, Infinity).items;
   const groups = topMatches(input.groups, terms, GROUP_LIMIT);
   const accounts = topMatches(input.accounts, terms, ACCOUNT_LIMIT);
-  const all: Record<"commands" | "groups" | "accounts", ResultSection<C>> = {
+  const aliases = topMatches(input.aliases ?? [], terms, ALIAS_LIMIT);
+  const all: Record<"commands" | "groups" | "accounts" | "aliases", ResultSection<C>> = {
     commands: { key: "commands", items: commands },
     groups: { key: "groups", items: groups.items },
     accounts: { key: "accounts", items: accounts.items },
+    aliases: { key: "aliases", items: aliases.items },
   };
-  const order = terms.some((term) => term.includes("@")) ? (["accounts", "groups", "commands"] as const) : (["commands", "groups", "accounts"] as const);
+  const order = terms.some((term) => term.includes("@"))
+    ? (["accounts", "aliases", "groups", "commands"] as const)
+    : (["commands", "groups", "accounts", "aliases"] as const);
   return {
     sections: order.map((key) => all[key]).filter((section) => section.items.length > 0),
     moreAccounts: accounts.total - accounts.items.length,
     moreGroups: groups.total - groups.items.length,
+    moreAliases: aliases.total - aliases.items.length,
   };
 }

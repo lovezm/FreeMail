@@ -10,10 +10,11 @@ import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
 import { currentMailId, emptyMailSelection, keyboardTargets, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection, seenToggle, stepCursor } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { StatusDot } from "@/features/accounts/StatusDot";
-import { useAppleAliases } from "@/features/apple-mail/AppleAliases";
+import { aliasVia, recipientOptions } from "@/features/aliases/aliasMatch";
+import { FOUND_KEY, useAliases } from "@/features/aliases/useAliases";
 import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
-import { api, type AccountDto, type MailFolder, type MailQuery, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
+import { api, type AccountDto, type MailAlias, type MailFolder, type MailQuery, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
 import { accountLabel, statusOf } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { errorMessage } from "@/lib/errors";
@@ -52,16 +53,13 @@ export function MessageListPane() {
   useEffect(() => {
     if (viewing !== undefined && unviewed) void api.accountMarkViewed([viewing]).catch(() => {});
   }, [viewing, unviewed]);
-  // 只看单个账号、而且它有关联的隐藏地址时，可以按收件地址筛选
-  const aliases = useAppleAliases().data;
+  // 只看单个账号、而且别名簿里有它的别名时，可以按收件地址筛选
+  const aliases = useAliases().data;
   const filter = useReader((s) => s.recipient);
   const setRecipient = useReader((s) => s.setRecipient);
   const recipient = single && filter?.accountId === single.id ? filter.address : null;
-  const addresses = useMemo(() => {
-    if (!single) return [];
-    const owned = (aliases ?? []).filter((a) => a.accountId === single.id).map((a) => a.address.toLowerCase());
-    return [...new Set(recipient ? [...owned, recipient] : owned)].sort();
-  }, [aliases, single, recipient]);
+  const options = useMemo(() => single ? recipientOptions(aliases ?? [], single.id, recipient, (address) => t("aliases.wholeDomainOption", { address })) : [],
+    [aliases, single, recipient, t]);
   const search = useReader((s) => s.search);
   const jumps = useReader((s) => s.jumps);
   // 「今天」从当天零点算起；程序开过了夜，下一次刷新界面时跟着换
@@ -97,6 +95,8 @@ export function MessageListPane() {
     void qc.invalidateQueries({ queryKey: ["mail-list"] });
     void qc.invalidateQueries({ queryKey: ["mail-content"] });
     void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
+    // 新收下来的邮件可能带来没登记过的收件地址
+    void qc.invalidateQueries({ queryKey: FOUND_KEY });
   }, [completedId, qc]);
 
   return <div className="flex h-full min-h-0 flex-col">
@@ -135,12 +135,12 @@ export function MessageListPane() {
         onClick={() => setFolder(f)} title={t(f === "all" ? "mail.allHint" : "mail.folder." + f)}
         className="rounded-md px-1 py-1 text-[11.5px] text-muted-foreground hover:bg-foreground/5 aria-pressed:bg-primary/10 aria-pressed:font-semibold aria-pressed:text-primary">{t("mail.folder." + f)}</button>)}
     </div>
-    {single && addresses.length > 0 && <label className="flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-[11.5px] text-muted-foreground">
+    {single && options.length > 0 && <label className="flex shrink-0 items-center gap-2 border-b px-3 py-1.5 text-[11.5px] text-muted-foreground">
       <span className="shrink-0">{t("mail.recipientFilter")}</span>
       <select aria-label={t("mail.recipientFilter")} value={recipient ?? ""} onChange={(e) => setRecipient(e.target.value ? { accountId: single.id, address: e.target.value } : null)}
         className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-1.5 text-[12px] text-foreground">
         <option value="">{t("mail.recipientAll")}</option>
-        {addresses.map((address) => <option key={address} value={address}>{address}</option>)}
+        {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
       </select>
     </label>}
     <MailSearchBar />
@@ -196,9 +196,13 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   const markSeen = useMarkSeen();
   const query = useQuery({ queryKey: ["mail-list", scope, folder, recipient, filter, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE, recipient, filter),
     staleTime: 0, gcTime: 60000 });
-  // 寄给已登记隐藏地址的邮件，在列表里标出是寄给哪个别名的
-  const aliases = useAppleAliases().data;
-  const aliasSet = useMemo(() => new Set((aliases ?? []).map((a) => a.address.toLowerCase())), [aliases]);
+  // 寄给别名、加号地址或整域登记的地址的邮件，在列表里标出是寄给哪个地址的
+  const aliases = useAliases().data;
+  const aliasesByAccount = useMemo(() => {
+    const byAccount = new Map<number, MailAlias[]>();
+    for (const alias of aliases ?? []) byAccount.set(alias.accountId, [...(byAccount.get(alias.accountId) ?? []), alias]);
+    return byAccount;
+  }, [aliases]);
   const items = query.data?.items ?? NO_MAIL;
   const pageIds = useMemo(() => items.map(row => row.id), [items]);
   const pageIdsRef = useRef(pageIds);
@@ -339,7 +343,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
       const reading = selected?.scope === key && selected.row.id === row.id;
       const checked = marked.ids.has(row.id);
       const subject = row.subject || t("mail.noSubject");
-      const via = row.recipients?.find((r) => aliasSet.has(r.address))?.address;
+      const via = aliasVia(row, row.email, aliasesByAccount.get(row.accountId) ?? []);
       return <li key={row.id} data-mail-row={row.id} onContextMenu={(e) => {
         const el = e.target instanceof Element ? e.target.closest<HTMLElement>("button, input") : null;
         trigger.current = el ?? e.currentTarget.querySelector("button");
@@ -367,7 +371,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
           <span className="truncate text-[12px] text-muted-foreground">{row.sender || t("mail.noSender")}</span>
           <time className="shrink-0 text-[10.5px] text-faint tabular-nums">{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></span>
           <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
-          <span title={row.folder} className="block truncate text-[11px] text-faint">{via && <><span data-mail-alias className="text-primary/80">{t("mail.viaAlias", { address: via })}</span> · </>}{row.email} · {t("mail.folder." + row.kind)}</span>
+          <span title={row.folder} className="block truncate text-[11px] text-faint">{via && <><span data-mail-alias className="text-primary/80">{via.alias?.note ? t("mail.viaAliasNote", { address: via.address, note: via.alias.note }) : t("mail.viaAlias", { address: via.address })}</span> · </>}{row.email} · {t("mail.folder." + row.kind)}</span>
         </span>
       </button><RowVerification row={row} /></li>;
     })}

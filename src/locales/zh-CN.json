@@ -3,7 +3,7 @@
     "title": "Apple 隐私邮箱 · 隐藏邮件地址",
     "search": "苹果隐私邮箱 Apple iCloud 隐藏邮箱 隐藏邮件地址 隐私邮箱 Hide My Email 转发",
     "summary": "转发服务，不是独立的收发服务器。查看或关联实际收件邮箱。",
-    "directoryIntro": "管理已在 Apple 创建的隐藏地址与本机收件账号的对应关系。",
+    "directoryIntro": "苹果隐藏地址登记在别名簿里，这里先按苹果类型筛选；改成全部类型可以看到其他别名和发现的地址。",
     "explain": "隐藏地址没有独立的收件箱或密码。请在 Apple 的「隐藏邮件地址」设置里查看「转发至」，然后关联同一个收件邮箱；邮件会出现在那个邮箱里。",
     "oneRelay": "1 项转发服务",
     "primary": "iCloud 主邮箱",
@@ -11,22 +11,101 @@
     "addressKind": "这个 iCloud 地址的用途",
     "primaryHint": "主邮箱使用 Apple 账户生成的 App 专用密码。如果这个地址用于隐藏身份，请选「隐藏邮件地址」。",
     "localOnly": "仅保存本机对应关系，不创建 Apple 地址，也不会更改 Apple 的转发设置。",
-    "address": "已在 Apple 创建的隐藏地址",
-    "accepted": "请输入完整的 iCloud 隐藏地址或「通过 Apple 登录」的隐私转发地址。",
     "destination": "实际接收转发邮件的账号",
     "pick": "请选择 Apple 设置中指定的收件邮箱",
+    "addDestination": "先添加实际收件邮箱"
+  },
+  "aliases": {
+    "title": "别名簿",
+    "intro": "登记寄到别名、加号地址或整个域名的邮件实际在哪个邮箱里收。只保存在本机，不会在服务商那里创建或修改别名。",
+    "tabsLabel": "别名簿页面",
+    "tabs": {
+      "saved": "已登记（{{count}}）",
+      "found": "发现的地址"
+    },
+    "search": "搜索地址、备注或收信邮箱",
+    "accountFilter": "按邮箱筛选",
+    "allAccounts": "全部邮箱",
+    "kindFilter": "按类型筛选",
+    "allKinds": "全部类型",
+    "kinds": {
+      "apple": "苹果隐藏地址",
+      "plus": "加号别名",
+      "domain": "整个域名",
+      "other": "其他"
+    },
+    "kindHints": {
+      "plus": "形如 name+shop@example.com。邮箱自己的加号地址不登记也能认出；登记后可以写备注，也会出现在收件地址筛选里。",
+      "domain": "写成 *@域名：寄到这个域名下任何地址的邮件都在所选邮箱里收（也就是常说的「域名全收」）。同域名已添加的邮箱不受影响；公共邮箱的域名不能整域登记。",
+      "other": "服务商提供的别名、从别处转发过来的地址等，寄给它的邮件在所选邮箱里收。"
+    },
+    "form": {
+      "title": "登记别名",
+      "address": "别名地址",
+      "placeholder": "alias@example.com 或 *@mydomain.example",
+      "kind": "类型",
+      "mailbox": "收信邮箱",
+      "pickMailbox": "请选择收信邮箱",
+      "addMailbox": "添加邮箱",
+      "note": "备注",
+      "notePlaceholder": "可选，最多 64 个字",
+      "submit": "登记",
+      "saving": "正在登记…",
+      "saved": "已登记 {{address}}"
+    },
+    "empty": "还没有登记别名。",
+    "noMatch": "没有符合条件的别名。",
+    "mailboxLine": "收信邮箱 {{email}}",
+    "mailboxGone": "收信邮箱已不存在",
     "open": "打开收件邮箱",
-    "save": "保存本机关联",
-    "saveOpen": "关联并打开收件邮箱",
-    "loading": "正在读取本机关联…",
-    "readError": "读取本机账号或隐藏地址失败。",
-    "noDestinations": "请先添加实际接收转发邮件的邮箱，再为隐藏地址建立关联。",
-    "addDestination": "先添加实际收件邮箱",
-    "alreadyLinked": "已关联到 {{email}}",
-    "savedLinks": "已关联的隐藏地址（{{count}}）",
-    "noLinks": "尚未关联隐藏地址。",
-    "unlink": "解除 {{address}} 的本机关联",
-    "confirmUnlink": "确认解除"
+    "openLabel": "打开收件邮箱（{{address}}）",
+    "edit": "编辑",
+    "editLabel": "编辑别名 {{address}}",
+    "save": "保存",
+    "remove": "移除别名 {{address}}",
+    "confirmRemove": "确认移除",
+    "removeHint": "移除后，已经收下来的邮件留在原来的邮箱里，只是不再按这个别名标出和筛选。",
+    "more": "另有 {{count}} 条没有列出，用搜索缩小范围",
+    "wholeDomainOption": "{{address}}（整个域名）",
+    "isAlias": "这个地址已在别名簿里登记为别名，邮件在 {{email}} 里收。要作为登录账号添加，请先在别名簿里移除它。",
+    "openBook": "打开别名簿",
+    "localOnly": "别名只是本机的对应关系，不是可以登录的账号。",
+    "loading": "正在读取别名簿…",
+    "readError": "读取别名簿失败。",
+    "link": {
+      "save": "保存本机关联",
+      "saveOpen": "关联并打开收件邮箱",
+      "linkedTo": "已关联到 {{email}}",
+      "noDestinations": "请先添加实际收信的邮箱，再登记别名。"
+    },
+    "found": {
+      "intro": "收到的邮件里出现过、既不是已添加的邮箱也还没登记的收件地址，按出现次数排列。只统计已知收件人的收件箱和垃圾箱邮件；经由邮箱本身或已登记的地址收到的邮件里，一起收到的人不算。",
+      "showCovered": "显示已被整域登记或加号认出的地址",
+      "showDismissed": "显示已忽略的（{{count}}）",
+      "mailbox": "在 {{email}}",
+      "stats": "出现 {{count}} 次 · 最近 {{date}}",
+      "covered": "已归 {{rule}}",
+      "belongsTo": "加号地址跟着本体 {{base}} 走，邮件算在 {{email}} 里，不能登记到这个邮箱。",
+      "dismissedTag": "已忽略",
+      "register": "登记",
+      "registerLabel": "登记 {{address}}",
+      "registerDomain": "整域登记 {{address}}",
+      "view": "查看邮件",
+      "viewLabel": "查看邮件（寄给 {{address}}）",
+      "dismiss": "忽略",
+      "dismissLabel": "忽略 {{address}}",
+      "restore": "恢复",
+      "restoreLabel": "恢复 {{address}}",
+      "empty": "没有发现还没登记的地址。",
+      "emptyHint": "收取邮件以后，寄给转发地址、加号地址或邮件列表的邮件会让它们出现在这里。",
+      "noMatch": "没有符合条件的地址。",
+      "hidden": "另有 {{count}} 个已被认出或已忽略的地址没有显示",
+      "limit": "只列出了出现最多的 {{count}} 个地址",
+      "manyMailboxes": "共有 {{count}} 个邮箱。统计全部邮箱要读取所有邮件，可能要等一会儿；也可以先在上方选一个邮箱，只统计它。",
+      "scanAll": "统计全部邮箱",
+      "loading": "正在统计收件地址…",
+      "error": "统计收件地址失败。"
+    }
   },
   "mail": {
     "settings": "收发设置",
@@ -296,7 +375,8 @@
       "confirmButton": "标为已读",
       "done": "已将 {{count}} 封标为已读",
       "none": "没有未读邮件"
-    }
+    },
+    "viaAliasNote": "寄给 {{address}}（{{note}}）"
   },
   "common": {
     "cancel": "取消",
@@ -900,13 +980,14 @@
     },
     "condition": {
       "title": "条件",
-      "hint": "都不填就是所有新邮件。一个框里可以写多个词，用逗号、顿号或换行分开，命中任意一个就算；填了几个框就要同时满足。不分大小写。",
+      "hint": "都不填就是所有新邮件。一个框里可以写多个词，用逗号、顿号或换行分开，命中任意一个就算；填了几个框就要同时满足。不分大小写。收件地址写 *@域名 表示这个域名下的任何地址；写完整地址时也包括它的加号地址。",
       "sender": "发件人包含",
       "subject": "主题包含",
       "recipient": "收件地址包含",
       "senderPlaceholder": "例如：no-reply@example.com, github",
       "subjectPlaceholder": "例如：验证码、登录",
-      "recipientPlaceholder": "寄给的地址或所在邮箱，例如别名",
+      "recipientPlaceholder": "寄给的地址或所在邮箱，例如别名、*@mydomain.example",
+      "fromAliases": "从别名簿添加",
       "verificationOnlyLabel": "只转发含验证码或验证链接的",
       "senderHas": "发件人含 {{words}}",
       "subjectHas": "主题含 {{words}}",
@@ -930,8 +1011,8 @@
   },
   "commands": {
     "title": "命令面板",
-    "description": "搜索命令，或者输入邮箱地址、分组名直接跳过去。",
-    "placeholder": "搜索命令、邮箱或分组",
+    "description": "搜索命令，或者输入邮箱地址、别名、分组名直接跳过去。",
+    "placeholder": "搜索命令、邮箱、别名或分组",
     "listLabel": "命令与跳转",
     "sections": {
       "mail": "邮件",
@@ -939,11 +1020,13 @@
       "manage": "管理",
       "commands": "命令",
       "accounts": "邮箱",
-      "groups": "分组"
+      "groups": "分组",
+      "aliases": "别名"
     },
-    "empty": "没有匹配的命令、邮箱或分组",
+    "empty": "没有匹配的命令、邮箱、别名或分组",
     "moreAccounts": "另有 {{count}} 个邮箱也符合，多输入几个字可以缩小范围",
     "moreGroups": "另有 {{count}} 个分组也符合，多输入几个字可以缩小范围",
+    "moreAliases": "另有 {{count}} 个别名也符合，多输入几个字可以缩小范围",
     "groupCount": "{{count}} 个邮箱",
     "confirm": "确认",
     "back": "返回",
@@ -963,6 +1046,7 @@
       "filtering": "有搜索或筛选条件时不能用，先清除筛选"
     },
     "accountGone": "这个邮箱已经不在了",
+    "viewMailTo": "查看寄给 {{address}} 的邮件",
     "items": {
       "receiveCurrent": {
         "title": "收取当前范围的邮件",
@@ -1039,6 +1123,10 @@
       "openServers": {
         "title": "邮局服务器管理",
         "keywords": "邮局 服务器 端口 imap smtp server"
+      },
+      "openAliases": {
+        "title": "别名簿",
+        "keywords": "别名 别名簿 隐藏地址 苹果 加号 域名 通配 转发 alias hide my email"
       },
       "openLocalApi": {
         "title": "本地 API 服务",

@@ -3,8 +3,9 @@
 //! - 四段式 `邮箱----密码----client_id----refresh_token`：微软账号
 //! - 二段式 `邮箱----密码`：自定义邮局的账号
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use crate::alias::{self, AliasKind};
 use crate::imap::presets;
 
 pub const SEPARATOR: &str = "----";
@@ -54,10 +55,11 @@ enum Line {
 
 /// 解析整段文本。空行会被跳过，行号从 1 开始按原文计数。
 pub fn parse(text: &str) -> Parsed {
-    parse_with_aliases(text, &HashSet::new())
+    parse_with_aliases(text, &HashMap::new())
 }
 
-pub(crate) fn parse_with_aliases(text: &str, aliases: &HashSet<String>) -> Parsed {
+/// `aliases` 是别名簿里登记的完整地址（小写）和类型：这些地址不能作为账号导入。
+pub(crate) fn parse_with_aliases(text: &str, aliases: &HashMap<String, AliasKind>) -> Parsed {
     let mut parsed = Parsed::default();
     let mut seen = HashSet::new();
 
@@ -99,12 +101,12 @@ pub(crate) fn parse_with_aliases(text: &str, aliases: &HashSet<String>) -> Parse
     parsed
 }
 
-fn parse_line(line: &str, line_no: usize, aliases: &HashSet<String>) -> Result<Line, String> {
+fn parse_line(line: &str, line_no: usize, aliases: &HashMap<String, AliasKind>) -> Result<Line, String> {
     let parts: Vec<&str> = line.split(SEPARATOR).map(str::trim).collect();
 
     let email = parts[0];
-    if !aliases.is_empty() && aliases.contains(&email.to_ascii_lowercase()) {
-        return Err(presets::apple_hidden_hint().into());
+    if let Some(kind) = aliases.get(&email.to_ascii_lowercase()) {
+        return Err(alias::login_hint(*kind).into());
     }
     if let Some(hint) = crate::model::domain_of(email)
         .filter(|_| looks_like_email(email))

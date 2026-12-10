@@ -99,9 +99,9 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 
 | Parameter | Used by | Meaning |
 | --- | --- | --- |
-| `email` | Every mail endpoint; required | A mailbox address, or a linked Hide My Email address. Case-insensitive. A plus sign in the address may be written as `+` or `%2B`. |
+| `email` | Every mail endpoint; required | A mailbox address, an address registered in the alias book, a plus address, any address at a domain registered as a whole, or `*@domain` itself. Case-insensitive. A plus sign in the address may be written as `+` or `%2B`. See "Aliases, plus addresses, and domain mail". |
 | `token` | Required when authentication is on | The access key, or this mailbox's token |
-| `folder` | All but "one specific message" | `all` (default: Inbox plus Junk), `inbox`, `junk`, or `sent` |
+| `folder` | All but "one specific message" | `all` (default: Inbox plus Junk), `inbox`, `junk`, or `sent`. `sent` is not allowed when `email` is an alias, plus address, or domain address; see "Aliases, plus addresses, and domain mail" |
 | `limit` | List | Messages per page, 1 to 100, default 20 |
 | `offset` | List | How many messages to skip, default 0 |
 | `refresh` | All but "one specific message" | `1` fetches new mail from the mail server before answering; see below |
@@ -125,6 +125,7 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=TOKE
   "ok": true,
   "email": "user@example.com",
   "account": "user@example.com",
+  "via": "account",
   "total": 37,
   "offset": 0,
   "limit": 2,
@@ -203,6 +204,7 @@ curl 'http://127.0.0.1:18765/api/code?email=user@example.com&token=TOKEN'
   "ok": true,
   "email": "user@example.com",
   "account": "user@example.com",
+  "via": "account",
   "code": "482913",
   "link": "https://example.org/verify?t=abc",
   "mail": { "id": 412, "subject": "Your verification code", "from": "Example <no-reply@example.org>", "timestamp": 1796523600000 }
@@ -266,9 +268,24 @@ If a fetch ran during the wait, `refresh` describes how fetching went over that 
 
 One mailbox can have at most 4 requests waiting at once; further ones get 429. Set your client's timeout somewhat longer than `wait`.
 
-### Hide My Email addresses
+### Aliases, plus addresses, and domain mail
 
-`email` may be an Apple Hide My Email address that is linked to a receiving account in FreeMail. The answer then contains only the mail **addressed to that alias**, and `account` is the real receiving account. An alias's token is computed from the alias itself; it cannot read mail in that account that was addressed elsewhere.
+`email` does not have to be a sign-in account. FreeMail looks for the receiving mailbox in this order and stops at the first match:
+
+| Order | `email` is | Receiving mailbox | Mail returned | `via` |
+| --- | --- | --- | --- | --- |
+| 1 | A mailbox you added | That mailbox | All mail in that mailbox | `account` |
+| 2 | An address registered in the alias book (Apple hidden address, plus alias, or other), or a registered `*@domain` itself | The registered receiving mailbox | Only mail **addressed to that address**; for `*@domain`, mail addressed to any address at that domain | `alias`; `domain` for `*@domain` |
+| 3 | A plus address `name+tag@domain` whose base `name@domain` is a mailbox you added or a registered full address. With several plus signs, they are removed one at a time from the end: `a+b+c@domain` checks `a+b@domain` first and then `a@domain`, and the first match wins | The mailbox of the base address | Only mail addressed to that plus address | `plus` |
+| 4 | Any address at a domain registered as a whole | The registered receiving mailbox | Only mail addressed to that address | `domain` |
+
+- `account` in the answer is the real receiving mailbox, and `via` tells which rule found it.
+- A whole-domain registration never overrides a real account at the same domain: if `colleague@mydomain.example` has been added, it matches rule 1.
+- "Addressed to" looks at the To, Cc, and delivery addresses in the message headers. A full address also covers its plus variants (`shop@example.com` also matches `shop+2fa@example.com`); `*@domain` matches only that exact domain, not its subdomains.
+- Aliases, plus addresses, and domain addresses cover **incoming** mail only (Inbox and Junk): `folder=sent` returns 400, and reading a sent message with `/api/mail?id=` returns 404. Otherwise a token for `*@domain` could read everything you sent to anyone at that domain. To read sent mail, use the receiving mailbox itself.
+- Messages cached before the upgrade whose recipients have not been filled in yet do not show who they were sent to, so these addresses cannot find them until that mailbox is fetched once.
+- A per-mailbox token is always computed from **the address written in the request**: the token for `shop@mydomain.example` reads only the mail addressed to it, not the receiving mailbox itself or any other address, and the receiving mailbox's own token cannot read its plus addresses. The token for `*@mydomain.example` reads all of that mailbox's mail sent anywhere at the domain, so think before handing it out.
+- Aliases are registered only in the local alias book; FreeMail never creates or changes aliases at the provider.
 
 ### Mailbox list
 
@@ -277,8 +294,22 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
 ```
 
 ```json
-{ "ok": true, "accounts": [{ "email": "user@example.com", "aliases": ["sample-alias9x@icloud.com"] }] }
+{
+  "ok": true,
+  "accounts": [
+    {
+      "email": "user@example.com",
+      "aliases": ["*@mydomain.example", "sample-alias9x@icloud.com"],
+      "aliasDetails": [
+        { "address": "*@mydomain.example", "kind": "domain", "note": "catch-all" },
+        { "address": "sample-alias9x@icloud.com", "kind": "apple", "note": null }
+      ]
+    }
+  ]
+}
 ```
+
+`aliases` lists the alias addresses that belong to the mailbox; `aliasDetails` adds each one's kind (`apple` Apple hidden address, `plus` plus alias, `domain` whole domain, `other` other) and note.
 
 ## Errors
 
@@ -287,7 +318,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
 | 400 | `bad_request` | A parameter is missing or invalid |
 | 401 | `unauthorized` | No token, or the wrong token. Does not reveal whether the mailbox exists |
 | 403 | `forbidden` | The request was made from a web page; or, without authentication, it used a domain name or asked for the mailbox list |
-| 404 | `not_found` | No such mailbox, message, or endpoint |
+| 404 | `not_found` | No such mailbox, message, or endpoint. If the address is an alias, register it in the alias book first |
 | 405 | `method_not_allowed` | A method other than GET |
 | 429 | `too_many_requests` | This mailbox already has 4 requests with `wait` pending. Try again when one of them ends |
 | 500 | `internal` | Reading local data failed |

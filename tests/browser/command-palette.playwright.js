@@ -9,7 +9,7 @@
 // 在面板里要再确认（确认按钮的说明指向问题和范围）、Esc 回到列表；输入法组字时不查也不执行；
 // 选中邮箱和看已发送时单独列出的「收取当前范围」（标题、收取的范围和文件夹）；三千个邮箱里按地址、两个词、域名跳转，
 // 跳到折叠的分组和被侧栏搜索挡住的邮箱，跳到分组、空分组、未分组，没有匹配时的说明；
-// 侧栏「更多」菜单的六项、从菜单打开快捷键说明，侧栏拖到最窄时顶部按钮不越界。
+// 侧栏「更多」菜单的七项、从菜单打开快捷键说明，侧栏拖到最窄时顶部按钮不越界。
 // 在真实桌面程序里的点验、Windows 和 Linux 上的按键显示由维护者完成。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己带上参数刷新页面）：
 //   npx --package @playwright/cli playwright-cli -s=command-palette open http://localhost:1420
@@ -48,7 +48,7 @@ async (p) => {
     await p.locator("[role=option][data-account-id]").first().waitFor();
   };
   const palette = p.locator("[data-command-palette]");
-  const input = palette.getByRole("combobox", { name: "搜索命令、邮箱或分组" });
+  const input = palette.getByRole("combobox", { name: "搜索命令、邮箱、别名或分组" });
   const options = palette.locator("[role=option]");
   const command = id => palette.locator('[data-command="' + id + '"]');
   const active = () => p.evaluate(() => {
@@ -441,7 +441,7 @@ async (p) => {
   await until(async () => (await title()) === "未分组", "跳到未分组");
   await openPalette();
   await search("nobody-at-all@example.invalid");
-  await until(async () => (await palette.locator("[data-command-empty]").innerText().catch(() => "")) === "没有匹配的命令、邮箱或分组", "没有匹配时的说明");
+  await until(async () => (await palette.locator("[data-command-empty]").innerText().catch(() => "")) === "没有匹配的命令、邮箱、别名或分组", "没有匹配时的说明");
   await p.keyboard.press("Escape");
   await palette.waitFor({ state: "detached" });
 
@@ -450,8 +450,8 @@ async (p) => {
   const moreButton = p.getByRole("button", { name: "更多", exact: true });
   await moreButton.click();
   const items = await p.getByRole("menuitem").evaluateAll(els => els.map(el => el.getAttribute("aria-label") || el.textContent.replace(/[⌘?]|Ctrl|K$/g, "").trim()));
-  for (const name of ["邮局服务器管理", "本地 API 服务", "转发规则", "代理池", "命令面板", "键盘快捷键"]) assert(items.some(item => item.startsWith(name)), "更多菜单里缺少 " + name + "：" + items.join("、"));
-  assert(await p.locator("[data-more-item]").count() === 6, "更多菜单应有六项");
+  for (const name of ["邮局服务器管理", "别名簿", "本地 API 服务", "转发规则", "代理池", "命令面板", "键盘快捷键"]) assert(items.some(item => item.startsWith(name)), "更多菜单里缺少 " + name + "：" + items.join("、"));
+  assert(await p.locator("[data-more-item]").count() === 7, "更多菜单应有七项");
   await p.getByRole("menuitem", { name: /^键盘快捷键/ }).click();
   const help = p.locator("[role=dialog][data-shortcut-help]");
   await help.waitFor();

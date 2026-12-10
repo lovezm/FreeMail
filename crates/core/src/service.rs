@@ -1,6 +1,7 @@
 //! 面向界面层的操作入口。把存储、授权、探测这些部件组装起来，
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
+mod alias;
 mod forward;
 #[cfg(test)]
 mod forward_tests;
@@ -192,19 +193,6 @@ impl Core {
             forwarding: tokio::sync::Mutex::new(()),
             forward_pace: Mutex::new(HashMap::new()),
         }
-    }
-
-    // ---------- Apple 隐藏邮件地址（仅本机关联） ----------
-    pub fn apple_alias_list(&self) -> Result<Vec<crate::model::AppleMailAlias>> {
-        self.store.list_apple_aliases()
-    }
-
-    pub fn apple_alias_save(&self, address: &str, account_id: i64) -> Result<()> {
-        self.store.save_apple_alias(address, account_id)
-    }
-
-    pub fn apple_alias_remove(&self, address: &str) -> Result<()> {
-        self.store.remove_apple_alias(address)
     }
 
     // ---------- 账号 ----------
@@ -442,8 +430,7 @@ impl Core {
     // ---------- 导入 ----------
 
     fn parse_import(&self, text: &str) -> Result<Parsed> {
-        let aliases = self.store.list_apple_aliases()?.into_iter().map(|alias|alias.address).collect();
-        Ok(import::parse_with_aliases(text, &aliases))
+        Ok(import::parse_with_aliases(text, &self.store.exact_aliases()?))
     }
 
     pub fn import_preview(&self, text: &str, options: &ImportOptions) -> Result<ImportPreview> {
@@ -759,7 +746,7 @@ impl Core {
     // ---------- 单个自定义账号 ----------
 
     pub fn imap_preset(&self, email: &str) -> Result<Option<presets::ImapPreset>> {
-        if self.store.is_saved_apple_alias(email)? {
+        if self.store.exact_alias_kind(email)?.is_some() {
             return Ok(None);
         }
         Ok(presets::lookup(email))
@@ -875,12 +862,13 @@ impl Core {
         ))
     }
 
-    /// 已登记的隐藏地址不能充当密码或微软授权的登录账号。
+    /// 苹果转发地址和别名簿里登记的完整地址不能充当密码或微软授权的登录账号。整域登记不拦。
     fn check_login_address(&self, email: &str, domain: &str) -> Result<()> {
-        if presets::apple_relay_hint(domain).is_some()
-            || (domain == "icloud.com" && self.store.is_saved_apple_alias(email)?)
-        {
+        if presets::apple_relay_hint(domain).is_some() {
             return Err(Error::Invalid(presets::apple_hidden_hint().into()));
+        }
+        if let Some(kind) = self.store.exact_alias_kind(email)? {
+            return Err(Error::Invalid(crate::alias::login_hint(kind).into()));
         }
         Ok(())
     }
@@ -1018,6 +1006,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::alias::{AliasInput, AliasKind};
     use crate::http::fake::{FakeHttp, json};
     use crate::model::Channel;
     use crate::probe::tests::FakeTester;
@@ -1802,7 +1791,7 @@ mod tests {
     async fn 已登记的苹果隐藏地址不会作为登录账号而普通主邮箱仍匹配() {
         let (core, store, _)=core_with(FakeTester::default());
         let target=store.insert_account(&NewAccount::microsoft("inbox@example.test",None),&[]).unwrap();
-        core.apple_alias_save("hidden@icloud.com",target).unwrap();
+        core.alias_save(&AliasInput { address: "hidden@icloud.com".into(), account_id: target, kind: AliasKind::Apple, note: None }, false).unwrap();
         let mut input=imap_input(1);
         input.email="Hidden@iCloud.com".into();
         assert!(core.imap_preset(&input.email).unwrap().is_none());
@@ -1819,8 +1808,43 @@ mod tests {
         let mixed=core.import_preview("Hidden@iCloud.com----test\nprimary@icloud.com----test",&AUTO).unwrap();
         assert_eq!((mixed.valid,mixed.invalid.len()),(1,1));
         assert_eq!(core.list_accounts().unwrap().len(),1);
-        core.apple_alias_remove("hidden@icloud.com").unwrap();
+        core.alias_remove("hidden@icloud.com").unwrap();
         assert!(core.imap_preset("hidden@icloud.com").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn 登记成别名的普通地址不能登录_整域登记不挡() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let target = store.insert_account(&NewAccount::microsoft("inbox@example.test", None), &[]).unwrap();
+        let save = |address: &str, kind| core.alias_save(&AliasInput { address: address.into(), account_id: target, kind, note: None }, false);
+        save("team@forward.example.net", AliasKind::Other).unwrap();
+        save("inbox+shop@example.test", AliasKind::Plus).unwrap();
+        save("*@catchall.example", AliasKind::Domain).unwrap();
+        let hint = |result: Result<_>| matches!(result, Err(Error::Invalid(s)) if s == crate::alias::ALIAS_LOGIN_HINT);
+        for address in ["Team@Forward.example.net", "inbox+SHOP@example.test"] {
+            let mut input = imap_input(1);
+            input.email = address.into();
+            assert!(core.imap_preset(address).unwrap().is_none(), "{address}");
+            assert!(hint(core.test_imap(&input).await.map(|_| ())), "{address}");
+            assert!(hint(core.add_imap(&input).await.map(|_| ())), "{address}");
+            assert!(hint(core.begin_ms_login(LoginMode::Imap, Some(address)).await.map(|_| ())), "{address}");
+            for text in [format!("{address}----test"), four_part(address, "test")] {
+                let preview = core.import_preview(&text, &AUTO).unwrap();
+                assert_eq!((preview.valid, preview.invalid.len()), (0, 1));
+                assert_eq!(preview.invalid[0].reason, crate::alias::ALIAS_LOGIN_HINT);
+                let inserted = core.import_insert(&text, &AUTO).unwrap();
+                assert!(inserted.added.is_empty() && inserted.invalid == 1);
+            }
+        }
+        // 整域登记不拦同域名的真实账号
+        assert!(core.imap_preset("someone@catchall.example").unwrap().is_some());
+        let text = four_part("someone@catchall.example", "test");
+        assert_eq!(core.import_preview(&text, &AUTO).unwrap().valid, 1);
+        assert_eq!(core.import_insert(&text, &AUTO).unwrap().added.len(), 1);
+        // 移除以后又能添加
+        core.alias_remove("team@forward.example.net").unwrap();
+        assert!(core.imap_preset("team@forward.example.net").unwrap().is_some());
+        assert_eq!(core.import_insert(&four_part("team@forward.example.net", "test"), &AUTO).unwrap().added.len(), 1);
     }
 
     #[tokio::test]

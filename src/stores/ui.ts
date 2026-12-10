@@ -3,7 +3,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { AccountDto, GroupDto } from "@/ipc";
+import type { AccountDto, AliasKind, GroupDto } from "@/ipc";
 
 export type AddAccountTab = "microsoft" | "import" | "imap";
 
@@ -36,6 +36,15 @@ export type NoteTarget = Pick<AccountDto, "id" | "email" | "note">;
 export type ProxyRouteTarget =
   | { kind: "accounts"; accounts: Pick<AccountDto, "id" | "email" | "proxy">[] }
   | { kind: "group"; group: GroupDto };
+
+/** 打开别名簿时先停在哪一页、按什么筛选 */
+export interface AliasBookOptions {
+  tab?: "saved" | "found";
+  kind?: AliasKind;
+  accountId?: number | null;
+  /** 先填进搜索框的字，比如某个地址 */
+  search?: string;
+}
 
 /** 批量窗口只冻结目标身份，不保留账号的凭据或整条邮件。 */
 export type AccountActionTarget = Pick<AccountDto, "id" | "email" | "provider">;
@@ -71,6 +80,8 @@ interface UiState {
   proxyPoolOpen: boolean;
   /** 邮局服务器管理窗口；侧栏的「更多」菜单和命令面板都能打开它 */
   serverManagerOpen: boolean;
+  /** 别名簿窗口；侧栏的「更多」菜单和命令面板都能打开它 */
+  aliasBook: AliasBookOptions | null;
   /** 收发设置窗口；邮件列表顶部的按钮和命令面板都能打开它 */
   receiveSettingsOpen: boolean;
   /** 命令面板 */
@@ -122,6 +133,8 @@ interface UiState {
   closeProxyPool(): void;
   openServerManager(): void;
   closeServerManager(): void;
+  openAliasBook(options?: AliasBookOptions): void;
+  closeAliasBook(): void;
   openReceiveSettings(): void;
   closeReceiveSettings(): void;
   openPalette(): void;
@@ -163,6 +176,7 @@ export const useUi = create<UiState>()(
       proxyRoute: null,
       proxyPoolOpen: false,
       serverManagerOpen: false,
+      aliasBook: null,
       receiveSettingsOpen: false,
       paletteOpen: false,
       shortcutHelpOpen: false,
@@ -267,6 +281,8 @@ export const useUi = create<UiState>()(
       closeProxyPool: () => set({ proxyPoolOpen: false }),
       openServerManager: () => set({ serverManagerOpen: true }),
       closeServerManager: () => set({ serverManagerOpen: false }),
+      openAliasBook: (options = {}) => set({ aliasBook: { ...options } }),
+      closeAliasBook: () => set({ aliasBook: null }),
       openReceiveSettings: () => set({ receiveSettingsOpen: true }),
       closeReceiveSettings: () => set({ receiveSettingsOpen: false }),
       openPalette: () => set({ paletteOpen: true }),

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Store;
+use crate::alias::AddressMatch;
 use crate::model::{Account, now_ms};
 use crate::receive::{
     FetchedMail, FolderKind, FolderState, FolderView, LocalState, MailContent, MailFilter, MailLocator, MailPage, MailRow,
@@ -387,8 +388,8 @@ impl Store {
         self.mail_list_for(scope, folder, None, offset, limit)
     }
 
-    /// 与 `mail_list` 相同；给出 `recipient` 时只返回邮件头里有这个收件地址的邮件
-    /// （收件人、抄送或投递地址，不分大小写）。旧缓存不知道收件人，不会被选中。
+    /// 与 `mail_list` 相同；给出 `recipient` 时只返回邮件头里有这个收件地址（或它的加号变体，
+    /// `*@域名` 是这个域名下的任何地址）的邮件：收件人、抄送或投递地址，不分大小写。旧缓存不知道收件人，不会被选中。
     pub fn mail_list_for(
         &self,
         scope: &MailScope,
@@ -418,10 +419,19 @@ impl Store {
         fn given(text: Option<&str>) -> Option<&str> {
             text.map(str::trim).filter(|text| !text.is_empty())
         }
-        let recipient = given(filter.recipient).map(str::to_lowercase);
-        let recipient_filter = match recipient {
-            Some(_) => "m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?2)",
-            None => "?2 IS NULL",
+        // 收件地址：完整地址连同它的加号变体，或者 `*@域名` 整个域名
+        let rule = given(filter.recipient).and_then(AddressMatch::parse);
+        let (recipient, recipient_like) = rule.as_ref().map(AddressMatch::sql_args).unwrap_or_default();
+        let recipient_filter = match rule {
+            // 完整地址和加号变体的开头是定的，按收件地址索引直接找到这些邮件
+            Some(AddressMatch::Exact(_)) => {
+                "m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?2 OR address LIKE ?11 ESCAPE '\\')"
+            }
+            // 整个域名的 LIKE 用不上地址索引：逐封看范围内邮件自己的收件地址，不扫全库
+            Some(AddressMatch::Domain(_)) => {
+                "?2 IS NULL AND EXISTS (SELECT 1 FROM mail_recipients r WHERE r.mail_id=m.id AND r.address LIKE ?11 ESCAPE '\\')"
+            }
+            None => "?2 IS NULL AND ?11 IS NULL",
         };
         // 数据库自带的 lower 只管英文字母，要找的文字也只把英文字母转成小写，两边才对得上
         let sender = given(filter.sender).map(str::to_ascii_lowercase);
@@ -470,12 +480,12 @@ impl Store {
             let conn = self.conn();
             total = conn.query_row(
                 &format!("SELECT count(*){base}"),
-                params![arg, recipient, sender, subject, filter.after, filter.newer_than, has, terms, addresses, unseen],
+                params![arg, recipient, sender, subject, filter.after, filter.newer_than, has, terms, addresses, unseen, recipient_like],
                 |r| r.get(0),
             )?;
             let sql = format!(
                 "SELECT {MAIL_ROW_COLUMNS}{base}
-                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?11 OFFSET ?12"
+                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?12 OFFSET ?13"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             sealed = stmt
@@ -491,6 +501,7 @@ impl Store {
                         terms,
                         addresses,
                         unseen,
+                        recipient_like,
                         limit as i64,
                         i64::try_from(offset).unwrap_or(i64::MAX)
                     ],
@@ -502,18 +513,21 @@ impl Store {
     }
 
     /// 按编号取一封邮件的列表信息，但只在它属于 `account_id` 时才给。
-    /// 给出 `recipient` 时还要求这封邮件是寄给这个地址的。
+    /// 给出 `recipient` 时还要求这封邮件是收进来的、寄给这个地址的（规则和 `mail_search` 一样：认加号变体和 `*@域名`），
+    /// 已发送的不给：别名只管收进来的邮件。
     pub fn mail_row_for(&self, account_id: i64, recipient: Option<&str>, id: i64) -> Result<Option<MailRow>> {
-        let recipient = recipient.map(|address| address.trim().to_lowercase());
+        let (recipient, recipient_like) = recipient.and_then(AddressMatch::parse).map(|rule| rule.sql_args()).unwrap_or_default();
         let sealed = self
             .conn()
             .query_row(
                 &format!(
                     "SELECT {MAIL_ROW_COLUMNS} FROM received_mail m JOIN accounts a ON a.id=m.account_id
                      WHERE m.id=?1 AND m.account_id=?2
-                       AND (?3 IS NULL OR m.id IN (SELECT mail_id FROM mail_recipients WHERE address=?3))"
+                       AND ((?3 IS NULL AND ?4 IS NULL)
+                            OR (m.kind <> 'sent' AND EXISTS (SELECT 1 FROM mail_recipients r
+                                WHERE r.mail_id=m.id AND (r.address=?3 OR r.address LIKE ?4 ESCAPE '\\'))))"
                 ),
-                params![id, account_id, recipient],
+                params![id, account_id, recipient, recipient_like],
                 sealed_row,
             )
             .optional()?;
@@ -1767,6 +1781,70 @@ mod tests {
         let junk = &db.mail_list(&only_a, FolderView::Junk, 0, 50)?.items[0];
         assert_eq!(junk.recipients.as_deref(), Some(&[][..]));
         assert!(!db.mail_states(a.id, "src", "junk")?[0].stale);
+        Ok(())
+    }
+
+    #[test]
+    fn 按别名筛选时认加号和整个域名() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "owner@example.test");
+        let messages: Vec<FetchedMail> = [
+            ("1", "shop@catchall.example"),
+            ("2", "bank+2fa@catchall.example"),
+            ("3", "x@sub.catchall.example"),
+            ("4", "x@catchall.example.evil"),
+            ("5", "owner+news@example.test"),
+            ("6", "owner@example.test"),
+            ("7", "first_last@example.org"),
+            ("8", "firstxlast@example.org"),
+            ("9", "first_last+tag@example.org"),
+            ("10", "firstxlast+tag@example.org"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (uid, address))| {
+            let mut mail = message(FolderKind::Inbox, uid, n as i64 + 1);
+            mail.recipients = vec![to(address)];
+            mail
+        })
+        .collect();
+        db.save_mail_page(&a, "r", "src", &messages)?;
+        let scope = MailScope::Accounts { ids: vec![a.id] };
+        let subjects = |recipient: &str| -> Result<Vec<String>> {
+            let mut found: Vec<String> =
+                db.mail_list_for(&scope, FolderView::All, Some(recipient), 0, 50)?.items.into_iter().map(|row| row.subject).collect();
+            found.sort();
+            Ok(found)
+        };
+        // 整个域名：不认子域名，也不认只是开头相同的域名
+        assert_eq!(subjects(" *@CatchAll.example ")?, ["1", "2"]);
+        // 完整地址认加号变体
+        assert_eq!(subjects("owner@example.test")?, ["5", "6"]);
+        assert_eq!(subjects("owner+news@example.test")?, ["5"]);
+        // 下划线不当通配符
+        assert_eq!(subjects("first_last@example.org")?, ["7", "9"]);
+        assert_eq!(subjects("*@example.org")?, ["10", "7", "8", "9"]);
+        assert!(subjects("*@nowhere.example")?.is_empty());
+
+        // 单封邮件按同样的规则判断
+        let id_of = |subject: &str| db.mail_list(&scope, FolderView::All, 0, 50).unwrap().items.into_iter().find(|r| r.subject == subject).unwrap().id;
+        assert!(db.mail_row_for(a.id, Some("*@catchall.example"), id_of("2"))?.is_some());
+        assert!(db.mail_row_for(a.id, Some("*@catchall.example"), id_of("3"))?.is_none());
+        assert!(db.mail_row_for(a.id, Some("owner@example.test"), id_of("5"))?.is_some());
+        assert!(db.mail_row_for(a.id, Some("first_last@example.org"), id_of("8"))?.is_none());
+        assert!(db.mail_row_for(a.id, Some("first_last@example.org"), id_of("10"))?.is_none());
+        assert!(db.mail_row_for(a.id, Some("first_last@example.org"), id_of("9"))?.is_some());
+        assert!(db.mail_row_for(a.id, None, id_of("8"))?.is_some());
+
+        // 已发送的邮件：界面上按收件地址筛选已发送照常能找到，但按别名取单封时不给
+        let mut sent = message(FolderKind::Sent, "sent", 20);
+        sent.recipients = vec![to("boss@catchall.example")];
+        db.save_mail_page(&a, "r", "src", &[sent])?;
+        let sent_rows = db.mail_list_for(&scope, FolderView::Sent, Some("*@catchall.example"), 0, 50)?.items;
+        assert_eq!(sent_rows.iter().map(|row| row.subject.as_str()).collect::<Vec<_>>(), ["sent"]);
+        assert!(db.mail_row_for(a.id, Some("*@catchall.example"), sent_rows[0].id)?.is_none());
+        assert!(db.mail_row_for(a.id, Some("boss@catchall.example"), sent_rows[0].id)?.is_none());
+        assert!(db.mail_row_for(a.id, None, sent_rows[0].id)?.is_some());
         Ok(())
     }
 

@@ -7,6 +7,7 @@ import type { ApiEvents, Unlisten } from "@/ipc";
 import { openMailFromNotice, RECEIVE_SETTINGS_KEY } from "@/features/mail/useMailbox";
 import { PROXIES_KEY } from "@/features/proxy/proxy";
 import { FORWARD_KEY } from "@/features/forward/forward";
+import { ALIASES_KEY, FOUND_KEY } from "@/features/aliases/useAliases";
 import { showError } from "@/lib/errors";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
@@ -63,7 +64,9 @@ export function useApiEvents(): void {
     const refreshAccounts = createRefresher(queryClient, ACCOUNTS_KEY);
     subscribe("accounts://changed", () => {
       refreshAccounts();
-      void queryClient.invalidateQueries({ queryKey: ["apple-aliases"] });
+      // 删邮箱时数据库级联删掉它的别名和忽略记录
+      void queryClient.invalidateQueries({ queryKey: ALIASES_KEY });
+      void queryClient.invalidateQueries({ queryKey: FOUND_KEY });
       void queryClient.invalidateQueries({ queryKey: ["mail-list"] });
       // 删邮箱、换分组、改代理设置都会改各代理"在用"的数字
       void queryClient.invalidateQueries({ queryKey: PROXIES_KEY });

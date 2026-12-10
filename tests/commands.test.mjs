@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
 import { allowShortcut, ariaShortcut, comboText, formatCombo, isTypingTarget, matchShortcut, MAIL_AREAS, shortcutDef, SHORTCUTS } from "../src/features/commands/shortcuts.ts";
-import { arrangeResults, buildJumpIndex, matchScore, normalizeText, splitQuery, topMatches } from "../src/features/commands/commandSearch.ts";
+import { ALIAS_LIMIT, arrangeResults, buildJumpIndex, matchScore, normalizeText, splitQuery, topMatches } from "../src/features/commands/commandSearch.ts";
 
 const key = (k, extra = {}) => ({ key: k, code: "", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...extra });
 const idOf = (e, mac, area) => matchShortcut(e, mac, area)?.def.id ?? null;
@@ -136,20 +136,21 @@ test("每个快捷键和命令的文案都写了", () => {
   }
   const commands = ["receiveCurrent", "receiveAll", "readAll", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
     "filterUnread", "filterToday", "filterVerification", "filterClear", "focusMailSearch", "focusAccountSearch",
-    "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "showShortcuts"];
+    "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "showShortcuts"];
   for (const id of commands) {
     assert.ok(zh.commands.items[id]?.title, "缺少命令标题：" + id);
     assert.ok(zh.commands.items[id]?.keywords, "缺少检索词：" + id);
   }
   assert.deepEqual(Object.keys(zh.commands.items).sort(), [...commands].sort(), "文案里有多余或缺少的命令");
-  for (const k of ["mail", "view", "manage", "commands", "accounts", "groups"]) assert.ok(zh.commands.sections[k], k);
+  for (const k of ["mail", "view", "manage", "commands", "accounts", "groups", "aliases"]) assert.ok(zh.commands.sections[k], k);
   for (const k of ["noMail", "noCode", "noScope", "receiveBusy", "title", "description", "or"]) assert.ok(zh.shortcuts[k], k);
   assert.ok(zh.mail.deleteModes.local.confirmCurrent && zh.mail.deleteModes.purge.confirmCurrent);
   assert.ok(zh.reading.shortcutHint.includes("{{palette}}"));
   // 说明窗口点名的「输入框里也能用的」就是表里标了 typing 的那两个
   assert.deepEqual(SHORTCUTS.filter(def => def.typing).map(def => def.id), ["palette", "accountSearch"]);
   assert.ok(zh.shortcuts.description.includes("{{palette}}") && zh.shortcuts.description.includes("{{search}}"));
-  assert.ok(zh.commands.on && zh.commands.current && zh.commands.moreGroups.includes("{{count}}"));
+  assert.ok(zh.commands.on && zh.commands.current && zh.commands.moreGroups.includes("{{count}}") && zh.commands.moreAliases.includes("{{count}}"));
+  assert.ok(zh.commands.viewMailTo.includes("{{address}}"));
 });
 
 test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对应的命令", () => {
@@ -166,6 +167,7 @@ test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对�
     [zh.mail.fetchShort, ["receiveAll", "receiveCurrent"]], ["收取当前范围", ["receiveCurrent"]], [zh.mail.readAll.button, ["readAll"]], ["全部已读", ["readAll"]],
     [zh.groups.createTitle, ["createGroup"]], [zh.mail.settings, ["openReceiveSettings"]], [zh.serverManager.title, ["openServers"]],
     [zh.localApi.title, ["openLocalApi"]], [zh.forward.title, ["openForward"]], [zh.proxy.pool.title, ["openProxyPool"]], [zh.shortcuts.title, ["showShortcuts"]],
+    [zh.aliases.title, ["openAliases"]], ["隐藏地址", ["openAliases"]], ["hide my email", ["openAliases"]], ["加号", ["openAliases"]],
     [zh.shortcuts.items.receive, ["receiveCurrent"]], [zh.shortcuts.items.help, ["showShortcuts"]], [zh.shortcuts.items.focusSearch, ["focusMailSearch"]],
     [zh.shortcuts.items.accountSearch, ["focusAccountSearch"]],
   ];
@@ -256,6 +258,34 @@ test("跳转索引与结果排列", () => {
   assert.equal(grouped.moreGroups, 4);
   assert.equal(grouped.moreAccounts, 0);
   assert.deepEqual(arrangeResults(input, "").moreGroups, 0);
+});
+
+test("别名跳转：收信邮箱、排序、数量上限", () => {
+  const aliases = [
+    { address: "team-1@forward.example.net", accountId: 1, note: "转发来的" },
+    { address: "*@catchall.example", accountId: 2, note: null },
+    { address: "gone@example.org", accountId: 404, note: null },
+    ...Array.from({ length: 9 }, (_, n) => ({ address: `shop${n}@alias.example`, accountId: 1, note: null })),
+  ];
+  const index = buildJumpIndex(accounts, groups, "未分组", aliases);
+  assert.equal(index.aliases.length, 11, "收信邮箱已不在的别名不列");
+  const team = index.aliases[0];
+  assert.deepEqual([team.kind, team.id, team.label, team.address, team.detail], ["alias", 1, "team-1@forward.example.net", "team-1@forward.example.net", "转发来的 · → alpha.one@example.com"]);
+  const input = { commands: [{ id: "openAliases", ...item("别名簿", "别名 alias") }], accounts: index.accounts, groups: index.groups, aliases: index.aliases };
+  // 有 @ 时依次是邮箱、别名、分组、命令
+  assert.deepEqual(arrangeResults(input, "team-").sections.map(s => [s.key, s.items[0].label ?? s.items[0].id]), [["aliases", "team-1@forward.example.net"]]);
+  const withAt = arrangeResults(input, "example @");
+  assert.deepEqual(withAt.sections.map(s => s.key), ["accounts", "aliases"]);
+  // 没有 @ 时别名排最后
+  assert.deepEqual(arrangeResults(input, "alias").sections.map(s => s.key), ["commands", "aliases"]);
+  // 备注和收信邮箱也能找到别名，但收信邮箱只算次要文字
+  assert.deepEqual(arrangeResults(input, "转发来的").sections.map(s => [s.key, s.items[0].label]), [["aliases", "team-1@forward.example.net"]]);
+  const many = arrangeResults(input, "shop");
+  assert.equal(many.sections.find(s => s.key === "aliases").items.length, ALIAS_LIMIT);
+  assert.equal(many.moreAliases, 9 - ALIAS_LIMIT);
+  assert.equal(arrangeResults(input, "").moreAliases, 0);
+  // 不传别名时和原来一样
+  assert.deepEqual(buildJumpIndex(accounts, groups, "未分组").aliases, []);
 });
 
 test("性能：两万个邮箱建索引和反复查询都够快", () => {

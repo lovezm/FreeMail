@@ -1,9 +1,9 @@
-// 命令面板本身：搜命令，或者输入邮箱地址、分组名直接跳过去。单独分块，启动后空闲时提前加载（见 CommandPalette.tsx）。
+// 命令面板本身：搜命令，或者输入邮箱地址、别名、分组名直接跳过去。单独分块，启动后空闲时提前加载（见 CommandPalette.tsx）。
 // 执行时先关面板，等面板交还焦点的那一刻再执行，免得和要打开的对话框抢焦点。
 
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, FolderOpen, Mail, Search } from "lucide-react";
+import { AtSign, Check, FolderOpen, Mail, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { toast } from "sonner";
@@ -11,7 +11,9 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { ACCOUNTS_KEY, useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
-import type { AccountDto, GroupDto } from "@/ipc";
+import type { AccountDto, GroupDto, MailAlias } from "@/ipc";
+import { resolveAddress, splitAddress } from "@/features/aliases/aliasMatch";
+import { openReceivingAccount, useAliases } from "@/features/aliases/useAliases";
 import { isMac } from "@/lib/platform";
 import { useUi } from "@/stores/ui";
 import { arrangeResults, buildJumpIndex, normalizeText, type JumpEntry, type Searchable } from "./commandSearch";
@@ -21,6 +23,7 @@ import { useCommands, type Command } from "./useCommands";
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_GROUPS: GroupDto[] = [];
+const NO_ALIASES: MailAlias[] = [];
 
 type SearchCommand = Command & Searchable;
 type Option =
@@ -29,20 +32,37 @@ type Option =
 /** 要执行的动作；关掉面板以后再跑 */
 type Job = { run(): void; focusAfter?: "mailList" };
 
-// 跳转索引跟着账号和分组数据缓存：数据没变时再打开面板不用重建
-let indexCache: { accounts: readonly AccountDto[]; groups: readonly GroupDto[]; label: string; index: ReturnType<typeof buildJumpIndex> } | null = null;
-function jumpIndex(accounts: readonly AccountDto[], groups: readonly GroupDto[], label: string) {
-  if (indexCache?.accounts !== accounts || indexCache.groups !== groups || indexCache.label !== label) {
-    indexCache = { accounts, groups, label, index: buildJumpIndex(accounts, groups, label) };
+// 跳转索引跟着账号、分组和别名数据缓存：数据没变时再打开面板不用重建
+let indexCache: { accounts: readonly AccountDto[]; groups: readonly GroupDto[]; aliases: readonly MailAlias[]; label: string; index: ReturnType<typeof buildJumpIndex> } | null = null;
+function jumpIndex(accounts: readonly AccountDto[], groups: readonly GroupDto[], aliases: readonly MailAlias[], label: string) {
+  if (indexCache?.accounts !== accounts || indexCache.groups !== groups || indexCache.aliases !== aliases || indexCache.label !== label) {
+    indexCache = { accounts, groups, aliases, label, index: buildJumpIndex(accounts, groups, label, aliases) };
   }
   return indexCache.index;
 }
 
+/**
+ * 输入的是一个完整地址、又没有完全相同的邮箱或别名，但靠加号或整域登记能找到收信邮箱时，补一条"查看寄给它的邮件"。
+ */
+function resolvedEntry(query: string, index: ReturnType<typeof buildJumpIndex>, accounts: readonly AccountDto[], aliases: readonly MailAlias[], t: TFunction): JumpEntry | null {
+  const text = query.trim().toLowerCase();
+  if (!text || /\s/.test(text) || !splitAddress(text) || text.startsWith("*@")) return null;
+  if (index.accounts.some((entry) => entry.primary === text) || index.aliases.some((entry) => entry.primary === text)) return null;
+  const found = resolveAddress(text, accounts, aliases);
+  if (!found?.recipient || (found.via !== "plus" && found.via !== "domain")) return null;
+  const mailbox = accounts.find((account) => account.id === found.accountId);
+  if (!mailbox) return null;
+  return { kind: "alias", id: found.accountId, label: t("commands.viewMailTo", { address: text }), address: found.recipient,
+    detail: "→ " + mailbox.email, count: 0, primary: text, secondary: "" };
+}
+
 type Section = { key: string; label: string; options: Option[] };
-/** 显示出来的几节：查询为空时命令按邮件、查看、管理分开列 */
-function sectionsOf(result: ReturnType<typeof arrangeResults<SearchCommand>>, empty: boolean, t: TFunction): Section[] {
+const jumpKey = (entry: JumpEntry) => entry.kind === "alias" ? `alias:${entry.address}` : `${entry.kind}:${entry.id ?? "none"}`;
+/** 显示出来的几节：查询为空时命令按邮件、查看、管理分开列。extra 是靠加号或整域登记找到的那一条，放在别名一节最前面 */
+function sectionsOf(result: ReturnType<typeof arrangeResults<SearchCommand>>, empty: boolean, t: TFunction, extra: JumpEntry | null = null): Section[] {
   const out: Section[] = [];
   const toOption = (command: SearchCommand): Option => ({ key: "c:" + command.id, kind: "command", command });
+  const toJump = (entry: JumpEntry): Option => ({ key: jumpKey(entry), kind: "jump", entry });
   for (const section of result.sections) {
     if (section.key === "commands") {
       if (empty) {
@@ -52,8 +72,15 @@ function sectionsOf(result: ReturnType<typeof arrangeResults<SearchCommand>>, em
         }
       } else out.push({ key: "commands", label: t("commands.sections.commands"), options: section.items.map(toOption) });
     } else {
-      out.push({ key: section.key, label: t(`commands.sections.${section.key}`),
-        options: section.items.map((entry): Option => ({ key: `${entry.kind}:${entry.id ?? "none"}`, kind: "jump", entry })) });
+      out.push({ key: section.key, label: t(`commands.sections.${section.key}`), options: section.items.map(toJump) });
+    }
+  }
+  if (extra) {
+    const aliases = out.find((section) => section.key === "aliases");
+    if (aliases) aliases.options.unshift({ ...toJump(extra), key: "resolved:" + extra.address });
+    else {
+      const after = out.findIndex((section) => section.key === "accounts") + 1;
+      out.splice(after, 0, { key: "aliases", label: t("commands.sections.aliases"), options: [{ ...toJump(extra), key: "resolved:" + extra.address }] });
     }
   }
   return out;
@@ -73,6 +100,7 @@ export default function PaletteDialog() {
   const commands = useCommands();
   const accounts = useAccounts().data ?? NO_ACCOUNTS;
   const groups = useGroups().data ?? NO_GROUPS;
+  const aliases = useAliases().data ?? NO_ALIASES;
   // 打开前焦点在哪里：执行完命令后还给它
   const [before] = useState(() => document.activeElement);
   const pending = useRef<Job | null>(null);
@@ -89,11 +117,12 @@ export default function PaletteDialog() {
   const searchable = useMemo(() => commands.map((command): SearchCommand => ({
     ...command, primary: normalizeText(command.title), secondary: normalizeText(command.keywords),
   })), [commands]);
-  const index = jumpIndex(accounts, groups, t("groups.ungrouped"));
-  const search = (q: string) => arrangeResults({ commands: searchable, accounts: index.accounts, groups: index.groups }, q);
-  const result = useMemo(() => arrangeResults({ commands: searchable, accounts: index.accounts, groups: index.groups }, deferred),
+  const index = jumpIndex(accounts, groups, aliases, t("groups.ungrouped"));
+  const search = (q: string) => arrangeResults({ commands: searchable, accounts: index.accounts, groups: index.groups, aliases: index.aliases }, q);
+  const result = useMemo(() => arrangeResults({ commands: searchable, accounts: index.accounts, groups: index.groups, aliases: index.aliases }, deferred),
     [searchable, index, deferred]);
-  const sections = useMemo(() => sectionsOf(result, !deferred.trim(), t), [result, deferred, t]);
+  const extra = useMemo(() => resolvedEntry(deferred, index, accounts, aliases, t), [deferred, index, accounts, aliases, t]);
+  const sections = useMemo(() => sectionsOf(result, !deferred.trim(), t, extra), [result, deferred, t, extra]);
   const options = useMemo(() => sections.flatMap((section) => section.options), [sections]);
   const current = Math.min(active, options.length - 1);
   const optionId = (at: number) => `${ids}-option-${at}`;
@@ -131,6 +160,18 @@ export default function PaletteDialog() {
       execute({ run: () => useUi.getState().showGroupMailbox(entry.id), focusAfter: "mailList" });
       return;
     }
+    if (entry.kind === "alias") {
+      execute({
+        focusAfter: "mailList",
+        run: () => {
+          // 面板开着的时候收信邮箱可能被删了
+          const exists = entry.id !== null && qc.getQueryData<AccountDto[]>(ACCOUNTS_KEY)?.some((account) => account.id === entry.id);
+          if (!exists || entry.id === null || !entry.address) { toast.error(t("commands.accountGone")); return; }
+          openReceivingAccount(entry.id, entry.address, () => {});
+        },
+      });
+      return;
+    }
     const id = entry.id;
     execute({
       focusAfter: "mailList",
@@ -156,7 +197,7 @@ export default function PaletteDialog() {
       e.preventDefault();
       // 打得快、结果还没跟上时，按现在框里的字重新查一次，执行第一项，不执行上一次结果里的。
       // 要排在「没有结果」的判断前面：上一次的结果是空的，现在框里的字却可能查得到
-      if (query !== deferred) choose(sectionsOf(search(query), !query.trim(), t)[0]?.options[0]);
+      if (query !== deferred) choose(sectionsOf(search(query), !query.trim(), t, resolvedEntry(query, index, accounts, aliases, t))[0]?.options[0]);
       else choose(options[current]);
       return;
     }
@@ -235,6 +276,7 @@ export default function PaletteDialog() {
           {!options.length && <p role="status" data-command-empty className="px-3 py-8 text-center text-[12.5px] text-muted-foreground">{t("commands.empty")}</p>}
           {result.moreGroups > 0 && <p data-command-more-groups className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-muted-foreground">{t("commands.moreGroups", { count: result.moreGroups })}</p>}
           {result.moreAccounts > 0 && <p data-command-more className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-muted-foreground">{t("commands.moreAccounts", { count: result.moreAccounts })}</p>}
+          {result.moreAliases > 0 && <p data-command-more-aliases className="px-2.5 pt-1 pb-1.5 text-[11.5px] text-muted-foreground">{t("commands.moreAliases", { count: result.moreAliases })}</p>}
         </div>
         <div aria-hidden className="flex items-center gap-3 border-t bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground">
           {FOOTER.map((item) => <span key={item.label} className="flex items-center gap-1">
@@ -257,9 +299,10 @@ function PaletteOption({ id, option, selected, onPoint, onChoose }: { id: string
   } as const;
   if (option.kind === "jump") {
     const { entry } = option;
-    const Icon = entry.kind === "account" ? Mail : FolderOpen;
+    const Icon = entry.kind === "account" ? Mail : entry.kind === "alias" ? AtSign : FolderOpen;
     return <div {...shared} className={row}
       data-jump-account={entry.kind === "account" ? entry.id ?? undefined : undefined}
+      data-jump-alias={entry.kind === "alias" ? entry.address : undefined}
       data-jump-group={entry.kind === "group" ? entry.id ?? "none" : undefined}>
       <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate"><bdi>{entry.label}</bdi></span>

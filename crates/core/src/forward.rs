@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::alias::{self, AddressMatch};
 use crate::http::HttpResponse;
 use crate::receive::{FolderKind, MailRow, RecipientKind, rfc3339};
 use crate::secrets::Cipher;
@@ -87,7 +88,8 @@ pub enum ForwardScope {
 pub struct ForwardConditions {
     pub sender: String,
     pub subject: String,
-    /// 收件地址：邮件头里的收件人、抄送、投递地址，以及收下这封邮件的邮箱本身
+    /// 收件地址：邮件头里的收件人、抄送、投递地址，以及收下这封邮件的邮箱本身。
+    /// `*@域名` 是这个域名下的任何地址；完整地址也认它的加号变体
     pub recipient: String,
     /// 只转发认出了验证码或验证链接的
     pub verification_only: bool,
@@ -343,9 +345,21 @@ pub(crate) fn matches(conditions: &ForwardConditions, mail: &MailRow) -> bool {
         .map(|recipient| recipient.address.to_lowercase())
         .chain(std::iter::once(mail.email.to_lowercase()))
         .collect();
+    let recipient_terms = terms(&conditions.recipient);
     hit(&conditions.sender, &[mail.sender.to_lowercase()])
         && hit(&conditions.subject, &[mail.subject.to_lowercase()])
-        && hit(&conditions.recipient, &recipients)
+        && (recipient_terms.is_empty()
+            || recipient_terms.iter().any(|term| recipients.iter().any(|address| recipient_hits(term, address))))
+}
+
+/// 收件地址条件里的一个词：`*@域名` 要求域名正好相同（不认子域名）；其他词照旧按包含算，
+/// 词是完整地址时它的加号变体也算（`box@example.com` 认 `box+shop@example.com`）。
+fn recipient_hits(term: &str, address: &str) -> bool {
+    match AddressMatch::parse(term) {
+        Some(rule @ AddressMatch::Domain(_)) => rule.matches(address),
+        Some(rule) => address.contains(term) || (alias::split(term).is_some() && rule.matches(address)),
+        None => false,
+    }
 }
 
 /// 邮件的指纹：所在邮箱、邮件时间、发件人、主题、验证码、验证链接，用本机主密钥派生的子密钥算
@@ -750,6 +764,34 @@ mod tests {
         let mut sent = mail.clone();
         sent.kind = FolderKind::Sent;
         assert!(!matches(&all, &sent));
+    }
+
+    #[test]
+    fn 收件地址条件认整域和加号() {
+        let to = |address: &str| {
+            let mut row = mail();
+            row.recipients = Some(vec![
+                Recipient { name: String::new(), address: address.into(), kind: RecipientKind::To },
+                Recipient { name: String::new(), address: "box@example.com".into(), kind: RecipientKind::Delivered },
+            ]);
+            row
+        };
+        let when = |rule: &str, row: &MailRow| matches(&ForwardConditions { recipient: rule.into(), ..Default::default() }, row);
+        // *@域名：域名要正好相同，不认子域名，也不认只是开头相同的
+        assert!(when("*@CatchAll.example", &to("shop@catchall.example")));
+        assert!(when("nobody, *@catchall.example", &to("bank+2fa@catchall.example")));
+        assert!(!when("*@catchall.example", &to("shop@sub.catchall.example")));
+        assert!(!when("*@catchall.example", &to("shop@catchall.example.evil")));
+        assert!(when("*@example.com", &to("shop@elsewhere.example")), "收下这封邮件的邮箱本身也算");
+        // 完整地址认加号变体
+        assert!(when("alias@example.net", &to("alias+shop@example.net")));
+        assert!(when("box@example.com", &to("box+news@example.com")));
+        assert!(!when("alias@example.net", &to("xalias+shop@example.net")));
+        assert!(!when("first_last@example.net", &to("firstxlast@example.net")));
+        // 原来的子串规则照旧
+        assert!(when("shop@", &to("alias+shop@example.net")) && when("example.net", &to("alias@example.net")));
+        assert!(when("ALIAS", &to("my-alias@example.org")));
+        assert!(!when("other.example", &to("alias@example.net")));
     }
 
     #[test]

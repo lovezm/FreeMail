@@ -3,8 +3,8 @@ import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient 
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { create } from "zustand";
-import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
-import { api, type MailPage, type MailRow, type MailScope, type MailFolder, type ReceiveFolders, type ReceiveJob, type ReceiveMode } from "@/ipc";
+import { ACCOUNTS_KEY, useAccounts } from "@/hooks/useAccounts";
+import { api, type AccountDto, type MailPage, type MailRow, type MailScope, type MailFolder, type ReceiveFolders, type ReceiveJob, type ReceiveMode } from "@/ipc";
 import { showError } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
 import { NO_SEARCH, type MailSearch } from "./mailSearch";
@@ -72,6 +72,36 @@ export function useStartReceive() {
     onError: (e) => { showError(e); void qc.invalidateQueries({ queryKey: ["receive-status"] }); },
   });
   return { pending, start: start.mutate };
+}
+
+/** 一个范围里有哪些邮箱 */
+export function membersOf<T extends { id: number; groupId: number | null }>(accounts: readonly T[], scope: MailScope): T[] {
+  if (scope.kind === "all") return [...accounts];
+  if (scope.kind === "group") return accounts.filter((a) => a.groupId === scope.groupId);
+  const ids = new Set(scope.ids);
+  return accounts.filter((a) => ids.has(a.id));
+}
+
+const NO_ACCOUNTS: AccountDto[] = [];
+
+/**
+ * 收取当前范围：邮件列表上的「收取邮件」按钮、R 键和命令面板共用。
+ * 看的是已发送时收已发送，否则收收件箱和垃圾箱；`disabled` 在正在收取或范围里没有邮箱时为真。
+ */
+export function useReceiveCurrent() {
+  const accounts = useAccounts().data ?? NO_ACCOUNTS;
+  const scope = useMailScope();
+  const folder = useReader((s) => s.folder);
+  const members = useMemo(() => membersOf(accounts, scope), [accounts, scope]);
+  const status = useJobStatus();
+  const { pending, start } = useStartReceive();
+  const running = pending || !!status.data?.running;
+  const folders: ReceiveFolders = folder === "sent" ? "sent" : "incoming";
+  const disabled = !members.length || running || status.isPending;
+  return {
+    scope, folder, members, folders, running, disabled,
+    receive: (mode: ReceiveMode = "sync") => start({ scope, folders, mode }),
+  };
 }
 
 /** 把一个范围（和文件夹）里的未读邮件全部标为已读并写回服务器。本机先改好，写回的结果随后提示。 */

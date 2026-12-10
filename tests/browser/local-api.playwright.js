@@ -1,6 +1,6 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，不监听任何端口，也不需要测试账号。
 // 覆盖：本地 API 服务的设置窗口（默认值、开启与停止、端口被占用、密钥和监听地址的校验、
-// 不验证时的警告、读取设置失败后重试）、入口按钮上的运行记号、邮箱单独令牌与文档里的
+// 不验证时的警告、读取设置失败后重试）、侧栏「更多」按钮上的运行记号和菜单项里的状态、邮箱单独令牌与文档里的
 // 测试向量一致、示例地址、账号右键复制接口地址。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从全新的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=local-api open http://localhost:1420
@@ -29,7 +29,12 @@ async (p) => {
   });
   const lastCopied = () => p.evaluate(() => window.__copied.at(-1));
 
-  const entry = p.getByRole("button", { name: "本地 API 服务", exact: true });
+  // 入口在侧栏顶部的「更多」菜单里；运行记号和提示在「更多」按钮上
+  const more = p.getByRole("button", { name: "更多", exact: true });
+  const openEntry = async () => {
+    await more.click();
+    await p.getByRole("menuitem", { name: "本地 API 服务" }).click();
+  };
   const entryIs = (value) => p.locator('[data-local-api-entry="' + value + '"]').waitFor();
   // 窗口开着时页面其余部分对读屏隐藏，按角色找不到入口按钮，读它的提示要按属性找
   const entryTitle = () => p.locator("[data-local-api-entry]").getAttribute("title");
@@ -50,8 +55,8 @@ async (p) => {
 
   // ---- 默认值：关闭、所有网卡、要求令牌，密钥已经生成 ----
   await entryIs("stopped");
-  eq(await entry.locator("span[aria-hidden]").count(), 0, "没开启时入口按钮上不应有记号");
-  await entry.click();
+  eq(await more.locator("span[aria-hidden]").count(), 0, "没开启时「更多」按钮上不应有记号");
+  await openEntry();
   await dialog.waitFor();
   await statusIs("stopped");
   eq(await status.innerText(), "未运行", "默认状态");
@@ -91,7 +96,8 @@ async (p) => {
   await dialog.getByText("地址里的 127.0.0.1 只能在本机访问", { exact: false }).waitFor();
   // 不打开窗口也看得出服务开着
   await entryIs("running");
-  eq(await entryTitle(), "本地 API 服务（正在运行：0.0.0.0:18765）", "入口按钮的提示");
+  assert((await entryTitle()).split("\n").includes("本地 API 服务（正在运行：0.0.0.0:18765）"), "「更多」按钮的提示：" + await entryTitle());
+  eq(await p.locator("[data-more-entry] [data-more-dot]").count(), 1, "「更多」按钮上应有运行记号");
 
   // ---- 密钥太短、端口越界：不保存，在底部说明原因 ----
   await key.fill("short");
@@ -149,7 +155,13 @@ async (p) => {
   await dialog.getByRole("button", { name: "关闭" }).last().click();
   await dialog.waitFor({ state: "hidden" });
   // 焦点在窗口卸载后的下一拍才交还
-  await p.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "本地 API 服务");
+  await p.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "更多");
+  // 菜单项的名称固定，运行状态写在它下面
+  await more.click();
+  const apiItem = p.getByRole("menuitem", { name: "本地 API 服务", exact: true });
+  eq(await p.evaluate((id) => document.getElementById(id)?.textContent, await apiItem.getAttribute("aria-describedby")), "正在运行：0.0.0.0:18765", "菜单项里写着运行状态");
+  await p.keyboard.press("Escape");
+  await apiItem.waitFor({ state: "detached" });
 
   // ---- 账号右键：复制读取最新一封的地址，带上这个邮箱的单独令牌 ----
   const row = p.locator("[data-account-id]").first();
@@ -171,7 +183,7 @@ async (p) => {
   eq(await lastCopied(), "http://127.0.0.1:18765/api/mails/latest?email=" + email.toLowerCase() + "&token=" + expectedToken, "右键复制的地址");
 
   // ---- 不验证：出现警告，不显示令牌，地址里不带令牌 ----
-  await entry.click();
+  await openEntry();
   await dialog.waitFor();
   await statusIs("running");
   eq(await key.inputValue(), KEY, "再打开时应是保存过的访问密钥");
@@ -191,7 +203,7 @@ async (p) => {
   eq(await lastCopied(), "http://127.0.0.1:18765/api/mails/latest?email=" + email.toLowerCase(), "不验证时右键复制的地址");
 
   // ---- 停止服务后右键复制：提示还没有运行，可以直接去开启 ----
-  await entry.click();
+  await openEntry();
   await dialog.waitFor();
   await dialog.getByRole("radio", { name: /^验证令牌/ }).check();
   await enable.click();
@@ -214,7 +226,7 @@ async (p) => {
   // ---- 读取设置失败：窗口里说明原因并可以重试，不是一片空白 ----
   await p.goto(origin + "/?localApiFail=1");
   await guard();
-  await entry.click();
+  await openEntry();
   await dialog.waitFor();
   const failed = dialog.getByRole("alert").filter({ hasText: "模拟：读取本地 API 设置失败" });
   await failed.waitFor();

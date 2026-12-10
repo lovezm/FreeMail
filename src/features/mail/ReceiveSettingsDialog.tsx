@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useAccounts } from "@/hooks/useAccounts";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api, type ReceiveSettings } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
 import { PROXIES_KEY } from "@/features/proxy/proxy";
@@ -15,6 +16,8 @@ import { RECEIVE_SETTINGS_KEY } from "./useMailbox";
 
 export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): void; onReturnFocus(): void }) {
   const { t } = useTranslation();
+  // 关掉以后焦点回到打开前的位置；那里已经不在了，再回到 onReturnFocus 指定的按钮
+  const returnFocus = useReturnFocus(true, onReturnFocus);
   const [concurrency, setConcurrency] = useState("");
   const [proxy, setProxy] = useState("");
   // 没有单独设置的邮箱走哪条路：直连、下面填的固定代理、从代理池分配
@@ -67,7 +70,7 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     catch { setError(t("mail.saveFailed")); setBusy(false); }
   }
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
-    <DialogContent className="flex max-h-[calc(100vh-3rem)] flex-col" onCloseAutoFocus={(e) => { e.preventDefault(); onReturnFocus(); }}>
+    <DialogContent className="flex max-h-[calc(100vh-3rem)] flex-col" onCloseAutoFocus={returnFocus}>
       <DialogHeader><DialogTitle>{t("mail.settings")}</DialogTitle><DialogDescription>{t("mail.settingsHint")}</DialogDescription></DialogHeader>
       <form className="flex min-h-0 flex-col gap-5" onSubmit={(e) => { e.preventDefault(); void save(); }}>
         <div className="scroll-thin -mr-2 min-h-0 overflow-y-auto pr-2">

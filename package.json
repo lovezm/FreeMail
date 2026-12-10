@@ -9,6 +9,7 @@
     "build": "tsc && vite build",
     "test:mail-selection": "node --test tests/mail-selection.test.mjs tests/mail-trash-batch.test.mjs",
     "test:mail-search": "node --test tests/mail-search.test.mjs",
+    "test:commands": "node --test tests/commands.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

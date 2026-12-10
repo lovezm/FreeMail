@@ -1,5 +1,5 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，不向任何机器人或地址发请求，也不需要测试账号。
-// 覆盖：侧栏入口和空白说明；新建时的校验（名称、地址、协议、Telegram 的 chat_id）；企业微信规则只转发
+// 覆盖：侧栏「更多」菜单里的入口和空白说明；新建时的校验（名称、地址、协议、Telegram 的 chat_id）；企业微信规则只转发
 // 指定邮箱里带验证码的邮件、测试消息、遮住密钥、编辑时地址留空不改；编辑页焦点进名称框，点窗口外面、
 // 搜索框里回车都不关不存，Esc 回到列表且焦点回到那一行；用还没保存的地址测试，结果不记到规则上、红点不亮；
 // 自动收取第一轮不转发、之后同一封只发一次；500 不重发、503 重试一次，摘要不带密钥、入口红点；
@@ -37,7 +37,12 @@ async (p) => {
     const job = await call("receiveStatus");
     return job && job.auto && job.id !== old && !job.running ? job : null;
   }, "下一轮自动收取");
+  // 入口在侧栏顶部的「更多」菜单里；失败的红点在「更多」按钮上
   const entry = p.locator("button[data-forward-entry]");
+  const openEntry = async () => {
+    await entry.click();
+    await p.getByRole("menuitem", { name: "转发规则" }).click();
+  };
   const dialog = p.locator("[role=dialog][data-forward-dialog]");
   const editor = dialog.locator("form[data-forward-editor]");
   const ruleRow = id => dialog.locator('[data-forward-rule="' + id + '"]');
@@ -62,8 +67,8 @@ async (p) => {
   await p.goto(origin + "/?autoEvery=3&fail=0&proxies=1");
   await guard();
   await p.locator("[role=option][data-account-id]").first().waitFor();
-  assert(await entry.getAttribute("aria-label") === "转发规则" && await entry.getAttribute("data-forward-entry") === "ok", "入口应在侧栏上，没有红点");
-  await entry.click();
+  assert(await entry.getAttribute("aria-label") === "更多" && await entry.getAttribute("data-forward-entry") === "ok", "入口应在侧栏的「更多」上，没有红点");
+  await openEntry();
   await dialog.waitFor();
   const empty = dialog.locator("[data-forward-empty]");
   await empty.waitFor();
@@ -310,7 +315,7 @@ async (p) => {
   await p.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   await call("groupRemove", g1.id);
-  await entry.click();
+  await openEntry();
   await dialog.waitFor();
   await dialog.getByRole("button", { name: "编辑 按分组" }).click();
   await editor.waitFor();
@@ -339,7 +344,7 @@ async (p) => {
   await p.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   // 窗口先从页面上拿掉，焦点要再过一帧左右才放回入口：轮询，不在窗口消失的那一刻就断言
-  await until(() => p.evaluate(() => document.activeElement?.hasAttribute("data-forward-entry")), "焦点应回到侧栏的转发规则按钮", 3000);
+  await until(() => p.evaluate(() => document.activeElement?.hasAttribute("data-forward-entry")), "焦点应回到侧栏的「更多」按钮", 3000);
   await call("accountSetAutoReceive", [a.id, b.id, c.id], false);
 
   return { ok: true, ...results };

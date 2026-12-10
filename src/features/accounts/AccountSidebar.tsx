@@ -1,15 +1,14 @@
 import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { FolderPlus, Inbox, Plug, Plus, RotateCw, Search, SearchX, Send, Server, X } from "lucide-react";
-import { useQuery } from "@tanstack/react-query";
+import { FolderPlus, Inbox, Plus, RotateCw, Search, SearchX, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { Logo } from "@/components/brand/Logo";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
-import { api, type AccountDto, type GroupDto } from "@/ipc";
-import { LOCAL_API_KEY } from "@/features/local-api/localApi";
-import { hasFailure, useForwardRules } from "@/features/forward/forward";
+import type { AccountDto, GroupDto } from "@/ipc";
+import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
+import { useShortcut } from "@/features/commands/useShortcut";
 import { formatUnread, groupOf, matchesQuery, type StatusGroup } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
@@ -20,6 +19,7 @@ import { ACCOUNT_ROW_HEIGHT } from "./AccountRow";
 import { ReleaseFooter } from "@/components/app/ReleaseFooter";
 import { ProbeIndicator } from "./ProbeIndicator";
 import { SidebarEmpty } from "./SidebarEmpty";
+import { SidebarMoreMenu } from "./SidebarMoreMenu";
 
 type Filter = "all" | StatusGroup;
 
@@ -28,16 +28,18 @@ const LocalApiDialog = lazy(() => import("@/features/local-api/LocalApiDialog").
 const ForwardRulesDialog = lazy(() => import("@/features/forward/ForwardRulesDialog").then((m) => ({ default: m.ForwardRulesDialog })));
 
 /**
- * 顶部一排按钮按侧栏内容宽度收放：窄时收紧间距、"添加账号"只留图标，再窄（只有 Windows 和 Linux）收起"新建分组"
- * （账号右键菜单里也能新建）。Windows 和 Linux 左边是 82 像素宽的标志，比 macOS 的红绿灯多占地方，断点各算各的，
- * 侧栏拖到最窄（240）时按钮也不越过右边界。类名要写全，Tailwind 才认得出来。
+ * 顶部一排按钮按侧栏内容宽度收放：「新建分组」「更多」「添加账号」三个，窄时收紧间距、"添加账号"只留图标。
+ * Windows 和 Linux 左边是 82 像素宽的标志，比 macOS 的红绿灯多占地方，断点各算各的；
+ * 实测带文字的"添加账号"宽 87 像素，macOS 内容宽 280、其他平台 300 起显示文字时还留着二十来像素可以拖动窗口，
+ * 侧栏拖到最窄（240）时三个按钮都不越过右边界。类名要写全，Tailwind 才认得出来。
  */
 const HEADER = isMac
-  ? { bar: "gap-0.5 @min-[260px]/accounts:gap-1 @min-[330px]/accounts:gap-2", group: "", add: "@max-[330px]/accounts:pr-1.5", text: "hidden @min-[330px]/accounts:inline" }
-  : { bar: "gap-0.5 @min-[280px]/accounts:gap-1 @min-[356px]/accounts:gap-2", group: "@max-[256px]/accounts:hidden", add: "@max-[356px]/accounts:pr-1.5", text: "hidden @min-[356px]/accounts:inline" };
+  ? { bar: "gap-1 @min-[280px]/accounts:gap-2", add: "@max-[280px]/accounts:pr-1.5", text: "hidden @min-[280px]/accounts:inline" }
+  : { bar: "gap-1 @min-[300px]/accounts:gap-2", add: "@max-[300px]/accounts:pr-1.5", text: "hidden @min-[300px]/accounts:inline" };
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_GROUPS: GroupDto[] = [];
+const SEARCH_KEYS = ariaShortcut(shortcutDef("accountSearch"), isMac);
 
 /** 账号侧栏：顶部工具区（添加、搜索、全部收件箱、状态筛选）＋虚拟滚动的账号列表＋底部任务条。 */
 export function AccountSidebar() {
@@ -46,10 +48,10 @@ export function AccountSidebar() {
   const accounts = data ?? NO_ACCOUNTS;
   const groupQuery = useGroups();
   const groups = groupQuery.data ?? NO_GROUPS;
-  const [serverManagerOpen, setServerManagerOpen] = useState(false);
-  const serverButtonRef = useRef<HTMLButtonElement>(null);
-  const localApiButtonRef = useRef<HTMLButtonElement>(null);
-  const forwardButtonRef = useRef<HTMLButtonElement>(null);
+  // 邮局服务器管理、本地 API、转发规则从「更多」菜单或命令面板打开。关掉以后焦点回到打开前的位置，
+  // 那里已经不在了才回到这个按钮（从菜单打开时，打开前的位置就是这个按钮）
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
+  const serverManagerOpen = useUi((state) => state.serverManagerOpen);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -62,10 +64,7 @@ export function AccountSidebar() {
   const revealId = useUi((state) => state.revealId);
   const openAddDialog = useUi((state) => state.openAddDialog);
   const localApiOpen = useUi((state) => state.localApiOpen);
-  const localApi = useQuery({ queryKey: LOCAL_API_KEY, queryFn: () => api.localApiState() }).data?.status;
   const forwardOpen = useUi((state) => state.forwardOpen);
-  // 有规则最近一次没发成时在入口上标红点，不打开窗口也看得到
-  const forwardFailed = hasFailure(useForwardRules().data);
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
   const counts = useMemo(() => {
@@ -111,20 +110,15 @@ export function AccountSidebar() {
     }
   }, [revealId, accounts, visible]);
 
-  // Cmd/Ctrl+F 聚焦搜索框
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && !event.shiftKey && !event.altKey) {
-        if (document.querySelector("[role=dialog],[role=alertdialog]")) return;
-        event.preventDefault();
-        searchRef.current?.focus();
-        searchRef.current?.select();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  // ⌘F（其他平台 Ctrl+F）聚焦搜索框；搜索框不在（还在加载、没有账号）时不拦按键
+  useShortcut("accountSearch", () => {
+    const el = searchRef.current;
+    if (!el) return false;
+    el.focus();
+    el.select();
+  });
 
+  const returnToMore = () => moreButtonRef.current?.focus();
   const loadFailed = isError || groupQuery.isError;
   const refreshing = isRefetching || groupQuery.isRefetching;
   const hasAccounts = accounts.length > 0;
@@ -146,58 +140,15 @@ export function AccountSidebar() {
         <Button
           variant="ghost"
           size="icon-sm"
-          className={HEADER.group}
           aria-label={t("groups.createTitle")}
           title={t("groups.createTitle")}
+          data-group-create-entry
           onClick={() => useUi.getState().openGroupCreate()}
         >
           <FolderPlus />
         </Button>
-        <Button
-          ref={serverButtonRef}
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("serverManager.title")}
-          title={t("serverManager.title")}
-          aria-haspopup="dialog"
-          aria-expanded={serverManagerOpen}
-          onClick={() => setServerManagerOpen(true)}
-        >
-          <Server />
-        </Button>
-        <Button
-          ref={localApiButtonRef}
-          variant="ghost"
-          size="icon-sm"
-          className="relative"
-          aria-label={t("localApi.title")}
-          title={localApi?.running ? t("localApi.entryRunning", { address: localApi.address ?? "" })
-            : localApi?.error ? t("localApi.entryFailed", { reason: localApi.error }) : t("localApi.title")}
-          data-local-api-entry={localApi?.running ? "running" : localApi?.error ? "error" : "stopped"}
-          aria-haspopup="dialog"
-          aria-expanded={localApiOpen}
-          onClick={() => useUi.getState().openLocalApi()}
-        >
-          <Plug />
-          {/* 开着或者没起来时在按钮上留个记号：启动时端口被占用，不打开窗口也看得到 */}
-          {(localApi?.running || localApi?.error) && <span aria-hidden className={cn("absolute right-1 top-1 size-1.5 rounded-full", localApi.running ? "bg-emerald-500" : "bg-destructive")} />}
-        </Button>
-        <Button
-          ref={forwardButtonRef}
-          variant="ghost"
-          size="icon-sm"
-          className="relative"
-          aria-label={t("forward.title")}
-          title={forwardFailed ? t("forward.entryFailed") : t("forward.title")}
-          data-forward-entry={forwardFailed ? "error" : "ok"}
-          aria-haspopup="dialog"
-          aria-expanded={forwardOpen}
-          onClick={() => useUi.getState().openForward()}
-        >
-          <Send />
-          {forwardFailed && <span aria-hidden className="absolute right-1 top-1 size-1.5 rounded-full bg-destructive" />}
-        </Button>
-        <Button size="sm" className={HEADER.add} aria-label={t("accounts.add")} title={t("accounts.add")} onClick={() => openAddDialog()}>
+        <SidebarMoreMenu triggerRef={moreButtonRef} />
+        <Button size="sm" className={HEADER.add} aria-label={t("accounts.add")} title={t("accounts.add")} data-add-account-entry onClick={() => openAddDialog()}>
           <Plus data-icon="inline-start" />
           <span className={HEADER.text}>{t("accounts.add")}</span>
         </Button>
@@ -233,6 +184,7 @@ export function AccountSidebar() {
                 }}
                 placeholder={t("accounts.searchPlaceholder")}
                 aria-label={t("accounts.searchPlaceholder")}
+                aria-keyshortcuts={SEARCH_KEYS}
                 spellCheck={false}
                 autoComplete="off"
                 className="h-[30px] w-full rounded-md border border-sidebar-border bg-background/70 pr-7 pl-8 text-[12.5px] outline-none transition-[border-color,box-shadow,background-color] placeholder:text-faint focus-visible:border-ring focus-visible:bg-background focus-visible:ring-3 focus-visible:ring-ring/30"
@@ -303,13 +255,13 @@ export function AccountSidebar() {
       <ProbeIndicator />
       <ReleaseFooter />
       {serverManagerOpen && <Suspense fallback={null}>
-        <ServerManager onClose={() => setServerManagerOpen(false)} onReturnFocus={() => serverButtonRef.current?.focus()} />
+        <ServerManager onClose={() => useUi.getState().closeServerManager()} onReturnFocus={returnToMore} />
       </Suspense>}
       {localApiOpen && <Suspense fallback={null}>
-        <LocalApiDialog onClose={() => useUi.getState().closeLocalApi()} onReturnFocus={() => localApiButtonRef.current?.focus()} />
+        <LocalApiDialog onClose={() => useUi.getState().closeLocalApi()} onReturnFocus={returnToMore} />
       </Suspense>}
       {forwardOpen && <Suspense fallback={null}>
-        <ForwardRulesDialog onClose={() => useUi.getState().closeForward()} onReturnFocus={() => forwardButtonRef.current?.focus()} />
+        <ForwardRulesDialog onClose={() => useUi.getState().closeForward()} onReturnFocus={returnToMore} />
       </Suspense>}
     </div>
   );

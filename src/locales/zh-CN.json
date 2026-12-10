@@ -219,6 +219,7 @@
         "itemClicked": "仅本地删除右键这封邮件",
         "itemSelected": "仅本地删除所有选中邮件（{{count}} 封）",
         "confirmClicked": "仅从本机删除右键的这封邮件？",
+        "confirmCurrent": "仅从本机删除这封邮件？",
         "confirmSelected": "仅从本机删除选中的 {{count}} 封邮件？",
         "hint": "只删除这台设备上的邮件副本，服务器上的原邮件和其他设备均不受影响。",
         "confirmButton": "确认仅本地删除（{{count}} 封）",
@@ -232,6 +233,7 @@
         "itemClicked": "永久删除右键这封邮件",
         "itemSelected": "永久删除所有选中邮件（{{count}} 封）",
         "confirmClicked": "从服务器永久删除右键的这封邮件？",
+        "confirmCurrent": "从服务器永久删除这封邮件？",
         "confirmSelected": "从服务器永久删除选中的 {{count}} 封邮件？",
         "hint": "服务器上的原邮件和本机副本都将删除，不经过废纸篓。此操作无法在 FreeMail 中撤销。",
         "confirmButton": "确认永久删除（{{count}} 封）",
@@ -355,6 +357,12 @@
   },
   "accounts": {
     "add": "添加账号",
+    "more": "更多",
+    "moreStatus": {
+      "localApiRunning": "正在运行：{{address}}",
+      "localApiFailed": "没有运行：{{reason}}",
+      "forwardFailed": "有规则最近一次没有发成"
+    },
     "freshTitle": "新邮件 {{fresh}} 封（上次点开以后收到、还没读的），共 {{unread}} 封未读",
     "listLabel": "账号列表",
     "editHint": "双击编辑账号并查看本机凭据",
@@ -518,7 +526,8 @@
     "postmarkCaption": "本地存储 · 开源免费",
     "emptyTitle": "未选择邮件",
     "emptyDescription": "在中间的列表里选中一封邮件，正文会显示在这里。",
-    "localOnly": "数据只保存在这台电脑上，无需注册"
+    "localOnly": "数据只保存在这台电脑上，无需注册",
+    "shortcutHint": "按 {{palette}} 打开命令面板，按 ? 查看快捷键"
   },
   "add": {
     "title": "添加账号",
@@ -918,5 +927,178 @@
     "testOk": "测试消息已送达（HTTP {{http}}）",
     "testFailed": "测试消息没有发成：{{reason}}",
     "testRetried": "，已重试一次"
+  },
+  "commands": {
+    "title": "命令面板",
+    "description": "搜索命令，或者输入邮箱地址、分组名直接跳过去。",
+    "placeholder": "搜索命令、邮箱或分组",
+    "listLabel": "命令与跳转",
+    "sections": {
+      "mail": "邮件",
+      "view": "查看",
+      "manage": "管理",
+      "commands": "命令",
+      "accounts": "邮箱",
+      "groups": "分组"
+    },
+    "empty": "没有匹配的命令、邮箱或分组",
+    "moreAccounts": "另有 {{count}} 个邮箱也符合，多输入几个字可以缩小范围",
+    "moreGroups": "另有 {{count}} 个分组也符合，多输入几个字可以缩小范围",
+    "groupCount": "{{count}} 个邮箱",
+    "confirm": "确认",
+    "back": "返回",
+    "scope": "范围：{{scope}}",
+    "on": "已开启",
+    "current": "当前",
+    "footer": {
+      "move": "选择",
+      "run": "执行",
+      "close": "关闭"
+    },
+    "disabled": {
+      "noAccounts": "还没有邮箱",
+      "running": "正在收取，等这一轮结束",
+      "noScope": "当前范围里没有邮箱",
+      "sentFolder": "已发送里的邮件不用标为已读",
+      "filtering": "有搜索或筛选条件时不能用，先清除筛选"
+    },
+    "accountGone": "这个邮箱已经不在了",
+    "items": {
+      "receiveCurrent": {
+        "title": "收取当前范围的邮件",
+        "keywords": "收取 收信 刷新 同步 收取邮件 收取当前范围 fetch receive sync"
+      },
+      "receiveAll": {
+        "title": "收取全部邮箱",
+        "keywords": "收取 收信 全部 所有 刷新 同步 收取邮件 fetch receive sync all"
+      },
+      "readAll": {
+        "title": "全部标为已读",
+        "keywords": "已读 未读 清零 全部已读 mark read all"
+      },
+      "allInboxes": {
+        "title": "查看全部收件箱",
+        "keywords": "全部 所有 收件箱 inbox all"
+      },
+      "folderAll": {
+        "title": "切到「全部邮件」",
+        "keywords": "文件夹 全部邮件 folder all"
+      },
+      "folderInbox": {
+        "title": "切到「收件箱」",
+        "keywords": "文件夹 收件箱 folder inbox"
+      },
+      "folderJunk": {
+        "title": "切到「垃圾箱」",
+        "keywords": "文件夹 垃圾箱 垃圾邮件 folder junk spam"
+      },
+      "folderSent": {
+        "title": "切到「已发送」",
+        "keywords": "文件夹 已发送 发件箱 folder sent"
+      },
+      "filterUnread": {
+        "title": "只看未读",
+        "keywords": "筛选 未读 filter unread"
+      },
+      "filterToday": {
+        "title": "只看今天收到的",
+        "keywords": "筛选 今天 filter today"
+      },
+      "filterVerification": {
+        "title": "只看含验证码的",
+        "keywords": "筛选 验证码 验证链接 filter code otp verification"
+      },
+      "filterClear": {
+        "title": "清除搜索和筛选",
+        "keywords": "清除 清空 筛选 搜索 clear filter reset"
+      },
+      "focusMailSearch": {
+        "title": "搜索邮件",
+        "keywords": "查找 搜索 发件人 收件人 主题 find search mail"
+      },
+      "focusAccountSearch": {
+        "title": "搜索侧栏里的邮箱",
+        "keywords": "查找 搜索 账号 邮箱 备注 find search account"
+      },
+      "addAccount": {
+        "title": "添加邮箱（邮箱密码）",
+        "keywords": "添加 新增 账号 邮箱 密码 授权码 添加账号 新增账号 添加邮箱 imap add account"
+      },
+      "addMicrosoft": {
+        "title": "添加微软邮箱",
+        "keywords": "添加 新增 账号 微软 登录 添加账号 新增账号 微软登录 outlook hotmail microsoft add"
+      },
+      "importAccounts": {
+        "title": "批量导入邮箱",
+        "keywords": "导入 批量 四段式 账号 导入账号 批量导入账号 导入邮箱 import"
+      },
+      "createGroup": {
+        "title": "新建分组",
+        "keywords": "分组 新建 group create"
+      },
+      "openServers": {
+        "title": "邮局服务器管理",
+        "keywords": "邮局 服务器 端口 imap smtp server"
+      },
+      "openLocalApi": {
+        "title": "本地 API 服务",
+        "keywords": "接口 api http 令牌 脚本 token"
+      },
+      "openForward": {
+        "title": "转发规则",
+        "keywords": "转发 推送 webhook telegram 企业微信 飞书 机器人 forward"
+      },
+      "openProxyPool": {
+        "title": "代理池",
+        "keywords": "代理 socks proxy http"
+      },
+      "openReceiveSettings": {
+        "title": "收发设置",
+        "keywords": "设置 并发 默认代理 自动收取 间隔 通知 托盘 只收最近 settings"
+      },
+      "showShortcuts": {
+        "title": "键盘快捷键",
+        "keywords": "快捷键 按键 帮助 查看键盘快捷键 keyboard shortcuts help"
+      }
+    }
+  },
+  "shortcuts": {
+    "title": "键盘快捷键",
+    "description": "在输入框里打字时只有 {{palette}} 和 {{search}} 起作用；有窗口或菜单开着、输入法正在组字时，带不带修饰键都不起作用（命令面板里的按键除外）。焦点在以「HTML 排版」显示的正文里时同样不起作用，先点一下邮件列表。",
+    "groups": {
+      "general": "通用",
+      "mail": "邮件列表",
+      "accounts": "账号列表（焦点在账号列表时）",
+      "palette": "命令面板里"
+    },
+    "items": {
+      "palette": "打开或关闭命令面板",
+      "help": "查看键盘快捷键",
+      "focusSearch": "搜索邮件",
+      "accountSearch": "搜索侧栏里的邮箱",
+      "receive": "收取当前范围的邮件",
+      "mailNext": "下一封",
+      "mailPrev": "上一封",
+      "mailOpen": "打开选中的邮件",
+      "mailToggleSeen": "标为已读或未读",
+      "mailCopyCode": "复制验证码",
+      "mailDelete": "仅从本机删除（先确认）",
+      "mailSelectPage": "勾选本页全部邮件",
+      "mailMenu": "打开这封邮件的右键菜单",
+      "accountMove": "上下移动",
+      "accountExtend": "扩大或缩小选择",
+      "accountSelectAll": "全选",
+      "accountEdit": "编辑选中的邮箱",
+      "accountRemove": "删除选中的邮箱（先确认）",
+      "accountCollapse": "多选收回到一个",
+      "paletteMove": "选择上一项或下一项",
+      "paletteRun": "执行选中的一项",
+      "paletteClose": "关闭命令面板"
+    },
+    "or": "或",
+    "noMail": "先按 J 或 K 选中一封邮件",
+    "noCode": "这封邮件里没有认出验证码",
+    "noScope": "当前范围里没有邮箱",
+    "receiveBusy": "正在收取，等这一轮结束"
   }
 }

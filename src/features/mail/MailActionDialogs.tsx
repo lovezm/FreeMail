@@ -14,8 +14,11 @@ import { useReader } from "./useMailbox";
 import { trashBatch } from "./trashBatch";
 
 type DeleteMode = "local" | "purge";
+/** 删的是哪几封：右键的那封、勾选的那批、键盘选中的当前这封 */
+type DeleteTarget = "clicked" | "selection" | "current";
+const CONFIRM_TITLE: Record<DeleteTarget, string> = { clicked: "confirmClicked", selection: "confirmSelected", current: "confirmCurrent" };
 export type MailAction = { kind: "forward"; row: MailRow }
-  | { kind: DeleteMode; target: "clicked" | "selection"; rows: MailRow[] };
+  | { kind: DeleteMode; target: DeleteTarget; rows: MailRow[] };
 type Props = { row: MailRow; onClose(): void; returnFocus(): void };
 
 export function ForwardMail({ row, onClose, returnFocus }: Props) {
@@ -38,7 +41,7 @@ export function ForwardMail({ row, onClose, returnFocus }: Props) {
 interface TrashProps {
   mode: DeleteMode;
   rows: MailRow[];
-  target: "clicked" | "selection";
+  target: DeleteTarget;
   onRemoved(ids: number[]): void;
   onClose(): void;
   returnFocus(): void;
@@ -84,7 +87,7 @@ export function TrashMail({ mode, rows, target, onRemoved, onClose, returnFocus 
       onEscapeKeyDown={e => { if (executing.current) e.preventDefault(); }}
       onCloseAutoFocus={e => { e.preventDefault(); returnFocus(); }}>
       <AlertDialogHeader>
-        <AlertDialogTitle>{t(`mail.deleteModes.${mode}.${failures ? "result" : target === "clicked" ? "confirmClicked" : "confirmSelected"}`, { count })}</AlertDialogTitle>
+        <AlertDialogTitle>{t(`mail.deleteModes.${mode}.${failures ? "result" : CONFIRM_TITLE[target]}`, { count })}</AlertDialogTitle>
         <AlertDialogDescription>{failures
           ? t(`mail.deleteModes.${mode}.partial`, { done: count - failures.size, failed: failures.size })
           : t(`mail.deleteModes.${mode}.hint`)}</AlertDialogDescription>

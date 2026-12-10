@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
 import { useUi, type AddAccountTab } from "@/stores/ui";
@@ -28,6 +29,8 @@ export function AddAccountDialog() {
   const tab = useUi((state) => state.addDialog.tab);
   const setTab = useUi((state) => state.setAddDialogTab);
   const closeAddDialog = useUi((state) => state.closeAddDialog);
+  // 这个对话框没有触发按钮，关掉以后自己把焦点还给打开前的位置；那里已经不在了，回到侧栏顶部的「添加账号」
+  const returnFocus = useReturnFocus(open, () => document.querySelector<HTMLElement>("[data-add-account-entry]")?.focus());
 
   const close = () => {
     closeAddDialog();
@@ -49,6 +52,7 @@ export function AddAccountDialog() {
     >
       <DialogContent
         showCloseButton={false}
+        onCloseAutoFocus={returnFocus}
         className="flex h-[min(600px,calc(100vh-3rem))] w-[calc(100vw-3rem)] max-w-[748px] flex-col gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[748px]"
       >
         <div className="airmail-stripe h-[3px] shrink-0" aria-hidden="true" />

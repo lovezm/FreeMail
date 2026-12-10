@@ -13,6 +13,8 @@ import { AddAccountDialog } from "@/features/add-account/AddAccountDialog";
 import { ProxyPoolDialog } from "@/features/proxy/ProxyPoolDialog";
 import { ProxyRouteDialog } from "@/features/proxy/ProxyRouteDialog";
 import { useApiEvents } from "@/hooks/useApiEvents";
+import { CommandPalette } from "@/features/commands/CommandPalette";
+import { ShortcutHelpDialog } from "@/features/commands/ShortcutHelpDialog";
 
 export default function App() {
   const { t } = useTranslation();
@@ -35,6 +37,8 @@ export default function App() {
       <RemoveGroupDialog />
       <ProxyRouteDialog />
       <ProxyPoolDialog />
+      <CommandPalette />
+      <ShortcutHelpDialog />
       <Toaster position="bottom-right" containerAriaLabel={t("shell.notifications")} />
     </TooltipProvider>
   );

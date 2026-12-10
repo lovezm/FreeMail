@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
+import { useShortcut } from "@/features/commands/useShortcut";
 import { ADDRESS_LIMIT, parseAddresses, searching } from "./mailSearch";
 import { useReader } from "./useMailbox";
 
@@ -23,6 +24,13 @@ export function MailSearchBar() {
   // 批量收件地址的对话框开着时，里面要先填上的文字
   const [editing, setEditing] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  // 按 / 聚焦搜索框并选中里面的字，接着打字就是新的搜索词
+  useShortcut("focusSearch", () => {
+    const el = input.current;
+    if (!el) return false;
+    el.focus();
+    el.select();
+  });
   const addressButton = useRef<HTMLButtonElement>(null);
   // 这个输入框自己提交过的文字。别处把条件改了（例如「清除筛选」）时输入框跟着变，自己提交的不回写，免得盖掉正在敲的字
   const committed = useRef(search.text);
@@ -60,7 +68,7 @@ export function MailSearchBar() {
     <div className="relative">
       <Search aria-hidden className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
       <input ref={input} type="text" role="searchbox" value={draft} spellCheck={false} autoComplete="off" maxLength={200}
-        aria-label={t("mail.search.label")} placeholder={t("mail.search.placeholder")} title={t("mail.search.hint")}
+        aria-label={t("mail.search.label")} aria-keyshortcuts="/" placeholder={t("mail.search.placeholder")} title={t("mail.search.hint")}
         onChange={(e) => setDraft(e.target.value)}
         onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
         onKeyDown={(e) => {

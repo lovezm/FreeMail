@@ -18,6 +18,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { useAccounts } from "@/hooks/useAccounts";
 import { GROUPS_KEY } from "@/hooks/useGroups";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api } from "@/ipc";
 import type { GroupDto } from "@/ipc";
 import { errorMessage, showError } from "@/lib/errors";
@@ -34,6 +35,8 @@ export function GroupNameDialog() {
   const state = useUi((ui) => ui.groupDialog);
   const closeGroupDialog = useUi((ui) => ui.closeGroupDialog);
   const [busy, setBusy] = useState(false);
+  // 这个对话框没有触发按钮，关掉以后自己把焦点还给打开前的位置；那里已经不在了，回到侧栏顶部的「新建分组」
+  const returnFocus = useReturnFocus(state !== null, () => document.querySelector<HTMLElement>("[data-group-create-entry]")?.focus());
 
   // 关闭动画期间状态已经清空，这里留住最后一次的内容，避免文字闪掉
   const [shown, setShown] = useState<GroupDialogState | null>(null);
@@ -49,7 +52,7 @@ export function GroupNameDialog() {
         if (!open && !busy) closeGroupDialog();
       }}
     >
-      <DialogContent showCloseButton={false} className="sm:max-w-[380px]">
+      <DialogContent showCloseButton={false} className="sm:max-w-[380px]" onCloseAutoFocus={returnFocus}>
         {form && <GroupNameForm key={form.mode === "rename" ? `r${form.group.id}` : "create"}
           state={form} busy={busy} setBusy={setBusy} onClose={closeGroupDialog} />}
       </DialogContent>

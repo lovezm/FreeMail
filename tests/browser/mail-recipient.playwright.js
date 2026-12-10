@@ -39,7 +39,8 @@ async (p) => {
   };
   const dialog = p.getByRole("dialog");
   const openDirectory = async () => {
-    await p.getByRole("button", { name: "邮局服务器管理" }).click();
+    await p.getByRole("button", { name: "更多", exact: true }).click();
+    await p.getByRole("menuitem", { name: "邮局服务器管理" }).click();
     await dialog.getByRole("button", { name: /Apple 隐私邮箱/ }).click();
     await dialog.getByLabel("已在 Apple 创建的隐藏地址").waitFor();
   };

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { useServers } from "@/hooks/useServers";
 import type { ServerDto } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
@@ -18,6 +19,8 @@ export function ServerManager({ onClose, onReturnFocus }: { onClose(): void; onR
   const [busy, setBusy] = useState(false);
   const [term, setTerm] = useState("");
   const search = useRef<HTMLInputElement>(null);
+  // 关掉以后焦点回到打开前的位置；那里已经不在了，再回到 onReturnFocus 指定的按钮
+  const returnFocus = useReturnFocus(true, onReturnFocus);
   const servers = query.data ?? [];
   const needle = term.trim().toLowerCase();
   const appleEntry = [...relay.domains, "icloud.com", t("appleMail.search"), t("appleMail.title")].some((v) => v.toLowerCase().includes(needle));
@@ -30,7 +33,7 @@ export function ServerManager({ onClose, onReturnFocus }: { onClose(): void; onR
       <DialogContent showCloseButton={false}
         className="flex max-h-[min(90dvh,720px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[740px]"
         onPointerDownOutside={(event) => { if (editor !== null) event.preventDefault(); }}
-        onCloseAutoFocus={(event) => { event.preventDefault(); onReturnFocus(); }}
+        onCloseAutoFocus={returnFocus}
         onOpenAutoFocus={(event) => { if (search.current) { event.preventDefault(); search.current.focus(); } }}
       >
         <header className="flex shrink-0 items-start gap-3 border-b px-5 py-4">

@@ -9,6 +9,7 @@ import { Switch } from "@/components/ui/switch";
 import { proxyLabel, useProxies } from "@/features/proxy/proxy";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api } from "@/ipc";
 import type { ForwardRule } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
@@ -22,6 +23,8 @@ export function ForwardRulesDialog({ onClose, onReturnFocus }: { onClose(): void
   const qc = useQueryClient();
   const query = useForwardRules();
   const rules = query.data ?? [];
+  // 关掉以后焦点回到打开前的位置；那里已经不在了，再回到 onReturnFocus 指定的按钮
+  const returnFocus = useReturnFocus(true, onReturnFocus);
   // null 是列表；"new" 是新建；否则是在改哪一条
   const [editing, setEditing] = useState<ForwardRule | "new" | null>(null);
   // 删除要再点一次确认
@@ -75,7 +78,7 @@ export function ForwardRulesDialog({ onClose, onReturnFocus }: { onClose(): void
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <DialogContent showCloseButton={false} data-forward-dialog={editing ? "editor" : "list"}
       className="flex max-h-[min(92dvh,800px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[640px]"
-      onCloseAutoFocus={(e) => { e.preventDefault(); onReturnFocus(); }}
+      onCloseAutoFocus={returnFocus}
       // 编辑页里按 Esc 回到列表、点窗口外面不关窗口，免得填了一半的内容一下子没了
       onEscapeKeyDown={(e) => { if (editing) { e.preventDefault(); backToList(); } }}
       onPointerDownOutside={(e) => { if (editing) e.preventDefault(); }}>

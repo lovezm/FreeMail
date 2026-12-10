@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { LockKeyhole, PenLine } from "lucide-react";
+import { comboText, shortcutDef } from "@/features/commands/shortcuts";
+import { isMac } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { Postmark } from "@/components/brand/Postmark";
@@ -48,6 +50,7 @@ export function ReadingPane() {
           <Postmark caption={t("reading.postmarkCaption")} className="animate-rise" />
           <h2 className="mt-7 text-[14px] font-semibold">{t("reading.emptyTitle")}</h2>
           <p className="mt-1.5 max-w-[300px] text-[12.5px] leading-relaxed text-muted-foreground">{t("reading.emptyDescription")}</p>
+          <p data-shortcut-hint className="mt-3 max-w-[300px] text-[11.5px] leading-relaxed text-faint">{t("reading.shortcutHint", { palette: comboText(shortcutDef("palette").combos[0], isMac) })}</p>
         </div>
       </div>}
     {row && <footer className="flex h-8 shrink-0 items-center justify-center gap-1.5 border-t text-[11px] text-faint"><LockKeyhole className="size-3" />{t("mail.readerPrivacy")}</footer>}
@@ -63,14 +66,15 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
   const data = body.data;
   const mode = data?.html == null ? "text" : preferred;
   // 正文确实显示出来之后才标为已读；每封邮件只自动标一次，之后手动标回未读不会被再次覆盖。
+  // 正文第一次显示出来时就定下来：那时已经是已读、或者没开自动标记的，也算标过，之后按 U 标回未读不会又被标成已读
   const markSeen = useMarkSeen();
   const autoMark = useReceiveSettings().data?.markReadOnOpen;
   const marked = useRef(false);
   const shown = !!data;
   useEffect(() => {
-    if (marked.current || !shown || row.seen || !autoMark) return;
+    if (marked.current || !shown || autoMark === undefined) return;
     marked.current = true;
-    markSeen({ ids: [row.id], seen: true });
+    if (autoMark && !row.seen) markSeen({ ids: [row.id], seen: true });
   }, [shown, row.id, row.seen, autoMark, markSeen]);
   const cc = row.recipients && addressList(row.recipients, "cc");
   return <article className="flex min-h-0 flex-1 flex-col select-text">

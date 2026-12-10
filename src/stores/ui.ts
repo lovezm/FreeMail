@@ -69,6 +69,14 @@ interface UiState {
   proxyRoute: ProxyRouteTarget | null;
   /** 代理池窗口；收发设置和设置代理的对话框都能打开它 */
   proxyPoolOpen: boolean;
+  /** 邮局服务器管理窗口；侧栏的「更多」菜单和命令面板都能打开它 */
+  serverManagerOpen: boolean;
+  /** 收发设置窗口；邮件列表顶部的按钮和命令面板都能打开它 */
+  receiveSettingsOpen: boolean;
+  /** 命令面板 */
+  paletteOpen: boolean;
+  /** 键盘快捷键说明窗口 */
+  shortcutHelpOpen: boolean;
   /** 折叠起来的分组（groupKey），记在本机 */
   collapsedGroups: string[];
 
@@ -112,6 +120,14 @@ interface UiState {
   closeProxyRoute(): void;
   openProxyPool(): void;
   closeProxyPool(): void;
+  openServerManager(): void;
+  closeServerManager(): void;
+  openReceiveSettings(): void;
+  closeReceiveSettings(): void;
+  openPalette(): void;
+  closePalette(): void;
+  openShortcutHelp(): void;
+  closeShortcutHelp(): void;
   setGroupCollapsed(key: string, collapsed: boolean): void;
 
   setSidebarWidth(width: number): void;
@@ -146,6 +162,10 @@ export const useUi = create<UiState>()(
       forwardOpen: false,
       proxyRoute: null,
       proxyPoolOpen: false,
+      serverManagerOpen: false,
+      receiveSettingsOpen: false,
+      paletteOpen: false,
+      shortcutHelpOpen: false,
       collapsedGroups: [],
       sidebarWidth: SIDEBAR_WIDTH.initial,
       listWidth: LIST_WIDTH.initial,
@@ -245,6 +265,14 @@ export const useUi = create<UiState>()(
       closeProxyRoute: () => set({ proxyRoute: null }),
       openProxyPool: () => set({ proxyPoolOpen: true }),
       closeProxyPool: () => set({ proxyPoolOpen: false }),
+      openServerManager: () => set({ serverManagerOpen: true }),
+      closeServerManager: () => set({ serverManagerOpen: false }),
+      openReceiveSettings: () => set({ receiveSettingsOpen: true }),
+      closeReceiveSettings: () => set({ receiveSettingsOpen: false }),
+      openPalette: () => set({ paletteOpen: true }),
+      closePalette: () => set({ paletteOpen: false }),
+      openShortcutHelp: () => set({ shortcutHelpOpen: true }),
+      closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
       setGroupCollapsed: (key, collapsed) =>
         set((state) => {
           const has = state.collapsedGroups.includes(key);

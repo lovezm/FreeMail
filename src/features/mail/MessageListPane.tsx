@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
-import { emptyMailSelection, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection } from "./mailSelection";
+import { currentMailId, emptyMailSelection, keyboardTargets, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection, seenToggle, stepCursor } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { StatusDot } from "@/features/accounts/StatusDot";
 import { useAppleAliases } from "@/features/apple-mail/AppleAliases";
@@ -22,31 +22,29 @@ import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
 import { MailSearchBar } from "./MailSearchBar";
 import { toMailQuery } from "./mailSearch";
-import { RowVerification } from "./MailVerification";
+import { copyMailCode, RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
-import { useJobStatus, useMailScope, useMarkAllRead, useMarkSeen, useReader, useStartReceive } from "./useMailbox";
+import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent } from "./useMailbox";
+import { useShortcut } from "@/features/commands/useShortcut";
+import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
+import { isMac } from "@/lib/platform";
 
-const NO_ACCOUNTS: AccountDto[] = [];
 const NO_MAIL: MailRow[] = [];
 const PAGE_SIZE = 50;
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
+/** 邮件列表容器上写明可以用的键，读屏能读出来 */
+const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
 
 /** 标题按当前范围切换，但任务指示始终跟踪全局的后台任务。 */
 export function MessageListPane() {
   const { t } = useTranslation();
   const accountQuery = useAccounts();
   const groups = useGroups().data;
-  const scope = useMailScope();
-  const folder = useReader((s) => s.folder);
+  // 「收取邮件」按钮、R 键和命令面板共用同一套范围和禁用条件
+  const receiver = useReceiveCurrent();
+  const { scope, folder, members } = receiver;
   const setFolder = useReader((s) => s.setFolder);
-  const accounts = accountQuery.data ?? NO_ACCOUNTS;
-  const members = useMemo(() => {
-    if (scope.kind === "all") return accounts;
-    if (scope.kind === "group") return accounts.filter((a) => a.groupId === scope.groupId);
-    const ids = new Set(scope.ids);
-    return accounts.filter((a) => ids.has(a.id));
-  }, [accounts, scope]);
   const single = scope.kind === "accounts" && members.length === 1 ? members[0] : null;
   // 点开了一个邮箱：它的新邮件都看到了，侧栏数字清零。看着它的时候又收到的也一样
   const viewing = single?.id;
@@ -73,12 +71,15 @@ export function MessageListPane() {
     : scope.kind === "accounts" ? (single ? accountLabel(single) : t("list.multiTitle", { count: members.length })) : t("accounts.allInboxes");
 
   const settingsButton = useRef<HTMLButtonElement>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsOpen = useUi((s) => s.receiveSettingsOpen);
   const status = useJobStatus();
-  const { pending, start } = useStartReceive();
   const job = status.data;
-  const receiveDisabled = !members.length || pending || !!job?.running || status.isPending;
-  const receiveFolders = folder === "sent" ? "sent" : "incoming";
+  const receiveDisabled = receiver.disabled;
+  useShortcut("receive", () => {
+    if (!receiver.members.length) { toast.info(t("shortcuts.noScope")); return; }
+    if (receiver.running) { toast.info(t("shortcuts.receiveBusy")); return; }
+    if (!receiver.disabled) receiver.receive();
+  });
   const qc = useQueryClient();
   const completedId = job && !job.running ? job.id : null;
   // 大批次未结束时，已落盘的分页也可先读。不在每封邮件写入时反复查询数据库。
@@ -102,7 +103,7 @@ export function MessageListPane() {
     <PaneHeader className="border-b px-3">
       <h1 data-tauri-drag-region title={title} className="min-w-0 flex-1 truncate text-[13px] font-semibold">{title}</h1>
       <Button ref={settingsButton} variant="ghost" size="icon-sm" aria-label={t("mail.settings")} title={t("mail.settings")} aria-haspopup="dialog"
-        onClick={() => setSettingsOpen(true)}><Settings2 /></Button>
+        onClick={() => useUi.getState().openReceiveSettings()}><Settings2 /></Button>
     </PaneHeader>
     <div className="flex min-w-0 shrink-0 items-center justify-between gap-2 border-b px-3 py-2">
       <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
@@ -110,9 +111,9 @@ export function MessageListPane() {
       </span>
       {/* 主按钮是增量：只下载新邮件。全量重新收取收在旁边的小菜单里。 */}
       <div className="flex shrink-0 items-center">
-        <Button size="sm" variant="outline" className="rounded-r-none" disabled={receiveDisabled}
+        <Button size="sm" variant="outline" className="rounded-r-none" disabled={receiveDisabled} aria-keyshortcuts="R"
           title={`${t(folder === "sent" ? "mail.fetchSent" : "mail.fetch." + scope.kind)}：${t("mail.fetchSyncHint")}`}
-          onClick={() => start({ scope, folders: receiveFolders, mode: "sync" })}>{pending || job?.running ? <LoaderCircle className="animate-spin" /> : <Download />}
+          onClick={() => receiver.receive("sync")}>{receiver.running ? <LoaderCircle className="animate-spin" /> : <Download />}
           {t(job?.running ? "mail.running" : folder === "sent" ? "mail.fetchSent" : "mail.fetchShort")}</Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -120,7 +121,7 @@ export function MessageListPane() {
               aria-label={t("mail.fetchMore")} title={t("mail.fetchMore")}><ChevronDown /></Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-64">
-            <DropdownMenuItem className="items-start" onSelect={() => start({ scope, folders: receiveFolders, mode: "full" })}>
+            <DropdownMenuItem className="items-start" onSelect={() => receiver.receive("full")}>
               <RefreshCcw className="mt-0.5" />
               <span className="grid gap-0.5"><span>{t("mail.fetchFull")}</span>
                 <span className="text-[11px] leading-snug text-muted-foreground">{t("mail.fetchFullHint")}</span></span>
@@ -146,7 +147,7 @@ export function MessageListPane() {
     {job && <JobStrip key={job.id} job={job} />}
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
     <MailList key={JSON.stringify([scope, folder, recipient, query, jumps])} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
-    {settingsOpen && <ReceiveSettingsDialog onClose={() => setSettingsOpen(false)} onReturnFocus={() => settingsButton.current?.focus()} />}
+    {settingsOpen && <ReceiveSettingsDialog onClose={() => useUi.getState().closeReceiveSettings()} onReturnFocus={() => settingsButton.current?.focus()} />}
   </div>;
 }
 
@@ -180,11 +181,15 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   const trigger = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const movingFocusToDialog = useRef(false);
+  // 用 Delete 删掉邮件以后，焦点落到原位置的下一封：按键时记下候选，删成了再记下删掉了哪些
+  const deleteFrom = useRef<number[] | null>(null);
+  const restore = useRef<{ removed: ReadonlySet<number>; candidates: number[] } | null>(null);
   const returnFocus = () => {
+    if (restore.current) { restoreFocus(); return; }
     if (trigger.current?.isConnected) trigger.current.focus();
     else list.current?.focus();
   };
-  const openAction = (next: MailAction) => { movingFocusToDialog.current = true; setAction(next); };
+  const openAction = (next: MailAction) => { movingFocusToDialog.current = true; deleteFrom.current = null; setAction(next); };
   const key = JSON.stringify([scope, folder]);
   const selected = useReader((s) => s.selected);
   const select = useReader((s) => s.select);
@@ -196,6 +201,10 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   const aliasSet = useMemo(() => new Set((aliases ?? []).map((a) => a.address.toLowerCase())), [aliases]);
   const items = query.data?.items ?? NO_MAIL;
   const pageIds = useMemo(() => items.map(row => row.id), [items]);
+  const pageIdsRef = useRef(pageIds);
+  pageIdsRef.current = pageIds;
+  const actionRef = useRef(action);
+  actionRef.current = action;
   const visibleIds = useMemo(() => new Set(pageIds), [pageIds]);
   const markedCount = pageIds.reduce((n, id) => n + Number(marked.ids.has(id)), 0);
   const allMarked = !!items.length && markedCount === items.length;
@@ -233,12 +242,82 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   function markPage() { setMarked({ ids: new Set(pageIds), anchor: pageIds[0] ?? null }); }
   function onRemoved(removed: number[]) {
     const completed = new Set(removed);
+    if (deleteFrom.current) {
+      restore.current = { removed: completed, candidates: deleteFrom.current };
+      deleteFrom.current = null;
+    }
     if (selected?.scope === key && completed.has(selected.row.id)) select(key, null);
     setMarked(prev => ({
       ids: new Set([...prev.ids].filter(id => !completed.has(id))),
       anchor: prev.anchor !== null && completed.has(prev.anchor) ? null : prev.anchor,
     }));
   }
+  /** 把焦点放到某一封邮件那一行的按钮上 */
+  function focusRow(id: number): boolean {
+    const button = list.current?.querySelector<HTMLElement>(`button[data-mail-id="${id}"]`);
+    if (!button) return false;
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+  // 删完以后列表刷新了才挪焦点；删除的确认框开着时不动，等它关掉时由 returnFocus 来挪
+  function restoreFocus() {
+    const pending = restore.current;
+    if (!pending) return;
+    const ids = pageIdsRef.current;
+    if (ids.some(id => pending.removed.has(id))) return;
+    restore.current = null;
+    // 等的这段时间里焦点已经去了别处（比如刷新失败以后点进了搜索框）：不再抢回来
+    const active = document.activeElement;
+    if (active && active !== document.body && !list.current?.contains(active)) return;
+    const next = pending.candidates.find(id => ids.includes(id));
+    if (next === undefined || !focusRow(next)) list.current?.focus();
+  }
+  useEffect(() => { if (!actionRef.current) restoreFocus(); }, [pageIds]);
+  /** 焦点所在的那一行 */
+  function focusedId(): number | null {
+    const active = document.activeElement;
+    const row = active instanceof Element && list.current?.contains(active) ? active.closest<HTMLElement>("li[data-mail-row]") : null;
+    return row ? Number(row.dataset.mailRow) : null;
+  }
+  const readingId = () => selected?.scope === key ? selected.row.id : null;
+  /** 当前邮件：焦点所在的那一行，其次是阅读窗格里开着的那封（macOS 上点按钮不给按钮焦点） */
+  const currentId = () => currentMailId(pageIds, focusedId(), readingId());
+  function move(step: 1 | -1) {
+    const next = stepCursor(pageIds, currentId(), step);
+    // 列表是空的：不拦按键，方向键照常滚动
+    if (next === null) return false;
+    focusRow(next);
+  }
+  const noMail = () => toast.info(t("shortcuts.noMail"));
+  useShortcut("mailNext", () => move(1));
+  useShortcut("mailPrev", () => move(-1));
+  useShortcut("mailToggleSeen", () => {
+    const { rows } = keyboardTargets(items, marked.ids, focusedId(), readingId());
+    if (!rows.length) { noMail(); return; }
+    const change = seenToggle(rows);
+    if (change.ids.length) markSeen(change);
+  });
+  useShortcut("mailCopyCode", () => {
+    const id = currentId();
+    const row = id === null ? undefined : items.find(item => item.id === id);
+    if (!row) { noMail(); return; }
+    if (!row.code) { toast.info(t("shortcuts.noCode")); return; }
+    void copyMailCode(row.code);
+  });
+  useShortcut("mailDelete", () => {
+    const id = currentId();
+    const { rows, batch } = keyboardTargets(items, marked.ids, focusedId(), readingId());
+    if (!rows.length) { noMail(); return; }
+    // 默认只删本机副本，确认框的默认焦点在「取消」上；永久删除只能从右键菜单进入
+    const anchor = id ?? rows[0].id;
+    const at = pageIds.indexOf(anchor);
+    const gone = new Set(rows.map(row => row.id));
+    // 删掉以后先找原位置后面的，没有了再往前找
+    deleteFrom.current = [...pageIds.slice(at + 1), ...pageIds.slice(0, at).reverse()].filter(n => !gone.has(n));
+    trigger.current = list.current?.querySelector<HTMLElement>(`button[data-mail-id="${anchor}"]`) ?? null;
+    setAction({ kind: "local", target: batch ? "selection" : "current", rows });
+  });
   let body;
   if (query.isError) body = <EmptyState tone="danger" icon={<TriangleAlert />} title={t("mail.listError")} description={errorMessage(query.error)}
     actions={<Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("common.retry")}</Button>} />;
@@ -353,7 +432,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
         onClick={() => openOwnerAction("export", ownersOfSelectedMail(items.filter(row => marked.ids.has(row.id)), members))}>导出所属邮箱凭据</button>}
       {markedCount > 0 && <button className="text-primary underline-offset-2 hover:underline" onClick={() => setMarked(emptyMailSelection())}>清除选择</button>}
     </div>}
-    <div ref={list} tabIndex={-1} key={page} onKeyDown={(e) => {
+    <div ref={list} tabIndex={-1} key={page} data-mail-list aria-keyshortcuts={LIST_KEYS} onKeyDown={(e) => {
       // Radix 菜单通过 portal 挂到外部，但 React 仍会把它的键盘事件向这里冒泡。
       // Escape 仅用于关闭菜单或确认框；清除选区用可见的「清除选择」。
       if (e.defaultPrevented || !e.currentTarget.contains(e.target as Node)) return;

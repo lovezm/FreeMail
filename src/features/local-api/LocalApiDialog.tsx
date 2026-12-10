@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useAppleAliases } from "@/features/apple-mail/AppleAliases";
 import { useAccounts } from "@/hooks/useAccounts";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api, type LocalApiSettings } from "@/ipc";
 import { errorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
@@ -24,6 +25,8 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
   const query = useQuery({ queryKey: LOCAL_API_KEY, queryFn: () => api.localApiState(), staleTime: 0 });
   const accounts = useAccounts().data;
   const aliases = useAppleAliases().data;
+  // 关掉以后焦点回到打开前的位置；那里已经不在了，再回到 onReturnFocus 指定的按钮
+  const returnFocus = useReturnFocus(true, onReturnFocus);
   const [form, setForm] = useState<(Omit<LocalApiSettings, "port"> & { port: string }) | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -93,7 +96,7 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
 
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <DialogContent showCloseButton={false} className="flex max-h-[min(92dvh,760px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[620px]"
-      onCloseAutoFocus={(e) => { e.preventDefault(); onReturnFocus(); }}>
+      onCloseAutoFocus={returnFocus}>
       <header className="flex shrink-0 items-start gap-3 border-b px-5 py-4">
         <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-primary/20 bg-primary/8 text-primary"><Plug className="size-[18px]" /></div>
         <div className="min-w-0 flex-1">

@@ -10,9 +10,9 @@ When enabled, scripts on this computer or on the same network can read the mail 
 
 ## Turning it on
 
-1. Click the plug button next to Add Account to open the local API service settings.
+1. Click the More button at the top of the sidebar and choose Local API service from the menu. You can also press ⌘K (Ctrl+K on Windows and Linux) to open the command palette, type "api", and press Enter (the interface is in Chinese, and the command's search words include "api").
 2. Turn the service on, adjust the listen address and port if needed, then save and apply.
-3. Once the status shows it is running, test it with the address below. While the service is running, the plug button carries a green dot. A red dot means the service is turned on but could not listen, for example because the port is in use; hover over the button to see why.
+3. Once the status shows it is running, test it with the address below. While the service is running, the More button carries a green dot. A red dot means the service is turned on but could not listen, for example because the port is in use (a failed forwarding rule also shows a red dot). Open the menu to see the listen address or the reason under Local API service, or hover over the button.
 
 ```bash
 curl http://127.0.0.1:18765/api/health

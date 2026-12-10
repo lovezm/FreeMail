@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api } from "@/ipc";
 import type { ProxyEntry, ProxyImportReport, ProxyScheme, ProxyTestReport } from "@/ipc";
 import { errorMessage, showError } from "@/lib/errors";
@@ -30,6 +31,8 @@ function Pool() {
   const ids = useId();
   const qc = useQueryClient();
   const close = useUi((s) => s.closeProxyPool);
+  // 关掉以后焦点回到打开前的位置（「更多」菜单、命令面板、收发设置里的按钮）
+  const returnFocus = useReturnFocus(true);
   const query = useProxies();
   const list = query.data ?? [];
 
@@ -120,7 +123,8 @@ function Pool() {
   const allSelected = list.length > 0 && chosen.length === list.length;
 
   return <Dialog open onOpenChange={(open) => { if (!open && !adding && !working) close(); }}>
-    <DialogContent showCloseButton={false} data-proxy-pool className="flex max-h-[min(92dvh,780px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]">
+    <DialogContent showCloseButton={false} data-proxy-pool className="flex max-h-[min(92dvh,780px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]"
+      onCloseAutoFocus={returnFocus}>
       <header className="flex shrink-0 items-start gap-3 border-b px-5 py-4">
         <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-primary/20 bg-primary/8 text-primary"><Network className="size-[18px]" /></div>
         <div className="min-w-0 flex-1">

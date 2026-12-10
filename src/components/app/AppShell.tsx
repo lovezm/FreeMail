@@ -29,7 +29,9 @@ export function AppShell() {
         </div>
       )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* data-shortcut-area 标出焦点在哪一栏，快捷键据此决定生不生效 */}
       <aside
+        data-shortcut-area="sidebar"
         className="relative flex min-w-[220px] shrink flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground"
         style={{ flexBasis: sidebarWidth, flexGrow: 0 }}
       >
@@ -45,6 +47,7 @@ export function AppShell() {
       </aside>
 
       <section
+        data-shortcut-area="list"
         className="relative flex min-w-[260px] shrink flex-col border-r bg-pane"
         style={{ flexBasis: listWidth, flexGrow: 0 }}
       >
@@ -59,7 +62,7 @@ export function AppShell() {
         />
       </section>
 
-      <main className="flex min-w-[280px] flex-1 flex-col">
+      <main data-shortcut-area="reader" className="flex min-w-[280px] flex-1 flex-col">
         <ReadingPane />
       </main>
       </div>

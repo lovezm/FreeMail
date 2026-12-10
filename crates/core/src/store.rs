@@ -65,6 +65,25 @@ pub struct Store {
     cipher: Cipher,
 }
 
+/// 新建一个账号要写的内容：账号本身和它的凭据明文。
+pub type NewAccountItem<'a> = (NewAccount, Vec<(SecretKind, &'a str)>);
+
+/// 批量导入时更新已有账号的凭据。为 `None` 的项保持原样。
+/// 里面有明文凭据，故意不实现 `Debug`，免得被打进日志。
+pub(crate) struct CredentialUpdate<'a> {
+    pub id: i64,
+    /// 预检时看到的邮箱和类型，写库前再核对一次
+    pub email: &'a str,
+    pub provider: Provider,
+    pub password: Option<&'a str>,
+    pub refresh_token: Option<&'a str>,
+    /// 仅微软账号：换成这个应用标识
+    pub client_id: Option<&'a str>,
+    /// 参与登录的凭据有变化：状态改回未检测、清掉上次的错误，等重新探测。
+    /// 为假时只换了微软账号的存档密码，状态不动
+    pub reauth: bool,
+}
+
 impl Store {
     /// 打开（必要时创建）数据库文件，并升级到最新结构。
     pub fn open(path: &Path, cipher: Cipher) -> Result<Self> {
@@ -110,10 +129,7 @@ impl Store {
     }
 
     /// 在一个事务里批量新建账号。任何一条失败则全部不写入。
-    pub fn insert_accounts(
-        &self,
-        items: &[(NewAccount, Vec<(SecretKind, &str)>)],
-    ) -> Result<Vec<i64>> {
+    pub fn insert_accounts(&self, items: &[NewAccountItem<'_>]) -> Result<Vec<i64>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let ids = self.write_accounts(&tx, items)?;
@@ -153,11 +169,7 @@ impl Store {
         Ok(ids[0])
     }
 
-    fn write_accounts(
-        &self,
-        tx: &rusqlite::Transaction<'_>,
-        items: &[(NewAccount, Vec<(SecretKind, &str)>)],
-    ) -> Result<Vec<i64>> {
+    fn write_accounts(&self, tx: &rusqlite::Transaction<'_>, items: &[NewAccountItem<'_>]) -> Result<Vec<i64>> {
         let now = now_ms();
         if items.is_empty() { return Ok(Vec::new()); }
         // 同事务预留编号，不让已删除账号的在途网络操作落到后来添加的账号上。
@@ -167,10 +179,11 @@ impl Store {
         let mut ids = Vec::with_capacity(items.len());
         for (account, secrets) in items {
             last_id=last_id.checked_add(1).ok_or_else(|| Error::Invalid("账号编号已达上限".into()))?;
+            let note = clean_account_note(account.note.as_deref())?;
             let inserted = tx.execute(
                 "INSERT INTO accounts (email, provider, channel, auth_kind, login_name, server_id, \
-                 group_id, oauth_client_id, state, created_at, updated_at, id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                 group_id, oauth_client_id, state, created_at, updated_at, id, note) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
                 params![
                     account.email.trim(),
                     account.provider.as_str(),
@@ -183,6 +196,7 @@ impl Store {
                     account.state.as_str(),
                     now,
                     last_id,
+                    note,
                 ],
             );
             match inserted {
@@ -242,6 +256,72 @@ impl Store {
         let mut statement = conn.prepare("SELECT lower(email) FROM accounts")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+    }
+
+    /// 库里所有账号：键是邮箱（英文字母转小写，和库里邮箱不分大小写的规则一致），值是编号和类型。
+    pub(crate) fn existing_accounts(&self) -> Result<HashMap<String, (i64, Provider)>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT email, id, provider FROM accounts")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?.to_ascii_lowercase(),
+                (row.get::<_, i64>(1)?, parse_column(row, 2, Provider::parse)?),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    }
+
+    /// 批量导入：在一个事务里新建账号、更新已有账号的凭据。任何一条失败则全部不写入。
+    /// 更新前核对账号还在、邮箱和类型没变；换了登录凭据的账号标为未检测，等重新探测。
+    pub(crate) fn apply_import(
+        &self,
+        inserts: &[NewAccountItem<'_>],
+        updates: &[CredentialUpdate<'_>],
+    ) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let ids = self.write_accounts(&tx, inserts)?;
+        let now = now_ms();
+        for update in updates {
+            let current: Option<(String, String)> = tx
+                .query_row("SELECT email, provider FROM accounts WHERE id = ?1", [update.id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            let unchanged = current.is_some_and(|(email, provider)| {
+                email.eq_ignore_ascii_case(update.email.trim()) && provider == update.provider.as_str()
+            });
+            if !unchanged {
+                return Err(Error::Invalid(format!("账号 {} 在导入期间被删除或修改，请重新预检", update.email)));
+            }
+            // 换了应用标识时，原先记住的令牌端点不再可信
+            if let Some(client_id) = update.client_id {
+                tx.execute(
+                    "UPDATE accounts SET oauth_token_endpoint = CASE WHEN oauth_client_id IS ?2 \
+                     THEN oauth_token_endpoint ELSE NULL END, oauth_client_id = ?2 WHERE id = ?1",
+                    params![update.id, client_id],
+                )?;
+            }
+            // 换了刷新令牌时，刷新记录由 0009 的触发器清掉
+            for (kind, value) in [
+                (SecretKind::Password, update.password),
+                (SecretKind::RefreshToken, update.refresh_token),
+            ] {
+                let Some(value) = value else { continue };
+                let sealed = self.cipher.seal(&secret_context(update.id, kind), value.as_bytes())?;
+                write_secret(&tx, update.id, kind, &sealed, now)?;
+            }
+            if update.reauth {
+                tx.execute(
+                    "UPDATE accounts SET state = ?2, last_error = NULL, updated_at = ?3 WHERE id = ?1",
+                    params![update.id, AccountState::New.as_str(), now],
+                )?;
+            } else {
+                tx.execute("UPDATE accounts SET updated_at = ?2 WHERE id = ?1", params![update.id, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// 删除账号及其凭据，返回实际删除的数量。
@@ -1281,6 +1361,70 @@ pub(crate) mod tests {
         assert!(matches!(error, Error::Invalid(m) if m.contains("已存在")));
         assert!(store.find_account_by_email("a@EXAMPLE.com").unwrap().is_some());
         assert!(store.existing_emails().unwrap().contains("a@example.com"));
+    }
+
+    #[test]
+    fn 批量导入在一个事务里写新账号和更新凭据() {
+        let store = memory_store();
+        let (kept, _) = password_account(&store, "keep@example.com");
+        let gone = store
+            .insert_account(&NewAccount::microsoft("gone@example.com", None), &[(SecretKind::RefreshToken, "T")])
+            .unwrap();
+        store.delete_accounts(&[gone]).unwrap();
+        let ms = store
+            .insert_account(&NewAccount::microsoft("ms@example.com", None), &[(SecretKind::RefreshToken, "T-OLD")])
+            .unwrap();
+        let inserts = || {
+            vec![(
+                NewAccount::microsoft("new@example.com", None).with_note(Some("  新号  ".into())),
+                vec![(SecretKind::RefreshToken, "T-NEW")],
+            )]
+        };
+        let keep = || CredentialUpdate {
+            id: kept,
+            email: "KEEP@example.com",
+            provider: Provider::Imap,
+            password: Some("pw2"),
+            refresh_token: None,
+            client_id: None,
+            reauth: true,
+        };
+        let bad_updates = [
+            // 账号在预检之后被删了
+            CredentialUpdate { id: gone, email: "gone@example.com", provider: Provider::Microsoft, password: None, refresh_token: Some("x"), client_id: None, reauth: true },
+            // 编号对得上，但邮箱或类型变了
+            CredentialUpdate { id: ms, email: "other@example.com", provider: Provider::Microsoft, password: None, refresh_token: Some("x"), client_id: None, reauth: true },
+            CredentialUpdate { id: ms, email: "ms@example.com", provider: Provider::Imap, password: Some("x"), refresh_token: None, client_id: None, reauth: true },
+        ];
+        for bad in bad_updates {
+            let error = store.apply_import(&inserts(), &[keep(), bad]).unwrap_err();
+            assert!(matches!(&error, Error::Invalid(m) if m.contains("重新预检")), "{error}");
+            // 整批回滚：新账号没写，前面那条更新也没生效
+            assert!(store.find_account_by_email("new@example.com").unwrap().is_none());
+            assert_eq!(store.get_secret(kept, SecretKind::Password).unwrap().as_deref(), Some("pw"));
+            assert_eq!(store.get_secret(ms, SecretKind::RefreshToken).unwrap().as_deref(), Some("T-OLD"));
+        }
+
+        let switch = CredentialUpdate {
+            id: ms,
+            email: "ms@example.com",
+            provider: Provider::Microsoft,
+            password: None,
+            refresh_token: Some("T-NEW"),
+            client_id: Some("11111111-2222-3333-4444-555555555555"),
+            reauth: true,
+        };
+        let ids = store.apply_import(&inserts(), &[keep(), switch]).unwrap();
+        let created = store.get_account(ids[0]).unwrap();
+        assert_eq!((created.email.as_str(), created.note.as_deref()), ("new@example.com", Some("新号")));
+        let kept = store.get_account(kept).unwrap();
+        assert_eq!(kept.state, AccountState::New);
+        assert_eq!(store.get_secret(kept.id, SecretKind::Password).unwrap().as_deref(), Some("pw2"));
+        let ms = store.get_account(ms).unwrap();
+        assert_eq!(ms.oauth_client_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+        assert_eq!(store.get_secret(ms.id, SecretKind::RefreshToken).unwrap().as_deref(), Some("T-NEW"));
+        // 微软账号没给密码：不写空密码
+        assert_eq!(store.get_secret(ms.id, SecretKind::Password).unwrap(), None);
     }
 
     #[test]

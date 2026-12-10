@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import i18n from "@/i18n";
 import type { ImportRunResult, ProbeFinishedEvent, ProbeProgressEvent } from "@/ipc";
+import type { ImportEncoding } from "@/features/add-account/importFile";
 import { useUi } from "./ui";
 
 export interface ProbeJob {
@@ -29,6 +30,14 @@ interface TasksState {
   importText: string;
   /** 批量导入：最近一次导入的结果；null 表示还在编辑阶段 */
   importResult: ImportRunResult | null;
+  /** 批量导入：导入请求已经发出、还没返回。这时不能换掉文本，否则返回后会被一并清空 */
+  importRunning: boolean;
+  /** 批量导入：用户改过的勾选，键是小写邮箱。没改过的行按默认勾选，改了文本也不会勾错行 */
+  importChecks: Record<string, boolean>;
+  /** 批量导入：导入到哪个分组、二段式用哪个邮局、已存在的账号要不要更新、导入后要不要测试 */
+  importSettings: ImportSettings;
+  /** 批量导入：最近读入的文件 */
+  importFileInfo: ImportFileInfo | null;
 
   /** 命令返回任务号后先登记，这样第一条进度到达前就能显示“0/N” */
   registerJob(jobId: string, total: number): void;
@@ -37,7 +46,27 @@ interface TasksState {
 
   setImportText(text: string): void;
   setImportResult(result: ImportRunResult | null): void;
+  setImportRunning(running: boolean): void;
+  setImportChecks(keys: string[], checked: boolean): void;
+  resetImportChecks(): void;
+  setImportSettings(patch: Partial<ImportSettings>): void;
+  setImportFileInfo(info: ImportFileInfo | null): void;
 }
+
+export interface ImportSettings {
+  groupId: number | null;
+  /** 为 null 时按域名自动识别 */
+  serverId: number | null;
+  updateExisting: boolean;
+  probe: boolean;
+}
+
+export interface ImportFileInfo {
+  name: string;
+  encoding: ImportEncoding;
+}
+
+const DEFAULT_IMPORT_SETTINGS: ImportSettings = { groupId: null, serverId: null, updateExisting: false, probe: true };
 
 function emptyJob(jobId: string, total: number): ProbeJob {
   return { jobId, total, done: 0, ok: 0, failed: 0, results: [], finished: false };
@@ -56,6 +85,10 @@ export const useTasks = create<TasksState>()((set, get) => ({
   jobs: {},
   importText: "",
   importResult: null,
+  importRunning: false,
+  importChecks: {},
+  importSettings: DEFAULT_IMPORT_SETTINGS,
+  importFileInfo: null,
 
   registerJob: (jobId, total) => {
     if (get().jobs[jobId]) return;
@@ -103,6 +136,16 @@ export const useTasks = create<TasksState>()((set, get) => ({
 
   setImportText: (text) => set({ importText: text }),
   setImportResult: (result) => set({ importResult: result }),
+  setImportRunning: (running) => set({ importRunning: running }),
+  setImportChecks: (keys, checked) =>
+    set((state) => {
+      const next = { ...state.importChecks };
+      for (const key of keys) next[key] = checked;
+      return { importChecks: next };
+    }),
+  resetImportChecks: () => set({ importChecks: {} }),
+  setImportSettings: (patch) => set((state) => ({ importSettings: { ...state.importSettings, ...patch } })),
+  setImportFileInfo: (info) => set({ importFileInfo: info }),
 }));
 
 export interface ProbeActivity {

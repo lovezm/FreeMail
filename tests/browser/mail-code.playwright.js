@@ -1,7 +1,8 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
 // 覆盖：邮件列表每行右侧的验证码标签和验证链接标签、点标签直接复制而不打开邮件也不改已读、
 // 在标签上右键弹出这一行的菜单、按住 Shift 或 Ctrl 点标签不改动勾选、
-// 阅读窗格邮件头里的验证码一栏（复制验证码、复制和打开验证链接）、没有验证码的邮件和已发送里不出现这些东西。
+// 阅读窗格邮件头里的验证码一栏（复制验证码、复制和打开验证链接）、没有验证码的邮件和已发送里不出现这些东西；
+// 顺带检查文件拖到 HTML 正文上时拦下默认行为、光标显示不能放。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-code open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=mail-code run-code --filename=tests/browser/mail-code.playwright.js
@@ -123,6 +124,20 @@ async (p) => {
   at("阅读窗格里的验证码一栏");
   await p.locator('button[data-mail-id="' + both.id + '"]').click();
   await panel.waitFor();
+  // 文件拖到 HTML 正文上：正文里的拖放到不了外层的导入监听，要拦下默认行为并让光标显示不能放
+  await p.waitForFunction(() => {
+    const frame = document.querySelector('iframe[title="邮件 HTML 正文"]');
+    const win = frame?.contentWindow;
+    const body = frame?.contentDocument?.body;
+    if (!win || !body) return false;
+    const files = new win.DataTransfer();
+    files.items.add(new win.File(["x"], "accounts.txt", { type: "text/plain" }));
+    // 脚本造的 DataTransfer 改不了 dropEffect（总是 none），换成自己的属性，记下正文里的监听设成了什么
+    let effect = "未设置";
+    Object.defineProperty(files, "dropEffect", { configurable: true, get: () => effect, set: value => { effect = value; } });
+    const passed = body.dispatchEvent(new win.DragEvent("dragover", { dataTransfer: files, bubbles: true, cancelable: true }));
+    return !passed && effect === "none";
+  });
   assert((await panel.locator("[data-mail-code]").innerText()).trim() === both.code, "邮件头里应显示验证码");
   assert((await panel.innerText()).includes(both.link), "邮件头里应显示验证链接");
   await panel.getByRole("button", { name: "复制验证码", exact: true }).click();

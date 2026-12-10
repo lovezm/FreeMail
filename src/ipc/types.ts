@@ -357,9 +357,13 @@ export interface ServerSaveResult {
 }
 
 // ---------- 导入 ----------
-// 同一段文本里可以混用两种格式，每行一个账号：
-//   四段式  邮箱----密码----client_id----refresh_token   微软账号
+// 每行一个账号，几种写法可以混在同一段文本里：
+//   四段式  邮箱----密码----client_id----refresh_token   微软账号（密码可以留空）
 //   二段式  邮箱----密码                                 自定义邮局的账号
+// 两种都可以在最后再加一段备注（明文保存，不能放密码或令牌）。
+// 行里有 ---- 时只按它拆；否则看邮箱后面紧跟的符号：制表符、竖线、英文逗号、中文逗号、
+// 两个以上空格；冒号只用于两段或四段，单个空格只用于两段。第一行可以是表头，列的顺序随意。
+// 分不清的行报错，不会猜。规则见 crates/core/src/import.rs，模拟实现见 src/ipc/importParse.ts。
 
 export interface ImportOptions {
   /**
@@ -371,11 +375,68 @@ export interface ImportOptions {
   groupId?: number | null;
 }
 
+/** 一行用什么分隔 */
+export type ImportDelimiter = "dashes" | "tab" | "pipe" | "comma" | "fullComma" | "spaces" | "colon" | "space";
+
+/** 表头里一列的含义；ignored 是不认识的列，导入时不读 */
+export type ImportColumn = "email" | "password" | "clientId" | "refreshToken" | "note" | "ignored";
+
+export interface ImportHeader {
+  /** 表头在第几行（已跳过，不计入总行数） */
+  lineNo: number;
+  delimiter: ImportDelimiter;
+  columns: ImportColumn[];
+}
+
+/**
+ * 预检里一行的状态：
+ * new 新账号；changed 已存在、凭据不同；same 已存在、凭据相同；
+ * rotated 已存在、本机换过新令牌（文件里的多半是旧令牌）；conflict 已存在但类型不同；
+ * duplicate 文本里重复；invalid 格式错误；unmatched 找不到邮局
+ */
+export type ImportRowStatus = "new" | "changed" | "same" | "rotated" | "conflict" | "duplicate" | "invalid" | "unmatched";
+
+/** 预检表里的一行。没有密码和令牌。 */
+export interface ImportRow {
+  lineNo: number;
+  /** 这一行的邮箱；格式错误的行只在第一段像邮箱时才有 */
+  email: string | null;
+  kind: "password" | "microsoft" | null;
+  delimiter: ImportDelimiter | null;
+  /** 二段式新账号的邮局；serverId 为 null 而 serverName 有值时，是导入时才保存的内置预设 */
+  serverId: number | null;
+  serverName: string | null;
+  status: ImportRowStatus;
+  /** 库里已有的那个账号 */
+  accountId: number | null;
+  /** 重复的行：第一次出现在第几行 */
+  firstLine: number | null;
+  /** 固定的说明文字，只含行号、域名、邮局名 */
+  reason: string | null;
+  note: string | null;
+}
+
+/** 勾选的一行：行号加邮箱，后端导入前逐条核对 */
+export interface ImportPick {
+  lineNo: number;
+  email: string;
+}
+
+export interface ImportChoice {
+  /** 勾选的行；不传或为 null 时按默认勾选（新账号全部导入） */
+  picks?: ImportPick[] | null;
+  /** 已存在的账号是否更新密码、令牌和 client_id；默认跳过 */
+  updateExisting?: boolean;
+  /** 导入后是否立即测试连接；默认是 */
+  probe?: boolean;
+}
+
 export interface ImportInvalidLine {
   lineNo: number;
   reason: string;
-  /** 该行开头的一小段，已隐去密码和令牌 */
+  /** 该行的邮箱部分，只在它像邮箱地址时才有，不会带出密码和令牌 */
   preview: string;
+  delimiter?: ImportDelimiter | null;
 }
 
 export interface ImportServerCount {
@@ -391,9 +452,9 @@ export interface ImportDomainCount {
 }
 
 export interface ImportPreview {
-  /** 非空行总数 */
+  /** 非空行总数，不含表头 */
   total: number;
-  /** 将被导入的账号数：微软账号加上匹配到邮局的二段式账号 */
+  /** 将被导入的新账号数：微软账号加上匹配到邮局的二段式账号 */
   valid: number;
   /** 其中微软账号的数量 */
   microsoft: number;
@@ -408,16 +469,31 @@ export interface ImportPreview {
   existing: number;
   /** 前几个将被导入的邮箱，用于预览 */
   sample: string[];
+  /** 每一行的处理结果，按行号排 */
+  rows: ImportRow[];
+  /** 认出的表头；没有表头时为 null */
+  header: ImportHeader | null;
+  /** 已存在而凭据有变化、可以选择更新的行数 */
+  updatable: number;
 }
 
 export interface ImportRunResult {
   /** 新增的账号 */
   added: number[];
+  /** 更新了登录凭据的已有账号：状态改回未检测，要重新测试 */
+  updated: number[];
+  /** 只更新了存档密码的微软账号：密码不参与登录，状态不变，不用重新测试 */
+  archived: number[];
+  /** 已存在而没有写的行：凭据相同、类型不同，或者没有选择更新 */
   skippedExisting: number;
+  /** 其中凭据相同的行数 */
+  skippedSame: number;
+  /** 能导入但没有勾选的行数 */
+  unselected: number;
   invalid: number;
   /** 因为找不到邮局而没有导入的账号数 */
   unmatched: number;
-  /** 随后自动启动的通道探测任务；没有新增账号时为 null */
+  /** 随后自动启动的通道探测任务；没有写入账号、或者选择了不测试时为 null */
   jobId: string | null;
 }
 

@@ -1,0 +1,7 @@
+{
+  "email": ["邮箱", "邮箱地址", "邮箱账号", "账号", "帐号", "账户", "用户名", "email", "mail", "account", "username"],
+  "password": ["密码", "邮箱密码", "授权码", "密码授权码", "password", "pass", "pwd", "passwd"],
+  "clientId": ["clientid", "客户端id", "应用id", "应用标识"],
+  "refreshToken": ["refreshtoken", "刷新令牌", "令牌", "token", "rt"],
+  "note": ["备注", "说明", "note", "notes", "remark", "memo", "comment"]
+}

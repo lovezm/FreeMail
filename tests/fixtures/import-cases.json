@@ -1,0 +1,941 @@
+[
+  {
+    "name": "八种分隔符各一行",
+    "text": "a1@example.com----SECRET-a1\na2@example.com\tSECRET-a2\na3@example.com|SECRET-a3\na4@example.com,SECRET-a4\na5@example.com，SECRET-a5\na6@example.com  SECRET a6\na7@example.com:SECRET-a7\na8@example.com SECRET-a8",
+    "total": 8,
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "a1@example.com",
+        "password": "SECRET-a1",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "a2@example.com",
+        "password": "SECRET-a2",
+        "delimiter": "tab"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "a3@example.com",
+        "password": "SECRET-a3",
+        "delimiter": "pipe"
+      },
+      {
+        "line": 4,
+        "kind": "password",
+        "email": "a4@example.com",
+        "password": "SECRET-a4",
+        "delimiter": "comma"
+      },
+      {
+        "line": 5,
+        "kind": "password",
+        "email": "a5@example.com",
+        "password": "SECRET-a5",
+        "delimiter": "fullComma"
+      },
+      {
+        "line": 6,
+        "kind": "password",
+        "email": "a6@example.com",
+        "password": "SECRET a6",
+        "delimiter": "spaces"
+      },
+      {
+        "line": 7,
+        "kind": "password",
+        "email": "a7@example.com",
+        "password": "SECRET-a7",
+        "delimiter": "colon"
+      },
+      {
+        "line": 8,
+        "kind": "password",
+        "email": "a8@example.com",
+        "password": "SECRET-a8",
+        "delimiter": "space"
+      }
+    ]
+  },
+  {
+    "name": "有四个连字符时只按它拆",
+    "text": "b1@example.org----SECRET|x,y:z w\tq\nb2@example.org ｜ SECRET-b2",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "b1@example.org",
+        "password": "SECRET|x,y:z w\tq",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "b2@example.org",
+        "password": "SECRET-b2",
+        "delimiter": "pipe"
+      }
+    ]
+  },
+  {
+    "name": "邮箱后面先出现的符号决定分隔",
+    "text": "c1@example.com|SECRET,1\nc2@example.com,SECRET|2\nc3@example.com : SECRET-3\nc4@example.com \t SECRET 4\nc5@example.com　SECRET-5",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "c1@example.com",
+        "password": "SECRET,1",
+        "delimiter": "pipe"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "c2@example.com",
+        "password": "SECRET|2",
+        "delimiter": "comma"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "c3@example.com",
+        "password": "SECRET-3",
+        "delimiter": "colon"
+      },
+      {
+        "line": 4,
+        "kind": "password",
+        "email": "c4@example.com",
+        "password": "SECRET 4",
+        "delimiter": "tab"
+      },
+      {
+        "line": 5,
+        "kind": "password",
+        "email": "c5@example.com",
+        "password": "SECRET-5",
+        "delimiter": "spaces"
+      }
+    ]
+  },
+  {
+    "name": "四段式的标准顺序写反和带备注",
+    "text": "d1@example.net----SECRET-p----11111111-2222-3333-4444-555555555555----SECRET-T1\nd2@example.net----SECRET-p----SECRET-T2----11111111-2222-3333-4444-555555555555\nd3@example.net----SECRET-p----11111111-2222-3333-4444-555555555555----SECRET-T3----工作号\nd4@example.net\tSECRET-p\t11111111-2222-3333-4444-555555555555\tSECRET-T4\t客服\nd5@example.net|SECRET-p|SECRET-T5|11111111-2222-3333-4444-555555555555\nd6@example.net:SECRET-p:11111111-2222-3333-4444-555555555555:SECRET-T6\nd7@example.net--------11111111-2222-3333-4444-555555555555----SECRET-T7\nd8@example.net----SECRET----p----11111111-2222-3333-4444-555555555555----SECRET-T8",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "microsoft",
+        "email": "d1@example.net",
+        "password": "SECRET-p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T1",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 2,
+        "kind": "microsoft",
+        "email": "d2@example.net",
+        "password": "SECRET-p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T2",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 3,
+        "kind": "microsoft",
+        "email": "d3@example.net",
+        "password": "SECRET-p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T3",
+        "delimiter": "dashes",
+        "note": "工作号"
+      },
+      {
+        "line": 4,
+        "kind": "microsoft",
+        "email": "d4@example.net",
+        "password": "SECRET-p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T4",
+        "delimiter": "tab",
+        "note": "客服"
+      },
+      {
+        "line": 5,
+        "kind": "microsoft",
+        "email": "d5@example.net",
+        "password": "SECRET-p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T5",
+        "delimiter": "pipe"
+      },
+      {
+        "line": 6,
+        "kind": "microsoft",
+        "email": "d6@example.net",
+        "password": "SECRET-p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T6",
+        "delimiter": "colon"
+      },
+      {
+        "line": 7,
+        "kind": "microsoft",
+        "email": "d7@example.net",
+        "password": "",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T7",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 8,
+        "kind": "microsoft",
+        "email": "d8@example.net",
+        "password": "SECRET----p",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T8",
+        "delimiter": "dashes"
+      }
+    ]
+  },
+  {
+    "name": "其他分隔符下标识位置不对",
+    "text": "d9@example.net\tSECRET\tp\t11111111-2222-3333-4444-555555555555\tSECRET-T9\nd10@example.net,SECRET-p,11111111-2222-3333-4444-555555555555,SECRET-T,x,y",
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "client_id 只能在第 3 段",
+        "preview": "d9@example.net…"
+      },
+      {
+        "line": 2,
+        "invalid": "client_id 只能在第 3 段"
+      }
+    ]
+  },
+  {
+    "name": "两段式带备注",
+    "text": "e1@example.com----SECRET-1----备用号\ne2@example.com,SECRET-2,网店\ne3@example.com,SECRET-3,",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "e1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "dashes",
+        "note": "备用号"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "e2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "comma",
+        "note": "网店"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "e3@example.com",
+        "password": "SECRET-3",
+        "delimiter": "comma"
+      }
+    ]
+  },
+  {
+    "name": "英文双引号和转义",
+    "text": "\"f1@example.com\",\"SECRET,\"\"quoted\"\"\",备注\nf2@example.com\t\"SECRET\tx\"\nf3@example.com,\"SECRET\n\"f4@example.com,SECRET",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "f1@example.com",
+        "password": "SECRET,\"quoted\"",
+        "delimiter": "comma",
+        "note": "备注"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "f2@example.com",
+        "password": "SECRET\tx",
+        "delimiter": "tab"
+      },
+      {
+        "line": 3,
+        "invalid": "第 2 段的英文双引号没有闭合",
+        "preview": ""
+      },
+      {
+        "line": 4,
+        "invalid": "第 1 段的英文双引号没有闭合",
+        "preview": ""
+      }
+    ]
+  },
+  {
+    "name": "像令牌的备注和像标识的备注",
+    "text": "g1@example.com----SECRET-1----M.C5xx_BAY.0.U.-SECRETabcdef0123456789*value!\ng2@example.com----SECRET-2----11111111-2222-3333-4444-555555555555\ng3@example.com----SECRET-3----11111111-2222-3333-4444-555555555555----SECRET-T3----M.C5xx_BAY.0.U.-SECRETabcdef0123456789*value!\ng4@example.com----SECRET-4----M.C5xx_BAY.0.U.-SECRETabcdef0123456789*value!----11111111-2222-3333-4444-555555555555----备注\ng5@example.com,SECRET-5,长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长",
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "第 3 段像是令牌或密钥",
+        "preview": "g1@example.com…"
+      },
+      {
+        "line": 2,
+        "invalid": "第 3 段像是 client_id，缺少 refresh_token"
+      },
+      {
+        "line": 3,
+        "invalid": "第 5 段像是令牌或密钥"
+      },
+      {
+        "line": 4,
+        "invalid": "分不清令牌和备注的位置"
+      },
+      {
+        "line": 5,
+        "invalid": "备注超过 128 个字"
+      }
+    ]
+  },
+  {
+    "name": "冒号只认两段和四段",
+    "text": "h1@example.com:SECRET-1\nh2@example.com:SECRET-2:11111111-2222-3333-4444-555555555555:SECRET-T2\nh3@example.com:SECRET-3:备注\nh4@example.com:SECRET-4:https://example.net/login\nh5@example.com:SECRET-5:11111111-2222-3333-4444-555555555555:SECRET-T5:备注\nh6@example.com:SECRET-6:SECRET-T6:11111111-2222-3333-4444-555555555555",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "h1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "colon"
+      },
+      {
+        "line": 2,
+        "kind": "microsoft",
+        "email": "h2@example.com",
+        "password": "SECRET-2",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T2",
+        "delimiter": "colon"
+      },
+      {
+        "line": 3,
+        "invalid": "用冒号分隔时只认 2 段"
+      },
+      {
+        "line": 4,
+        "invalid": "像是网址"
+      },
+      {
+        "line": 5,
+        "invalid": "实际是 5 段"
+      },
+      {
+        "line": 6,
+        "kind": "microsoft",
+        "email": "h6@example.com",
+        "password": "SECRET-6",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T6",
+        "delimiter": "colon"
+      }
+    ]
+  },
+  {
+    "name": "单个空格只认两段",
+    "text": "i1@example.com SECRET-1\ni2@example.com SECRET 2",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "i1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "space"
+      },
+      {
+        "line": 2,
+        "invalid": "用单个空格分隔时只认 2 段（邮箱、密码），实际是 3 段",
+        "preview": "i2@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "同一种分隔符里段数混用",
+    "text": "j1@example.org,SECRET-1\nj2@example.org,SECRET,2\nj3@example.org|SECRET-3|备注\nj4@example.org----SECRET-4----备注\nj5@example.org----SECRET-5\nj6@example.org,SECRET-6,",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "j1@example.org",
+        "password": "SECRET-1",
+        "delimiter": "comma"
+      },
+      {
+        "line": 2,
+        "invalid": "同样用英文逗号分隔的其他行只有两段",
+        "preview": "j2@example.org…"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "j3@example.org",
+        "password": "SECRET-3",
+        "delimiter": "pipe",
+        "note": "备注"
+      },
+      {
+        "line": 4,
+        "kind": "password",
+        "email": "j4@example.org",
+        "password": "SECRET-4",
+        "delimiter": "dashes",
+        "note": "备注"
+      },
+      {
+        "line": 5,
+        "kind": "password",
+        "email": "j5@example.org",
+        "password": "SECRET-5",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 6,
+        "kind": "password",
+        "email": "j6@example.org",
+        "password": "SECRET-6",
+        "delimiter": "comma"
+      }
+    ]
+  },
+  {
+    "name": "表头的列序随意并忽略不认识的列",
+    "text": "备注\t来源\t邮箱\t密码\n工作号\t网店\tk1@example.com\tSECRET-1\n\t\tk2@example.com\tSECRET-2\n\n\t\tk3@example.com",
+    "header": {
+      "line": 1,
+      "delimiter": "tab",
+      "columns": [
+        "note",
+        "ignored",
+        "email",
+        "password"
+      ]
+    },
+    "total": 3,
+    "rows": [
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "k1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "tab",
+        "note": "工作号"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "k2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "tab"
+      },
+      {
+        "line": 5,
+        "invalid": "密码为空",
+        "preview": "k3@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "表头里有微软账号的两列",
+    "text": "Email,Password,Client ID,Refresh_Token,Note\nl1@example.net,,11111111-2222-3333-4444-555555555555,SECRET-T1,\nl2@example.net,SECRET-2,,,备用\nl3@example.net,SECRET-3,,SECRET-T3,\nl4@example.net,\"SECRET,4\",11111111-2222-3333-4444-555555555555,SECRET-T4,M.C5xx_BAY.0.U.-SECRETabcdef0123456789*value!\nl5@example.net,SECRET-5,not-a-guid,SECRET-T5",
+    "header": {
+      "line": 1,
+      "delimiter": "comma",
+      "columns": [
+        "email",
+        "password",
+        "clientId",
+        "refreshToken",
+        "note"
+      ]
+    },
+    "rows": [
+      {
+        "line": 2,
+        "kind": "microsoft",
+        "email": "l1@example.net",
+        "password": "",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T1",
+        "delimiter": "comma"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "l2@example.net",
+        "password": "SECRET-2",
+        "delimiter": "comma",
+        "note": "备用"
+      },
+      {
+        "line": 4,
+        "invalid": "client_id 为空",
+        "preview": "l3@example.net…"
+      },
+      {
+        "line": 5,
+        "kind": "microsoft",
+        "email": "l4@example.net",
+        "password": "SECRET,4",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T4",
+        "delimiter": "comma",
+        "note": "M.C5xx_BAY.0.U.-SECRETabcdef0123456789*value!"
+      },
+      {
+        "line": 6,
+        "invalid": "client_id 格式不对"
+      }
+    ]
+  },
+  {
+    "name": "表头缺列时记为格式错误",
+    "text": "邮箱,备注\nm1@example.com,SECRET-1",
+    "total": 2,
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "表头缺少密码列",
+        "preview": ""
+      },
+      {
+        "line": 2,
+        "invalid": "第 1 行的表头有误，请先改好表头再导入",
+        "preview": "m1@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "表头列重复时记为格式错误",
+    "text": "邮箱\t密码\t授权码\nm2@example.com\tSECRET-2",
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "表头里有两列都是密码"
+      },
+      {
+        "line": 2,
+        "invalid": "第 1 行的表头有误，请先改好表头再导入",
+        "preview": "m2@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "表头只有 client_id 没有令牌列",
+    "text": "email,client_id\nm3@example.com,SECRET-3",
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "表头缺少密码列或 refresh_token 列"
+      },
+      {
+        "line": 2,
+        "invalid": "第 1 行的表头有误，请先改好表头再导入",
+        "preview": "m3@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "表头有误时声明为授权码或备注的列不按段数猜",
+    "text": "邮箱,授权码,密码\nm4@example.com,abcdefghijklmnop,SECRET-4\nm5@example.com,abcdefghijklmnop,SECRET-5\n\nm6@example.com,SECRET-6",
+    "total": 4,
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "表头里有两列都是密码",
+        "preview": ""
+      },
+      {
+        "line": 2,
+        "invalid": "第 1 行的表头有误",
+        "preview": "m4@example.com…"
+      },
+      {
+        "line": 3,
+        "invalid": "第 1 行的表头有误",
+        "preview": "m5@example.com…"
+      },
+      {
+        "line": 5,
+        "invalid": "第 1 行的表头有误",
+        "preview": "m6@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "比表头多出的列",
+    "text": "邮箱,密码\nn1@example.com,SECRET,1\nn2@example.com,SECRET-2,,\nn3@example.com----SECRET-3\nn4@example.com,\"SECRET,4\"",
+    "header": {
+      "line": 1,
+      "delimiter": "comma",
+      "columns": [
+        "email",
+        "password"
+      ]
+    },
+    "rows": [
+      {
+        "line": 2,
+        "invalid": "比表头多出 1 列，可能是密码里有英文逗号",
+        "preview": "n1@example.com…"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "n2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "comma"
+      },
+      {
+        "line": 4,
+        "invalid": "和表头的分隔方式（英文逗号）不一致"
+      },
+      {
+        "line": 5,
+        "kind": "password",
+        "email": "n4@example.com",
+        "password": "SECRET,4",
+        "delimiter": "comma"
+      }
+    ]
+  },
+  {
+    "name": "重复的表头行",
+    "text": "email|password\no1@example.com|SECRET-1\nEMAIL | Pass_Word\no2@example.com|SECRET|2",
+    "header": {
+      "line": 1,
+      "delimiter": "pipe",
+      "columns": [
+        "email",
+        "password"
+      ]
+    },
+    "rows": [
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "o1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "pipe"
+      },
+      {
+        "line": 3,
+        "invalid": "重复的表头行",
+        "preview": ""
+      },
+      {
+        "line": 4,
+        "invalid": "比表头多出 1 列，可能是密码里有竖线",
+        "preview": "o2@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "只有表头",
+    "text": "\n邮箱,密码,备注\n",
+    "header": {
+      "line": 2,
+      "delimiter": "comma",
+      "columns": [
+        "email",
+        "password",
+        "note"
+      ]
+    },
+    "total": 0,
+    "rows": []
+  },
+  {
+    "name": "行尾的空单元格和全角空格",
+    "text": "p1@example.com\tSECRET-1\t\np2@example.com　SECRET-2　\np3@example.com\tSECRET-3\t\t\t\n　 p4@example.com    SECRET 4  ",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "p1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "tab"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "p2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "spaces"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "p3@example.com",
+        "password": "SECRET-3",
+        "delimiter": "tab"
+      },
+      {
+        "line": 4,
+        "kind": "password",
+        "email": "p4@example.com",
+        "password": "SECRET 4",
+        "delimiter": "spaces"
+      }
+    ]
+  },
+  {
+    "name": "只用回车分行",
+    "text": "q1@example.com----SECRET-1\rq2@example.com,SECRET-2\r\rq3@example.com|SECRET-3\r",
+    "total": 3,
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "q1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "q2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "comma"
+      },
+      {
+        "line": 4,
+        "kind": "password",
+        "email": "q3@example.com",
+        "password": "SECRET-3",
+        "delimiter": "pipe"
+      }
+    ]
+  },
+  {
+    "name": "回车换行和开头的标记字符",
+    "text": "﻿r0@example.com----SECRET-0\r\n\r\nr9@example.com\tSECRET-9\r\n",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "r0@example.com",
+        "password": "SECRET-0",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "r9@example.com",
+        "password": "SECRET-9",
+        "delimiter": "tab"
+      }
+    ]
+  },
+  {
+    "name": "重复的邮箱不分大小写",
+    "text": "r1@example.com----SECRET-1\nR1@Example.com,SECRET-2\nr2@example.com----SECRET-3\nr2@example.com----",
+    "total": 4,
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "r1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 2,
+        "duplicateOf": 1
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "r2@example.com",
+        "password": "SECRET-3",
+        "delimiter": "dashes"
+      },
+      {
+        "line": 4,
+        "invalid": "密码为空",
+        "preview": "r2@example.com…"
+      }
+    ]
+  },
+  {
+    "name": "报错片段不带出密码",
+    "text": "SECRET-ONLY\nSECRET-P----s1@example.com----11111111-2222-3333-4444-555555555555----SECRET-T\ns2@example.com;SECRET-2\ns3@exa mple.com,SECRET-3\ns4@example.com",
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "实际是 1 段",
+        "preview": ""
+      },
+      {
+        "line": 2,
+        "invalid": "第 1 段不是邮箱地址",
+        "preview": ""
+      },
+      {
+        "line": 3,
+        "invalid": "实际是 1 段",
+        "preview": ""
+      },
+      {
+        "line": 4,
+        "invalid": "第 1 段不是邮箱地址",
+        "preview": ""
+      },
+      {
+        "line": 5,
+        "invalid": "实际是 1 段",
+        "preview": "s4@example.com"
+      }
+    ]
+  },
+  {
+    "name": "没有表头的逗号表格行尾留空",
+    "text": "w1@example.com,SECRET-1,\nw2@example.com,SECRET-2,备注\nw3@example.com,SECRET-3,11111111-2222-3333-4444-555555555555,SECRET-T3,",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "w1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "comma"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "w2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "comma",
+        "note": "备注"
+      },
+      {
+        "line": 3,
+        "kind": "microsoft",
+        "email": "w3@example.com",
+        "password": "SECRET-3",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T3",
+        "delimiter": "comma"
+      }
+    ]
+  },
+  {
+    "name": "微软账号行尾的空单元格",
+    "text": "y1@example.org\tSECRET-1\t11111111-2222-3333-4444-555555555555\tSECRET-T1\t\t\ny2@example.org\tSECRET-2\t\t\t\t\ny3@example.org,SECRET-3,SECRET-T3,11111111-2222-3333-4444-555555555555,\ny4@example.org,SECRET-4,11111111-2222-3333-4444-555555555555,SECRET-T4,备注,,\ny5@example.org,SECRET-5,11111111-2222-3333-4444-555555555555,,\ny6@example.org,SECRET-6,11111111-2222-3333-4444-555555555555,SECRET-T6,x,y,",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "microsoft",
+        "email": "y1@example.org",
+        "password": "SECRET-1",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T1",
+        "delimiter": "tab"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "y2@example.org",
+        "password": "SECRET-2",
+        "delimiter": "tab"
+      },
+      {
+        "line": 3,
+        "kind": "microsoft",
+        "email": "y3@example.org",
+        "password": "SECRET-3",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T3",
+        "delimiter": "comma"
+      },
+      {
+        "line": 4,
+        "kind": "microsoft",
+        "email": "y4@example.org",
+        "password": "SECRET-4",
+        "clientId": "11111111-2222-3333-4444-555555555555",
+        "refreshToken": "SECRET-T4",
+        "note": "备注",
+        "delimiter": "comma"
+      },
+      {
+        "line": 5,
+        "invalid": "refresh_token 为空",
+        "preview": "y5@example.org…"
+      },
+      {
+        "line": 6,
+        "invalid": "这一行有 6 段、client_id 在第 3 段",
+        "preview": "y6@example.org…"
+      }
+    ]
+  },
+  {
+    "name": "各种空白字符",
+    "text": "x1@example.com, SECRET-1 \nx2@example.com,SECRET-2\nx3@example.com\t SECRET-3",
+    "rows": [
+      {
+        "line": 1,
+        "kind": "password",
+        "email": "x1@example.com",
+        "password": "SECRET-1",
+        "delimiter": "comma"
+      },
+      {
+        "line": 2,
+        "kind": "password",
+        "email": "x2@example.com",
+        "password": "SECRET-2",
+        "delimiter": "comma"
+      },
+      {
+        "line": 3,
+        "kind": "password",
+        "email": "x3@example.com",
+        "password": "SECRET-3",
+        "delimiter": "tab"
+      }
+    ]
+  },
+  {
+    "name": "没有四段的标识",
+    "text": "y1@example.com----SECRET-1----x----y\ny2@example.com\tSECRET-2\tx\ty\ny3@example.com----SECRET-3----11111111-2222-3333-4444-555555555555----a----b----c\ny4@example.com----SECRET-4----11111111-2222-3333-4444-555555555555----SECRET T4\ny5@example.com----SECRET-5----11111111-2222-3333-4444-555555555555----",
+    "rows": [
+      {
+        "line": 1,
+        "invalid": "没有找到 client_id"
+      },
+      {
+        "line": 2,
+        "invalid": "没有找到 client_id"
+      },
+      {
+        "line": 3,
+        "invalid": "client_id 后面有 3 段"
+      },
+      {
+        "line": 4,
+        "invalid": "refresh_token 中间有空白字符"
+      },
+      {
+        "line": 5,
+        "invalid": "refresh_token 为空"
+      }
+    ]
+  }
+]

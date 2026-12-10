@@ -120,7 +120,7 @@ export const tauriApi: Api = {
   serverTest: (input, protocol = "imap") => invoke("server_test", { input, protocol }),
 
   importPreview: (text, options) => invoke("import_preview", { text, options: options ?? {} }),
-  importRun: (text, options) => invoke("import_run", { text, options: options ?? {} }),
+  importRun: (text, options, choice) => invoke("import_run", { text, options: options ?? {}, choice: choice ?? {} }),
 
   msLoginStart: (options) => invoke("ms_login_start", { options: options ?? {} }),
   msLoginCancel: (flowId) => invoke("ms_login_cancel", { flowId }),

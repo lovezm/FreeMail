@@ -1,16 +1,19 @@
-import type { ComponentType } from "react";
+import { lazy, Suspense, type ComponentType } from "react";
 import { Files, KeyRound, Server, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
+import { cn } from "@/lib/utils";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
 import { useUi, type AddAccountTab } from "@/stores/ui";
 import { ImapTab } from "./ImapTab";
-import { ImportTab } from "./ImportTab";
 import { MsLoginTab } from "./MsLoginTab";
+
+// 批量导入页连同预检表、格式说明单独成块，打开对话框时才加载
+const ImportTab = lazy(() => import("./ImportTab").then((m) => ({ default: m.ImportTab })));
 
 const TABS: { value: AddAccountTab; icon: ComponentType<{ className?: string }> }[] = [
   { value: "imap", icon: Server },
@@ -53,7 +56,17 @@ export function AddAccountDialog() {
       <DialogContent
         showCloseButton={false}
         onCloseAutoFocus={returnFocus}
-        className="flex h-[min(600px,calc(100vh-3rem))] w-[calc(100vw-3rem)] max-w-[748px] flex-col gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[748px]"
+        // 自己处理 Esc 的区域（比如就地新建分组的表单）按 Esc 时不关闭对话框
+        onEscapeKeyDown={(event) => {
+          if (event.target instanceof Element && event.target.closest("[data-own-escape]")) event.preventDefault();
+        }}
+        className={cn(
+          "flex w-[calc(100vw-3rem)] flex-col gap-0 overflow-hidden p-0 shadow-2xl transition-[max-width,height] duration-200",
+          // 批量导入要放预检表，对话框放大一些
+          tab === "import"
+            ? "h-[min(680px,calc(100vh-3rem))] max-w-[920px] sm:max-w-[920px]"
+            : "h-[min(600px,calc(100vh-3rem))] max-w-[748px] sm:max-w-[748px]",
+        )}
       >
         <div className="airmail-stripe h-[3px] shrink-0" aria-hidden="true" />
 
@@ -95,7 +108,9 @@ export function AddAccountDialog() {
           </TabsContent>
           {/* 这两页保持挂载，切换标签时不丢已经填写的内容 */}
           <TabsContent value="import" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
-            <ImportTab onDone={close} />
+            <Suspense fallback={null}>
+              <ImportTab onDone={close} />
+            </Suspense>
           </TabsContent>
           <TabsContent value="imap" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
             <ImapTab onDone={close} />

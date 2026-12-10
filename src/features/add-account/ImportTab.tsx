@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
-import { Check, CircleAlert, FileUp, Info, Loader2, X } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, CircleAlert, FileUp, Info, Loader2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -9,14 +9,20 @@ import type { ImportPreview, ImportRunResult, ProbeProgressEvent } from "@/ipc";
 import { errorMessage, showError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { useTasks } from "@/stores/tasks";
+import { loadImportFile } from "./importActions";
+import { IMPORT_FILE_EXTENSIONS } from "./importFile";
+import { ImportFormatHelp } from "./ImportFormatHelp";
+import { ImportOptionsBar } from "./ImportOptionsBar";
+import { ImportHeaderNote, ImportPreviewTable } from "./ImportPreviewTable";
+import { countChecked, filterCounts, matchesFilter, picksFor, type ImportFilter } from "./importSelection";
 import { Callout, TabBody, TabFooter } from "./TabFrame";
 
-/** 选择的文件超过这个大小就不读了，避免误选大文件把界面卡住 */
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
+/** 文本超过这个长度时预检的防抖拉长，免得边打字边解析一大段 */
+const LARGE_TEXT = 200_000;
 
 /**
- * 批量导入：粘贴或读入四段式文本 → 实时预检 → 导入 → 显示通道探测进度。
- * 文本和导入结果放在 useTasks 里，关掉对话框再打开仍然接得上。
+ * 批量导入：粘贴、选择或拖入文件 → 逐行预检（可勾选、可筛选） → 导入 → 显示通道探测进度。
+ * 文本、勾选和选项放在 useTasks 里，关掉对话框再打开仍然接得上。
  */
 export function ImportTab({ onDone }: { onDone(): void }) {
   const result = useTasks((state) => state.importResult);
@@ -29,19 +35,34 @@ function ImportEditor() {
   const { t } = useTranslation();
   const text = useTasks((state) => state.importText);
   const setText = useTasks((state) => state.setImportText);
-  const debounced = useDebouncedValue(text, 300);
+  const settings = useTasks((state) => state.importSettings);
+  const setSettings = useTasks((state) => state.setImportSettings);
+  const checks = useTasks((state) => state.importChecks);
+  const fileInfo = useTasks((state) => state.importFileInfo);
+  // 放在 useTasks 里：拖进窗口的文件也要知道这时不能换掉文本
+  const running = useTasks((state) => state.importRunning);
+  const debounced = useDebouncedValue(text, text.length > LARGE_TEXT ? 600 : 300);
+  const { groupId, serverId, updateExisting, probe } = settings;
 
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [preview, setPreview] = useState<{ key: string; data: ImportPreview } | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
-  const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
-  const [dragOver, setDragOver] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(() => text.trim() === "");
+  const [filter, setFilter] = useState<ImportFilter>("all");
   const fileRef = useRef<HTMLInputElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+  const existingName = useId();
 
   const hasText = text.trim() !== "";
-  /** 文本改了但预检还没跟上 */
-  const stale = debounced !== text;
+  // 粘贴或读入文件以后收起格式说明，给预检表腾地方；清空后再展开
+  const [hadText, setHadText] = useState(hasText);
+  if (hadText !== hasText) {
+    setHadText(hasText);
+    setHelpOpen(!hasText);
+  }
+  const keyOf = (body: string) => JSON.stringify([body, groupId, serverId]);
+  const currentKey = keyOf(text);
 
   useEffect(() => {
     if (debounced.trim() === "") {
@@ -51,11 +72,12 @@ function ImportEditor() {
       return;
     }
     let cancelled = false;
+    const key = JSON.stringify([debounced, groupId, serverId]);
     setAnalyzing(true);
-    api.importPreview(debounced).then(
-      (next) => {
+    api.importPreview(debounced, { groupId, serverId }).then(
+      (data) => {
         if (cancelled) return;
-        setPreview(next);
+        setPreview({ key, data });
         setPreviewError(null);
         setAnalyzing(false);
       },
@@ -69,90 +91,120 @@ function ImportEditor() {
     return () => {
       cancelled = true;
     };
-  }, [debounced]);
+  }, [debounced, groupId, serverId]);
 
-  const loadFile = async (file: File) => {
-    if (file.size > MAX_FILE_BYTES) {
-      showError(t("import.fileTooLarge"));
-      return;
-    }
-    try {
-      setText(await file.text());
+  // 矮窗口里报错可能落在滚动区域下面，出现时滚到能看见
+  useEffect(() => {
+    if (runError || previewError) errorRef.current?.scrollIntoView({ block: "nearest" });
+  }, [runError, previewError]);
+
+  /** 文本或选项改了但预检还没跟上 */
+  const stale = analyzing || preview?.key !== currentKey;
+  const rows = useMemo(() => preview?.data.rows ?? [], [preview]);
+  const counts = useMemo(() => filterCounts(rows), [rows]);
+  const shown = useMemo(() => rows.filter((row) => matchesFilter(row, filter)), [rows, filter]);
+  const chosen = countChecked(rows, checks, updateExisting);
+
+  const changeText = (next: string) => {
+    setText(next);
+    setRunError(null);
+  };
+
+  const pickFile = async (file: File) => {
+    if (await loadImportFile(file)) {
       setRunError(null);
-    } catch (error) {
-      showError(error, t("import.readFailed"));
+      setFilter("all");
     }
   };
 
-  const onDrop = (event: DragEvent) => {
-    event.preventDefault();
-    setDragOver(false);
-    const file = event.dataTransfer.files[0];
-    if (file) void loadFile(file);
+  const clear = () => {
+    const tasks = useTasks.getState();
+    tasks.setImportText("");
+    tasks.resetImportChecks();
+    tasks.setImportFileInfo(null);
+    setRunError(null);
+    setFilter("all");
   };
 
   const run = async () => {
-    setRunning(true);
+    if (!preview) return;
+    const tasks = useTasks.getState();
+    tasks.setImportRunning(true);
     setRunError(null);
     try {
-      const result = await api.importRun(text);
-      const tasks = useTasks.getState();
-      if (result.jobId) tasks.registerJob(result.jobId, result.added.length);
+      const picks = picksFor(preview.data.rows, checks, updateExisting);
+      const result = await api.importRun(text, { groupId, serverId }, { picks, updateExisting, probe });
+      if (result.jobId) tasks.registerJob(result.jobId, result.added.length + result.updated.length);
       tasks.setImportResult(result);
       tasks.setImportText("");
+      tasks.resetImportChecks();
+      tasks.setImportFileInfo(null);
     } catch (error) {
       setRunError(errorMessage(error));
     } finally {
-      setRunning(false);
+      tasks.setImportRunning(false);
     }
   };
 
-  const busy = analyzing || stale;
-  const valid = preview?.valid ?? 0;
-  const canRun = hasText && !busy && !running && preview !== null && valid > 0;
+  const busy = hasText && stale;
+  const total = chosen.add + chosen.update;
+  const canRun = hasText && !busy && !running && preview !== null && total > 0;
+  const runLabel = chosen.add > 0 && chosen.update > 0
+    ? t("import.runBoth", { add: chosen.add, update: chosen.update })
+    : chosen.add > 0
+      ? t("import.runAdd", { count: chosen.add })
+      : chosen.update > 0
+        ? t("import.runUpdate", { count: chosen.update })
+        : t("import.run");
+  const showTable = hasText && (preview !== null || analyzing);
+  /** 第一次预检还没出结果：统计条显示“–”，表格说正在预检 */
+  const loading = preview === null;
 
   return (
     <>
-      <TabBody className="flex flex-col gap-3">
-        <div className="flex items-end gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="text-[12.5px] text-muted-foreground">{t("import.formatIntro")}</p>
-            <FormatSample />
-          </div>
-          <Button variant="outline" size="sm" disabled={running} onClick={() => fileRef.current?.click()}>
+      <TabBody className="flex flex-col gap-2.5">
+        <div className="flex shrink-0 items-center gap-3">
+          <button
+            type="button"
+            aria-expanded={helpOpen}
+            onClick={() => setHelpOpen((open) => !open)}
+            className="flex items-center gap-1 rounded-md px-1 text-[12.5px] font-medium text-foreground/85 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <ChevronDown className={cn("size-3.5 transition-transform", !helpOpen && "-rotate-90")} />
+            {t("import.formatHelp.toggle")}
+          </button>
+          {fileInfo && (
+            <span role="status" data-import-file-info className="min-w-0 truncate text-[12px] text-muted-foreground">
+              {t("import.file.loaded", { name: fileInfo.name, encoding: t(`import.file.encoding.${fileInfo.encoding}`) })}
+            </span>
+          )}
+          <Button variant="outline" size="sm" className="ml-auto" disabled={running} onClick={() => fileRef.current?.click()}>
             <FileUp data-icon="inline-start" />
             {t("import.chooseFile")}
           </Button>
           <input
             ref={fileRef}
             type="file"
-            accept=".txt,.csv,.log,text/plain"
+            data-import-file
+            accept={`${IMPORT_FILE_EXTENSIONS.join(",")},text/plain,text/csv`}
             className="hidden"
             onChange={(event) => {
               const file = event.target.files?.[0];
               // 清空 value，这样再次选择同一个文件也会触发 change
               event.target.value = "";
-              if (file) void loadFile(file);
+              if (file) void pickFile(file);
             }}
           />
         </div>
 
-        <div
-          className="relative min-h-[120px] flex-1"
-          onDragOver={(event) => {
-            if (!event.dataTransfer.types.includes("Files")) return;
-            event.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={onDrop}
-        >
+        {/* 有文本时格式说明限高，给预检表留地方 */}
+        {helpOpen && <ImportFormatHelp className={cn(hasText && "scroll-thin max-h-[148px] overflow-y-auto")} />}
+        <ImportOptionsBar disabled={running} />
+
+        <div data-import-drop-zone className={cn("relative shrink-0", showTable ? "h-[104px] [@media(max-height:720px)]:h-[64px]" : "min-h-[140px] flex-1")}>
           <textarea
             value={text}
-            onChange={(event) => {
-              setText(event.target.value);
-              setRunError(null);
-            }}
+            onChange={(event) => changeText(event.target.value)}
             placeholder={t("import.placeholder")}
             aria-label={t("import.textLabel")}
             spellCheck={false}
@@ -160,139 +212,131 @@ function ImportEditor() {
             autoCapitalize="off"
             wrap="off"
             disabled={running}
-            className="scroll-thin absolute inset-0 resize-none rounded-lg border border-input bg-background px-3 py-2.5 font-mono text-[12px] leading-[1.7] whitespace-pre outline-none transition-[border-color,box-shadow] placeholder:text-faint/80 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30 disabled:opacity-60 dark:bg-input/20"
+            className="scroll-thin absolute inset-0 resize-none rounded-lg border border-input bg-background px-3 py-2 font-mono text-[12px] leading-[1.7] whitespace-pre outline-none transition-[border-color,box-shadow] placeholder:text-faint/80 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30 disabled:opacity-60 dark:bg-input/20"
           />
-          {dragOver && (
-            <div className="pointer-events-none absolute inset-0 grid place-items-center rounded-lg border-2 border-dashed border-primary bg-primary/[0.08] text-[13px] font-medium text-primary">
-              {t("import.dropHere")}
-            </div>
-          )}
         </div>
 
-        <PreviewPanel preview={preview} busy={busy && hasText} hasText={hasText} />
-
-        {previewError && (
-          <Callout tone="danger" icon={<CircleAlert />}>
-            {previewError}
-          </Callout>
+        {showTable && (
+          <>
+            <StatsBar counts={loading ? null : counts} filter={filter} onFilter={setFilter} busy={busy} />
+            {preview?.data.header && <ImportHeaderNote header={preview.data.header} />}
+            <ImportPreviewTable rows={shown} checks={checks} updateExisting={updateExisting} busy={busy} loading={loading} />
+          </>
         )}
-        {runError && (
-          <Callout tone="danger" icon={<CircleAlert />}>
-            {runError}
-          </Callout>
+
+        {(previewError || runError) && (
+          <div ref={errorRef} className="flex shrink-0 flex-col gap-2">
+            {previewError && (
+              <Callout tone="danger" icon={<CircleAlert />}>
+                {previewError}
+              </Callout>
+            )}
+            {runError && (
+              <Callout tone="danger" icon={<CircleAlert />}>
+                {runError}
+              </Callout>
+            )}
+          </div>
         )}
       </TabBody>
 
-      <TabFooter
-        note={
-          preview && preview.sample.length > 0 && !busy ? (
-            <span className="truncate">
-              {t("import.sample")}
-              <span className="font-mono text-[11.5px] text-foreground/80">{preview.sample.slice(0, 2).join("、")}</span>
-              {preview.valid > 2 && t("import.sampleMore", { count: preview.valid })}
-            </span>
-          ) : (
-            <>
-              <Info />
-              {t("import.footerNote")}
-            </>
-          )
-        }
-      >
-        <Button variant="ghost" disabled={!hasText || running} onClick={() => setText("")}>
-          {t("import.clear")}
-        </Button>
-        <Button disabled={!canRun} onClick={() => void run()}>
-          {running && <Loader2 data-icon="inline-start" className="animate-spin" />}
-          {running
-            ? t("import.running")
-            : valid > 0
-              ? t("import.runCount", { count: valid })
-              : t("import.run")}
-        </Button>
-      </TabFooter>
+      <div className="shrink-0 border-t bg-muted/40 px-5 py-2">
+        <div className="flex min-h-9 items-center gap-4">
+          <div role="radiogroup" aria-label={t("import.existing.label")} className="flex items-center gap-2 text-[12px] text-muted-foreground">
+            <span>{t("import.existing.label")}</span>
+            {/* 原生单选框：方向键切换、只有选中的一项在 Tab 顺序里，外观做成分段按钮 */}
+            <div className="flex items-center gap-0.5 rounded-md bg-foreground/[0.06] p-0.5">
+              {([false, true] as const).map((value) => (
+                <label
+                  key={String(value)}
+                  className={cn(
+                    "relative flex h-6 cursor-pointer items-center rounded-[4px] px-2 text-[12px] transition-colors has-focus-visible:ring-2 has-focus-visible:ring-ring/50 has-disabled:cursor-default has-disabled:opacity-60",
+                    updateExisting === value ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name={existingName}
+                    checked={updateExisting === value}
+                    disabled={running}
+                    onChange={() => setSettings({ updateExisting: value })}
+                    className="absolute inset-0 cursor-[inherit] appearance-none rounded-[4px] opacity-0"
+                  />
+                  {t(value ? "import.existing.update" : "import.existing.skip")}
+                </label>
+              ))}
+            </div>
+          </div>
+          <label className="flex items-center gap-1.5 text-[12px] text-foreground/85">
+            <input
+              type="checkbox"
+              className="accent-primary"
+              checked={probe}
+              disabled={running}
+              onChange={(event) => setSettings({ probe: event.target.checked })}
+            />
+            {t("import.probe.label")}
+          </label>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <Button variant="ghost" disabled={!hasText || running} onClick={clear}>
+              {t("import.clear")}
+            </Button>
+            <Button data-import-run disabled={!canRun} onClick={() => void run()}>
+              {running && <Loader2 data-icon="inline-start" className="animate-spin" />}
+              {running ? t("import.running") : runLabel}
+            </Button>
+          </div>
+        </div>
+        <p className="mt-0.5 flex items-start gap-1.5 text-[11.5px] leading-snug text-muted-foreground [&_svg]:mt-[2px] [&_svg]:size-3.5 [&_svg]:shrink-0">
+          <Info />
+          <span>
+            {[
+              updateExisting ? t("import.existing.hint") : null,
+              probe ? null : t("import.probe.offHint"),
+            ].filter(Boolean).join("；") || t("import.footerNote")}
+          </span>
+        </p>
+      </div>
     </>
   );
 }
 
-/** 格式示意：四段用不同的底色块标出，中间是四个连字符。 */
-function FormatSample() {
+const FILTERS: { key: ImportFilter; tone?: string }[] = [
+  { key: "all" },
+  { key: "new", tone: "text-ok" },
+  { key: "updatable", tone: "text-primary" },
+  { key: "same" },
+  { key: "problem", tone: "text-danger" },
+  { key: "duplicate", tone: "text-warn" },
+];
+
+/** 统计条：每一类几行，点一下只看这一类。counts 为 null 时还没有预检结果，数字显示“–”。 */
+function StatsBar({ counts, filter, onFilter, busy }: { counts: Record<ImportFilter, number> | null; filter: ImportFilter; onFilter(next: ImportFilter): void; busy: boolean }) {
   const { t } = useTranslation();
-  const parts = [t("import.parts.email"), t("import.parts.password"), "client_id", "refresh_token"];
   return (
-    <div className="mt-1.5 flex flex-wrap items-center font-mono text-[12px]">
-      {parts.map((part, index) => (
-        <span key={part} className="flex items-center">
-          {index > 0 && <span className="px-1 tracking-[-0.08em] text-faint">----</span>}
-          <span className="rounded-[4px] bg-foreground/[0.06] px-1.5 py-px text-foreground/85">{part}</span>
-        </span>
-      ))}
-    </div>
-  );
-}
-
-interface PreviewPanelProps {
-  preview: ImportPreview | null;
-  busy: boolean;
-  hasText: boolean;
-}
-
-/** 预检结果：五个数字，加上格式错误的行（行号 + 原因）。 */
-function PreviewPanel({ preview, busy, hasText }: PreviewPanelProps) {
-  const { t } = useTranslation();
-  const stats: { key: string; value: number | null; tone?: string }[] = [
-    { key: "total", value: preview?.total ?? null },
-    { key: "valid", value: preview?.valid ?? null, tone: "text-ok" },
-    { key: "invalid", value: preview ? preview.invalid.length : null, tone: "text-danger" },
-    { key: "duplicates", value: preview?.duplicates ?? null, tone: "text-warn" },
-    { key: "existing", value: preview?.existing ?? null, tone: "text-warn" },
-  ];
-  const invalid = preview?.invalid ?? [];
-
-  return (
-    <div className="shrink-0">
-      <div
-        className={cn(
-          "grid grid-cols-5 divide-x rounded-lg border bg-muted/30 transition-opacity duration-200",
-          busy && "opacity-55",
-        )}
-        aria-busy={busy}
-      >
-        {stats.map((stat) => (
-          <div key={stat.key} className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">{t(`import.stats.${stat.key}`)}</div>
-            <div
-              className={cn(
-                "mt-0.5 font-mono text-[17px] leading-tight font-medium tabular-nums",
-                stat.value === null || stat.value === 0 ? "text-faint" : (stat.tone ?? "text-foreground"),
-              )}
-            >
-              {hasText && stat.value !== null ? stat.value : "–"}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {hasText && invalid.length > 0 && (
-        <div className="mt-2 animate-rise overflow-hidden rounded-lg border border-danger/25">
-          <div className="border-b border-danger/20 bg-danger/[0.06] px-3 py-1 text-[11.5px] font-medium text-danger">
-            {t("import.invalidTitle", { count: invalid.length })}
-          </div>
-          <ul className="scroll-thin max-h-[76px] overflow-y-auto py-1 text-[12px]">
-            {invalid.map((line) => (
-              <li key={line.lineNo} className="flex items-baseline gap-2.5 px-3 py-[3px]">
-                <span className="w-[52px] shrink-0 text-[11.5px] text-faint tabular-nums">
-                  {t("import.lineNo", { line: line.lineNo })}
-                </span>
-                <span className="shrink-0 text-foreground">{line.reason}</span>
-                <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-faint">
-                  {line.preview}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+    <div role="group" aria-label={t("import.statsLabel")} aria-busy={busy} className={cn("grid shrink-0 grid-cols-6 gap-1.5 transition-opacity", busy && "opacity-55")}>
+      {FILTERS.map(({ key, tone }) => {
+        const value = counts?.[key] ?? null;
+        const pressed = filter === key;
+        return (
+          <button
+            key={key}
+            type="button"
+            data-import-filter={key}
+            aria-pressed={pressed}
+            onClick={() => onFilter(pressed && key !== "all" ? "all" : key)}
+            className={cn(
+              "flex items-baseline justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50",
+              pressed ? "border-primary/50 bg-primary/[0.06]" : "bg-muted/30 hover:bg-muted/60",
+            )}
+          >
+            <span className="text-[11.5px] text-muted-foreground">{t(`import.stats.${key}`)}</span>
+            <span className={cn("font-mono text-[15px] leading-tight font-medium tabular-nums", !value ? "text-faint" : (tone ?? "text-foreground"))}>
+              {value ?? "–"}
+            </span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -305,13 +349,20 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
   const { t } = useTranslation();
   const job = useTasks((state) => (result.jobId ? state.jobs[result.jobId] : undefined));
   const [filter, setFilter] = useState<ResultFilter>("all");
+  const [starting, setStarting] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   /** 用户没有往上翻时，新结果到来就跟着滚到底 */
   const stickRef = useRef(true);
 
-  const nothingAdded = result.jobId === null;
-  const finished = nothingAdded || job?.finished === true;
-  const total = job?.total ?? result.added.length;
+  /** 要测试连接的账号：新账号和换了登录凭据的账号 */
+  const written = [...result.added, ...result.updated];
+  const nothing = written.length === 0 && result.archived.length === 0;
+  /** 只换了微软账号的存档密码：不用测试 */
+  const quiet = written.length === 0 && !nothing;
+  /** 选择了不测试：账号标为未检测，可以现在补测 */
+  const unprobed = written.length > 0 && result.jobId === null;
+  const finished = nothing || quiet || unprobed || job?.finished === true;
+  const total = job?.total ?? written.length;
   const done = job?.done ?? 0;
   const ok = job?.ok ?? 0;
   const failed = job?.failed ?? 0;
@@ -327,9 +378,28 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
     if (list && stickRef.current) list.scrollTop = list.scrollHeight;
   }, [shown.length]);
 
-  const skipped = [
+  const probeNow = async () => {
+    setStarting(true);
+    try {
+      const { jobId } = await api.accountReprobe(written);
+      const tasks = useTasks.getState();
+      tasks.registerJob(jobId, written.length);
+      tasks.setImportResult({ ...result, jobId });
+    } catch (error) {
+      showError(error, t("import.progress.probeFailed"));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const summary = [
+    t("import.progress.summary", { added: result.added.length, updated: result.updated.length + result.archived.length }),
+    result.archived.length > 0 ? t("import.progress.archived", { count: result.archived.length }) : null,
     result.skippedExisting > 0 ? t("import.progress.skippedExisting", { count: result.skippedExisting }) : null,
+    result.skippedSame > 0 ? t("import.progress.skippedSame", { count: result.skippedSame }) : null,
+    result.unselected > 0 ? t("import.progress.unselected", { count: result.unselected }) : null,
     result.invalid > 0 ? t("import.progress.skippedInvalid", { count: result.invalid }) : null,
+    result.unmatched > 0 ? t("import.progress.unmatched", { count: result.unmatched }) : null,
   ].filter(Boolean);
 
   return (
@@ -339,7 +409,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
           <span
             className={cn(
               "mt-0.5 grid size-8 shrink-0 place-items-center rounded-full",
-              nothingAdded
+              nothing || unprobed
                 ? "bg-foreground/[0.07] text-muted-foreground"
                 : finished
                   ? failed > 0
@@ -348,7 +418,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                   : "bg-primary/10 text-primary",
             )}
           >
-            {nothingAdded ? (
+            {nothing || unprobed ? (
               <Info className="size-4" />
             ) : finished ? (
               <Check className="size-4" strokeWidth={2.5} />
@@ -357,20 +427,30 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <h3 className="text-[14px] font-semibold">
-              {nothingAdded
+            <h3 className="text-[14px] font-semibold" data-import-result-title>
+              {nothing
                 ? t("import.progress.nothingAdded")
-                : finished
-                  ? t("import.progress.finished")
-                  : t("import.progress.running")}
+                : quiet
+                  ? t("import.progress.archivedOnly")
+                  : unprobed
+                    ? t("import.progress.notProbed")
+                    : finished
+                      ? t("import.progress.finished")
+                      : t("import.progress.running")}
             </h3>
-            <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-              {[t("import.progress.added", { count: result.added.length }), ...skipped].join(t("common.comma"))}
+            <p className="mt-0.5 text-[12.5px] text-muted-foreground" data-import-summary>
+              {summary.join(t("common.comma"))}
             </p>
           </div>
+          {unprobed && (
+            <Button size="sm" disabled={starting} onClick={() => void probeNow()}>
+              {starting && <Loader2 data-icon="inline-start" className="animate-spin" />}
+              {t("import.progress.probeNow")}
+            </Button>
+          )}
         </div>
 
-        {!nothingAdded && (
+        {!nothing && !quiet && !unprobed && (
           <>
             <div>
               <Progress
@@ -386,7 +466,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                 <span className="flex items-center gap-1.5 text-muted-foreground">
                   <span className="size-1.5 rounded-full bg-ok" />
                   {t("import.progress.ok")}
-                  <span className="font-mono font-medium text-foreground tabular-nums">{ok}</span>
+                  <span className="font-mono font-medium text-foreground tabular-nums" data-import-ok>{ok}</span>
                 </span>
                 <span className="flex items-center gap-1.5 text-muted-foreground">
                   <span className="size-1.5 rotate-45 rounded-[1px] bg-danger" />
@@ -416,6 +496,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
 
             <div
               ref={listRef}
+              data-import-results
               onScroll={(event) => {
                 const el = event.currentTarget;
                 stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
@@ -464,7 +545,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
 function ResultRow({ item }: { item: ProbeProgressEvent }) {
   const { t } = useTranslation();
   return (
-    <li className="flex items-start gap-2.5 px-3 py-[7px] [contain-intrinsic-size:auto_32px] [content-visibility:auto]">
+    <li data-import-result={item.ok ? "ok" : "failed"} className="flex items-start gap-2.5 px-3 py-[7px] [contain-intrinsic-size:auto_32px] [content-visibility:auto]">
       <span
         className={cn(
           "mt-[2px] grid size-4 shrink-0 place-items-center rounded-full",

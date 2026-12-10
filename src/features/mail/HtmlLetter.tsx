@@ -58,7 +58,19 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
     };
     const names = ["click", "auxclick", "contextmenu", "dragstart", "keydown"];
     names.forEach(n => doc.addEventListener(n, handle, true));
-    cleanup.current = () => names.forEach(n => doc.removeEventListener(n, handle, true));
+    // 正文是同源的 iframe：文件或链接拖到正文上时，不让它把 iframe 导航过去。
+    // 这里的拖放事件到不了外层窗口的导入监听，光标明确显示不能放，免得松手后什么也没发生
+    const blockDrop = (event: Event) => {
+      event.preventDefault();
+      const transfer = (event as DragEvent).dataTransfer;
+      if (transfer) transfer.dropEffect = "none";
+    };
+    const drops = ["dragover", "drop"];
+    drops.forEach(n => doc.addEventListener(n, blockDrop, true));
+    cleanup.current = () => {
+      names.forEach(n => doc.removeEventListener(n, handle, true));
+      drops.forEach(n => doc.removeEventListener(n, blockDrop, true));
+    };
   }, [prepared, show]);
   async function loadImages(publicDns = false) {
     const previous = run.current?.prepared === prepared ? run.current : null;

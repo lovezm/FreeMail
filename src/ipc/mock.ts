@@ -15,6 +15,7 @@ import { createMockLocalApi } from "./mockLocalApi";
 import { createMockProxy } from "./mockProxy";
 import { createMockForward } from "./mockForward";
 import { aliasLoginHint, createMockAliases } from "./mockAliases";
+import { MAX_LINES, SEPARATOR, parseImportText, tooManyLines, type ParsedImport, type ParsedMicrosoft, type ParsedPassword } from "./importParse";
 import builtins from "../../shared/mail-providers.json";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { applePrivateMailHint, isApplePrivateDomain } from "@/lib/applePrivateMail";
@@ -33,9 +34,11 @@ import type {
   ImapPreset,
   ImapSecurity,
   ImportDomainCount,
-  ImportInvalidLine,
   ImportOptions,
+  ImportPick,
   ImportPreview,
+  ImportRow,
+  ImportRowStatus,
   ImportRunResult,
   ImportServerCount,
   MsLoginFinishedEvent,
@@ -775,147 +778,195 @@ function resolveImapConfig(config: ImapConfigInput): ConnTarget & { serverId: nu
 }
 
 // ---------- 导入 ----------
-// 四段式  邮箱----密码----client_id----refresh_token   微软账号
-// 二段式  邮箱----密码                                 自定义邮局的账号
+// 解析规则在 importParse.ts（和 Rust 的 crates/core/src/import.rs 逐字对应）；
+// 这里补上邮局匹配、和库里已有账号比较凭据、按勾选写入，对应 crates/core/src/service/importing.rs。
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SEPARATOR = "----";
 
 type ImportTarget =
-  | { kind: "microsoft"; clientId: string; refreshToken: string }
   | { kind: "server"; server: MockServer }
-  | { kind: "preset"; preset: ImapPreset; domain: string };
+  | { kind: "preset"; preset: ImapPreset; domain: string }
+  | { kind: "unmatched"; domain: string }
+  /** 域名归属的邮局是微软收信服务器，不能用密码登录 */
+  | { kind: "microsoftHost"; domain: string; server: string };
 
-interface ImportEntry {
-  lineNo: number;
-  email: string;
-  password: string;
-  target: ImportTarget;
+type ImportEntry =
+  | { kind: "microsoft"; entry: ParsedMicrosoft }
+  | { kind: "password"; entry: ParsedPassword };
+
+interface PlannedRow {
+  item: ImportEntry;
+  status: ImportRowStatus;
+  /** 二段式新账号的邮局 */
+  target: ImportTarget | null;
+  /** 库里已有的同一个邮箱 */
+  account: MockAccount | null;
+  /** 和库里比，哪几项凭据不同 */
+  changes: { password: boolean; token: boolean; client: boolean };
 }
 
-interface ImportParsed {
-  total: number;
-  invalid: ImportInvalidLine[];
-  duplicates: number;
-  existing: number;
-  /** 找不到邮局的二段式行，按域名计数 */
-  unmatched: Map<string, number>;
-  /** 去重、去已存在、去未匹配之后真正要导入的条目 */
-  fresh: ImportEntry[];
+interface ImportPlan {
+  parsed: ParsedImport;
+  rows: PlannedRow[];
 }
 
-/** 只保留行首的邮箱部分，后面的密码与令牌一律隐去。 */
-function maskLine(line: string): string {
-  const cut = line.indexOf(SEPARATOR);
-  const head = (cut === -1 ? line : line.slice(0, cut)).trim();
-  const shown = head.length > 36 ? `${head.slice(0, 36)}…` : head;
-  return cut === -1 ? shown : `${shown}${SEPARATOR}…`;
+const ROW_REASONS: Partial<Record<ImportRowStatus, string>> = {
+  same: "库里已有这个账号，凭据相同",
+  rotated: "库里已有这个账号，本机换过新令牌，文件里的可能是旧令牌",
+  conflict: "库里已有这个邮箱，但一个是微软授权、一个是密码登录，不能覆盖",
+};
+
+/** 参与登录的凭据有没有变。微软账号的密码只是存档，只变了它不用重新验证 */
+function reauth(row: PlannedRow): boolean {
+  return row.item.kind === "password" ? row.changes.password : row.changes.token || row.changes.client;
 }
 
-function parseImportText(text: string, options: ImportOptions | undefined): ImportParsed {
-  const forced = options?.serverId != null ? findServer(options.serverId) : undefined;
-  if (options?.serverId != null && !forced) throw appError("invalid", "所选的邮局不存在，可能已经被删除");
-  if (options?.groupId != null && !groups.some((group) => group.id === options.groupId)) {
-    throw appError("invalid", "所选的分组不存在，可能已经被删除");
+/** 凭据有变化的行的说明：只写哪几项不同，不带内容 */
+function changedReason(row: PlannedRow): string {
+  if (!reauth(row)) return "库里已有这个账号，只有存档的密码和文件里的不同；微软账号的密码不参与登录，更新后不用重新测试";
+  const items = ([[row.changes.password, "密码"], [row.changes.token, "令牌"], [row.changes.client, "client_id"]] as const)
+    .filter(([changed]) => changed)
+    .map(([, item]) => item);
+  return `库里已有这个账号，和文件里不同的有：${items.join("、")}`;
+}
+
+function compareExisting(item: ImportEntry, account: MockAccount): PlannedRow {
+  const changes = { password: false, token: false, client: false };
+  const row: PlannedRow = { item, status: "changed", target: null, account, changes };
+  if (account.provider !== (item.kind === "microsoft" ? "microsoft" : "imap")) return { ...row, status: "conflict" };
+  if (item.kind === "password") {
+    changes.password = account.password !== item.entry.password;
+  } else {
+    const entry = item.entry;
+    changes.client = (account.clientId ?? BUILTIN_CLIENT_ID).toLowerCase() !== entry.clientId;
+    changes.token = account.refreshToken !== entry.refreshToken;
+    // 文件里没写密码时保留原有的密码，不算变化
+    changes.password = entry.password !== "" && account.password !== entry.password;
   }
-
-  const result: ImportParsed = {
-    total: 0,
-    invalid: [],
-    duplicates: 0,
-    existing: 0,
-    unmatched: new Map(),
-    fresh: [],
-  };
-  const seen = new Set<string>();
-
-  text.split(/\r?\n/).forEach((rawLine, index) => {
-    const line = rawLine.trim();
-    if (line === "") return;
-    result.total += 1;
-    const lineNo = index + 1;
-    const reject = (reason: string) => {
-      result.invalid.push({ lineNo, reason, preview: maskLine(line) });
-    };
-
-    const parts = line.split(SEPARATOR).map((part) => part.trim());
-    if (parts.length !== 2 && parts.length !== 4) {
-      reject(`应为 2 段或 4 段，实际 ${parts.length} 段`);
-      return;
-    }
-    const [email, password] = parts;
-    if (!EMAIL_RE.test(email)) return reject("邮箱地址格式不正确");
-    const domain = domainOf(email);
-    if (isApplePrivateDomain(domain)) return reject(applePrivateMailHint);
-    const hint = aliasHint(email);
-    if (hint) return reject(hint);
-
-    let target: ImportTarget | null = null;
-    if (parts.length === 4) {
-      const [, , clientId, refreshToken] = parts;
-      if (!GUID_RE.test(clientId)) return reject("client_id 不是有效的 GUID");
-      if (refreshToken.length < 16) return reject("refresh_token 为空或过短");
-      target = { kind: "microsoft", clientId, refreshToken };
-    } else {
-      if (mockMicrosoftDomain(domain)) {
-        return reject("微软邮箱需要四段式（邮箱----密码----client_id----refresh_token）");
-      }
-      if (password === "") return reject("密码为空");
-    }
-
-    const key = email.toLowerCase();
-    if (seen.has(key)) {
-      result.duplicates += 1;
-      return;
-    }
-    seen.add(key);
-    if (findByEmail(email)) {
-      result.existing += 1;
-      return;
-    }
-
-    if (!target) {
-      // 二段式：手动指定的邮局 > 域名归属的邮局 > 内置预设
-      const saved = forced ?? servers.find((server) => server.domains.includes(domain));
-      if (saved && usesMicrosoftMail("", saved.host)) throw appError("invalid", "微软收信服务器需要微软授权，请使用微软登录或四段式导入");
-      if (saved) target = { kind: "server", server: saved };
-      else if (!MANAGED_DOMAINS.has(domain) && IMAP_PRESETS[domain]) target = { kind: "preset", preset: IMAP_PRESETS[domain], domain };
-      else {
-        result.unmatched.set(domain, (result.unmatched.get(domain) ?? 0) + 1);
-        return;
-      }
-    }
-    result.fresh.push({ lineNo, email, password, target });
-  });
-
-  return result;
+  if (!changes.password && !changes.token && !changes.client) row.status = "same";
+  else if (changes.token && tokenStatuses.get(account)?.lastRotatedAt) row.status = "rotated";
+  return row;
 }
 
-function summarizeTargets(entries: ImportEntry[]): { microsoft: number; servers: ImportServerCount[] } {
-  let microsoft = 0;
+/** 解析并决定每一行怎么处理：已存在的和库里比较凭据，二段式的新行找邮局。按行号排。 */
+function planImport(text: string, options: ImportOptions | undefined): ImportPlan {
+  if (tooManyLines(text)) throw appError("invalid", `一次最多导入 ${MAX_LINES} 行，请分批导入`);
+  const forced = options?.serverId != null ? findServer(options.serverId) : undefined;
+  if (options?.serverId != null && !forced) throw appError("invalid", "所选的邮局不存在，可能已被删除");
+  if (options?.groupId != null && !groups.some((group) => group.id === options.groupId)) {
+    throw appError("invalid", "所选的分组不存在，可能已被删除");
+  }
+  const parsed = parseImportText(text, {
+    isMicrosoft: (email) => mockMicrosoftDomain(domainOf(email)),
+    aliasHint,
+    relayHint: (domain) => (isApplePrivateDomain(domain) ? applePrivateMailHint : null),
+  });
+  const items: ImportEntry[] = [
+    ...parsed.microsoft.map((entry) => ({ kind: "microsoft" as const, entry })),
+    ...parsed.password.map((entry) => ({ kind: "password" as const, entry })),
+  ].sort((a, b) => a.entry.lineNo - b.entry.lineNo);
+
+  const rows = items.map((item): PlannedRow => {
+    const changes = { password: false, token: false, client: false };
+    const account = findByEmail(item.entry.email);
+    if (account) return compareExisting(item, account);
+    if (item.kind === "microsoft") return { item, status: "new", target: null, account: null, changes };
+    // 二段式：手动指定的邮局 > 域名归属的邮局 > 内置预设
+    const domain = domainOf(item.entry.email);
+    // 手动指定的邮局对所有二段式的行都生效，不能用就整批报错；按域名找到的只影响这一行
+    if (forced && usesMicrosoftMail("", forced.host)) throw appError("invalid", "微软收信服务器需要微软授权，请使用微软登录或四段式导入");
+    const saved = forced ?? servers.find((server) => server.domains.includes(domain));
+    const target: ImportTarget = saved
+      ? usesMicrosoftMail("", saved.host)
+        ? { kind: "microsoftHost", domain, server: saved.name }
+        : { kind: "server", server: saved }
+      : !MANAGED_DOMAINS.has(domain) && IMAP_PRESETS[domain]
+        ? { kind: "preset", preset: IMAP_PRESETS[domain], domain }
+        : { kind: "unmatched", domain };
+    const usable = target.kind === "server" || target.kind === "preset";
+    return { item, status: usable ? "new" : "unmatched", target, account: null, changes };
+  });
+  return { parsed, rows };
+}
+
+/** 新行将使用的邮局：预设和某个已保存的邮局配置相同时，导入时直接复用它 */
+function targetServer(target: ImportTarget | null): { id: number | null; name: string } | null {
+  if (!target || target.kind === "unmatched" || target.kind === "microsoftHost") return null;
+  if (target.kind === "server") return { id: target.server.id, name: target.server.name };
+  const saved = servers.find((server) => sameConnection(server, target.preset));
+  return saved ? { id: saved.id, name: saved.name } : { id: null, name: target.preset.host };
+}
+
+function previewRows(plan: ImportPlan): ImportRow[] {
+  const rows: ImportRow[] = plan.rows.map((planned) => {
+    const { item, status, target, account } = planned;
+    const server = status === "new" ? targetServer(target) : null;
+    return {
+      lineNo: item.entry.lineNo,
+      email: item.entry.email,
+      kind: item.kind,
+      delimiter: item.entry.delimiter,
+      serverId: server?.id ?? null,
+      serverName: server?.name ?? null,
+      status,
+      accountId: account?.id ?? null,
+      firstLine: null,
+      reason: target?.kind === "unmatched"
+        ? `找不到 ${target.domain} 对应的邮局，可以在上面指定邮局，或先到邮局管理里添加`
+        : target?.kind === "microsoftHost"
+          ? `${target.domain} 归属的邮局“${target.server}”是微软收信服务器，要用四段式或微软登录导入；也可以在上面指定别的邮局`
+          : status === "changed" ? changedReason(planned) : ROW_REASONS[status] ?? null,
+      note: item.entry.note,
+    };
+  });
+  for (const line of plan.parsed.invalid) {
+    rows.push({ lineNo: line.lineNo, email: line.preview || null, kind: null, delimiter: line.delimiter, serverId: null, serverName: null,
+      status: "invalid", accountId: null, firstLine: null, reason: line.reason, note: null });
+  }
+  for (const line of plan.parsed.duplicateLines) {
+    rows.push({ lineNo: line.lineNo, email: line.email, kind: null, delimiter: line.delimiter, serverId: null, serverName: null,
+      status: "duplicate", accountId: null, firstLine: line.firstLine, reason: `和第 ${line.firstLine} 行的邮箱重复，只导入第 ${line.firstLine} 行`, note: null });
+  }
+  return rows.sort((a, b) => a.lineNo - b.lineNo);
+}
+
+/** 核对勾选的行：行号要在、邮箱要对得上、那一行现在还能导入。文案和后端一致。 */
+function checkPicks(plan: ImportPlan, picks: ImportPick[]): Set<number> {
+  const byLine = new Map(previewRows(plan).map((row) => [row.lineNo, row]));
+  const lines = new Set<number>();
+  for (const pick of picks) {
+    const mismatch = () => appError("invalid", `导入内容和预检时不一致（第 ${pick.lineNo} 行），请等预检刷新后再导入`);
+    const row = byLine.get(pick.lineNo);
+    if (!row) throw mismatch();
+    if (["invalid", "duplicate", "unmatched", "conflict"].includes(row.status)) {
+      throw appError("invalid", `第 ${pick.lineNo} 行现在不能导入：${row.reason ?? ""}，请重新预检`);
+    }
+    if (row.email?.toLowerCase() !== pick.email.trim().toLowerCase()) throw mismatch();
+    lines.add(pick.lineNo);
+  }
+  return lines;
+}
+
+function summarizeTargets(rows: PlannedRow[]): { servers: ImportServerCount[]; unmatched: ImportDomainCount[] } {
   const counts = new Map<string, ImportServerCount>();
-  for (const { target } of entries) {
-    if (target.kind === "microsoft") {
-      microsoft += 1;
+  const unmatched = new Map<string, ImportDomainCount>();
+  for (const { target } of rows) {
+    if (!target) continue;
+    if (target.kind === "unmatched" || target.kind === "microsoftHost") {
+      const item = unmatched.get(target.domain) ?? { domain: target.domain, count: 0 };
+      item.count += 1;
+      unmatched.set(target.domain, item);
       continue;
     }
-    // 预设如果和某个已保存的邮局配置相同，导入时会直接复用它
-    let saved: MockServer | undefined;
-    let presetHost = "";
-    if (target.kind === "server") {
-      saved = target.server;
-    } else {
-      const preset = target.preset;
-      presetHost = preset.host;
-      saved = servers.find((server) => sameConnection(server, preset));
-    }
-    const key = saved ? `s:${saved.id}` : `p:${presetHost}`;
-    const item = counts.get(key) ?? { serverId: saved?.id ?? null, name: saved?.name ?? presetHost, count: 0 };
+    const server = targetServer(target);
+    if (!server) continue;
+    const key = server.id !== null ? `s:${server.id}` : `p:${server.name}`;
+    const item = counts.get(key) ?? { serverId: server.id, name: server.name, count: 0 };
     item.count += 1;
     counts.set(key, item);
   }
-  return { microsoft, servers: [...counts.values()].sort((a, b) => b.count - a.count) };
+  return { servers: [...counts.values()], unmatched: [...unmatched.values()] };
 }
 
 // ---------- 导出 ----------
@@ -1303,85 +1354,93 @@ export const mockApi: Api = {
 
   async importPreview(text, options) {
     await sleep(between(80, 180));
-    const parsed = parseImportText(text, options);
-    const { microsoft, servers: serverCounts } = summarizeTargets(parsed.fresh);
-    const unmatched: ImportDomainCount[] = [...parsed.unmatched]
-      .map(([domain, count]) => ({ domain, count }))
-      .sort((a, b) => b.count - a.count);
+    const plan = planImport(text, options);
+    const fresh = plan.rows.filter((row) => row.status === "new");
+    const microsoft = fresh.filter((row) => row.item.kind === "microsoft");
+    const password = fresh.filter((row) => row.item.kind === "password");
     const preview: ImportPreview = {
-      total: parsed.total,
-      valid: parsed.fresh.length,
-      microsoft,
-      servers: serverCounts,
-      unmatched,
-      invalid: parsed.invalid,
-      duplicates: parsed.duplicates,
-      existing: parsed.existing,
-      sample: parsed.fresh.slice(0, 5).map((entry) => entry.email),
+      total: plan.parsed.total,
+      valid: fresh.length,
+      microsoft: microsoft.length,
+      ...summarizeTargets(plan.rows),
+      invalid: plan.parsed.invalid.map(({ lineNo, reason, preview, delimiter }) => ({ lineNo, reason, preview, delimiter })),
+      duplicates: plan.parsed.duplicates,
+      existing: plan.rows.filter((row) => row.account !== null).length,
+      sample: [...microsoft, ...password].slice(0, 5).map((row) => row.item.entry.email),
+      rows: previewRows(plan),
+      header: plan.parsed.header,
+      updatable: plan.rows.filter((row) => row.status === "changed" || row.status === "rotated").length,
     };
     return preview;
   },
 
-  async importRun(text, options) {
+  async importRun(text, options, choice) {
     await sleep(between(300, 520));
-    const parsed = parseImportText(text, options);
+    const plan = planImport(text, options);
+    const picked = choice?.picks ? checkPicks(plan, choice.picks) : null;
+    const updateExisting = choice?.updateExisting ?? false;
+    const selected = (row: PlannedRow) => (picked ? picked.has(row.item.entry.lineNo) : row.status !== "rotated");
     const groupId = options?.groupId ?? null;
-    const added: number[] = [];
+    const result: ImportRunResult = {
+      added: [], updated: [], archived: [], skippedExisting: 0, skippedSame: 0, unselected: 0,
+      invalid: plan.parsed.invalid.length, unmatched: 0, jobId: null,
+    };
     let serversTouched = false;
 
-    for (const entry of parsed.fresh) {
-      const target = entry.target;
-      let account: MockAccount;
-      if (target.kind === "microsoft") {
-        account = newAccount({
-          email: entry.email,
+    for (const row of plan.rows) {
+      const { item, status, account, changes } = row;
+      if (status === "unmatched") { result.unmatched += 1; continue; }
+      if (status === "same") { result.skippedExisting += 1; result.skippedSame += 1; continue; }
+      if (status === "conflict") { result.skippedExisting += 1; continue; }
+      if ((status === "changed" || status === "rotated") && !updateExisting) { result.skippedExisting += 1; continue; }
+      if (!selected(row)) { result.unselected += 1; continue; }
+      if (account) {
+        // 只更新密码、令牌和 client_id，不动分组、邮局和备注；文件里没写密码的微软账号保留原密码
+        if (changes.password) account.password = item.entry.password;
+        if (item.kind === "microsoft") {
+          if (changes.token) account.refreshToken = item.entry.refreshToken;
+          if (changes.client) account.clientId = item.entry.clientId;
+          if (changes.token || changes.client) tokenStatuses.delete(account);
+        }
+        // 微软账号只换了存档密码：不参与登录，状态不变，不用重新测试
+        if (!reauth(row)) {
+          result.archived.push(account.id);
+          continue;
+        }
+        account.state = "new";
+        account.lastError = null;
+        result.updated.push(account.id);
+        continue;
+      }
+      let created: MockAccount;
+      if (item.kind === "microsoft") {
+        created = newAccount({
+          email: item.entry.email,
           provider: "microsoft",
           groupId,
-          clientId: target.clientId,
-          password: entry.password === "" ? null : entry.password,
-          refreshToken: target.refreshToken,
+          note: item.entry.note,
+          clientId: item.entry.clientId,
+          password: item.entry.password === "" ? null : item.entry.password,
+          refreshToken: item.entry.refreshToken,
         });
       } else {
+        const target = row.target;
+        if (!target || target.kind === "unmatched" || target.kind === "microsoftHost") continue;
         // 内置预设在这里落地成邮局（已有相同配置的就复用）
-        const server =
-          target.kind === "server"
-            ? target.server
-            : ensureServer(
-                {
-                  host: target.preset.host,
-                  port: target.preset.port,
-                  security: target.preset.security,
-                  acceptInvalidCerts: false,
-                },
-                target.domain,
-              );
+        const server = target.kind === "server"
+          ? target.server
+          : ensureServer({ host: target.preset.host, port: target.preset.port, security: target.preset.security, acceptInvalidCerts: false }, target.domain);
         serversTouched = true;
-        account = newAccount({
-          email: entry.email,
-          provider: "imap",
-          groupId,
-          serverId: server.id,
-          password: entry.password,
-        });
+        created = newAccount({ email: item.entry.email, provider: "imap", groupId, note: item.entry.note, serverId: server.id, password: item.entry.password });
       }
-      accounts.push(account);
-      added.push(account.id);
+      accounts.push(created);
+      result.added.push(created.id);
     }
 
-    let unmatched = 0;
-    for (const count of parsed.unmatched.values()) unmatched += count;
-    const result: ImportRunResult = {
-      added,
-      skippedExisting: parsed.existing,
-      invalid: parsed.invalid.length,
-      unmatched,
-      jobId: null,
-    };
-    if (added.length > 0) {
-      result.jobId = startProbeJob(added);
-      emit("accounts://changed", null);
-      if (serversTouched) emit("servers://changed", null);
-    }
+    const written = [...result.added, ...result.updated];
+    if (written.length > 0 && choice?.probe !== false) result.jobId = startProbeJob(written);
+    if (written.length > 0 || result.archived.length > 0) emit("accounts://changed", null);
+    if (serversTouched) emit("servers://changed", null);
     return result;
   },
 

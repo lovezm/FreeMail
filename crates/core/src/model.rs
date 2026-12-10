@@ -116,6 +116,8 @@ pub struct NewAccount {
     pub group_id: Option<i64>,
     pub oauth_client_id: Option<String>,
     pub state: AccountState,
+    /// 备注，写库前按账号备注的规则整理
+    pub note: Option<String>,
 }
 
 impl NewAccount {
@@ -131,6 +133,7 @@ impl NewAccount {
             group_id: None,
             oauth_client_id: client_id,
             state: AccountState::New,
+            note: None,
         }
     }
 
@@ -146,11 +149,17 @@ impl NewAccount {
             group_id: None,
             oauth_client_id: None,
             state,
+            note: None,
         }
     }
 
     pub fn in_group(mut self, group_id: Option<i64>) -> Self {
         self.group_id = group_id;
+        self
+    }
+
+    pub fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = note;
         self
     }
 }

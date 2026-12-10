@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use crate::dto::{
     AccountDto, AccountEditDto, AccountSecretsDto, AccountUpdateResult, AppError,
     ConnTestReportDto, ExportSaveDto, ExportTextDto, FlowStarted, GroupDto, ImapConfigDto,
-    ImapPresetDto, ImportOptionsDto, ImportPreviewDto, ImportRunResultDto, JobStarted,
+    ImapPresetDto, ImportChoiceDto, ImportOptionsDto, ImportPreviewDto, ImportRunResultDto, JobStarted,
     MailProtocol, MsLoginFinishedEvent, MsLoginModeDto, MsLoginOptions, ServerDto, ServerInputDto,
     ServerSaveResult, skipped,
 };
@@ -463,23 +463,36 @@ pub async fn import_preview(
     Ok(state.core.import_preview(&text, &options.into())?.into())
 }
 
+/// 按预检时的选择导入。`choice` 不传时导入全部新行、跳过已存在的，并立即测试连接。
 #[tauri::command]
 pub async fn import_run(
     app: AppHandle,
     state: Shared<'_>,
     text: String,
     options: ImportOptionsDto,
+    choice: Option<ImportChoiceDto>,
 ) -> CommandResult<ImportRunResultDto> {
-    let inserted = state.core.import_insert(&text, &options.into())?;
-    let job_id = (!inserted.added.is_empty())
-        .then(|| start_probe_job(app.clone(), state.inner().clone(), inserted.added.clone()));
+    let choice = choice.unwrap_or_default();
+    let probe = choice.probe.unwrap_or(true);
+    let result = state.core.import_apply(&text, &options.into(), &choice.into())?;
+    let written: Vec<i64> = result.added.iter().chain(&result.updated).copied().collect();
+    let job_id = (probe && !written.is_empty())
+        .then(|| start_probe_job(app.clone(), state.inner().clone(), written.clone()));
+    // 探测任务会通知列表刷新；不测试、或者只换了存档密码时自己通知
+    if job_id.is_none() && !(written.is_empty() && result.archived.is_empty()) {
+        let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    }
     // 导入内置预设对应的邮箱时可能自动保存了新的邮局
     let _ = app.emit(EVENT_SERVERS_CHANGED, ());
     Ok(ImportRunResultDto {
-        added: inserted.added,
-        skipped_existing: inserted.skipped_existing,
-        invalid: inserted.invalid,
-        unmatched: inserted.unmatched,
+        added: result.added,
+        updated: result.updated,
+        archived: result.archived,
+        skipped_existing: result.skipped_existing,
+        skipped_same: result.skipped_same,
+        unselected: result.unselected,
+        invalid: result.invalid,
+        unmatched: result.unmatched,
         job_id,
     })
 }

@@ -489,7 +489,7 @@
         },
         "import": {
           "title": "批量导入",
-          "description": "粘贴四段式文本，一次导入几百个"
+          "description": "粘贴或拖入文件，两段式、四段式都可以"
         },
         "imap": {
           "title": "邮箱密码",
@@ -619,38 +619,160 @@
     }
   },
   "import": {
-    "formatIntro": "每行一个账号，四段内容之间用四个连字符隔开：",
+    "formatIntro": "每行一个账号。普通邮箱写邮箱和密码，微软邮箱写四段，都可以在最后加一段备注。",
     "parts": {
       "email": "邮箱",
       "password": "密码"
     },
-    "placeholder": "把账号粘贴到这里，或把文本文件拖进来\n\nalice@outlook.com----密码----xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx----M.C5xx_BAY.0.U.-Cg…\nbob@hotmail.com----密码----xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx----M.C5xx_SN1.0.U.-Ck…",
+    "placeholder": "把账号粘贴到这里，或把 .txt、.csv 文件拖进窗口\n\nalice@example.com----app-password-1\ncarol@example.com,app-password-2,工作号\nbob@example.org----Passw0rd----00000000-0000-0000-0000-000000000000----M.C000_EXAMPLE…",
     "textLabel": "要导入的账号文本",
     "chooseFile": "选择文件",
-    "dropHere": "松开鼠标，读入这个文件",
+    "dropHere": "松开即可导入账号文件",
+    "dropHint": "支持 .txt、.csv、.tsv，自动识别 UTF-8 和 GBK",
     "fileTooLarge": "文件超过 20 MB，请拆分后再导入",
     "readFailed": "读取文件失败",
-    "stats": {
-      "total": "总行数",
-      "valid": "可导入",
-      "invalid": "格式错误",
-      "duplicates": "重复",
-      "existing": "已存在"
+    "formatHelp": {
+      "toggle": "格式说明",
+      "copy": "复制示例",
+      "copied": "已复制示例",
+      "copyFailed": "复制失败",
+      "password": {
+        "title": "普通邮箱",
+        "subtitle": "两段式，可加备注"
+      },
+      "microsoft": {
+        "title": "微软邮箱",
+        "subtitle": "四段式，可加备注"
+      },
+      "table": {
+        "title": "表格",
+        "subtitle": "第一行写表头"
+      },
+      "rulesTitle": "分隔符规则",
+      "rules": {
+        "dashes": "行里有 ----（四个连字符）时只按它拆，密码里可以有其他符号",
+        "after": "没有 ---- 时看邮箱后面紧跟的符号：制表符、竖线、英文逗号、中文逗号、两个以上空格",
+        "colon": "冒号只用于两段或四段，并且各段都不含冒号；单个空格只用于两段",
+        "header": "第一行可以是表头（邮箱、密码、client_id、refresh_token、备注），列的顺序随意，不认识的列忽略",
+        "note": "备注写在最后一段，明文保存，不要放密码或令牌",
+        "quote": "用制表符或逗号分隔时，密码里有分隔符请给它加英文双引号",
+        "strict": "分不清的行会报错，不会猜"
+      }
     },
-    "invalidTitle": "{{count}} 行格式有误，导入时会被跳过",
+    "options": {
+      "group": "导入到分组",
+      "noGroup": "不分组",
+      "newGroup": "新建分组…",
+      "newGroupName": "新分组名称",
+      "create": "创建",
+      "cancel": "取消",
+      "server": "邮局",
+      "autoServer": "按域名自动识别",
+      "serverHint": "只用于两段式的新账号，微软邮箱不受影响",
+      "groupGone": "所选的分组已不存在，已改回不分组",
+      "serverGone": "所选的邮局已不存在，已改回按域名自动识别"
+    },
+    "stats": {
+      "all": "总行数",
+      "new": "可导入",
+      "updatable": "可更新",
+      "same": "无需改动",
+      "problem": "有问题",
+      "duplicate": "重复"
+    },
+    "statsLabel": "预检统计，点一下按这一类筛选",
+    "table": {
+      "label": "预检结果",
+      "checkAll": "勾选当前筛选里能勾的行",
+      "check": "勾选第 {{line}} 行",
+      "columns": {
+        "line": "行",
+        "email": "邮箱",
+        "kind": "类型",
+        "delimiter": "分隔",
+        "server": "目标邮局",
+        "status": "状态",
+        "detail": "原因或备注"
+      },
+      "kind": {
+        "password": "密码",
+        "microsoft": "微软令牌"
+      },
+      "delimiter": {
+        "dashes": "----",
+        "tab": "制表符",
+        "pipe": "竖线",
+        "comma": "英文逗号",
+        "fullComma": "中文逗号",
+        "spaces": "多个空格",
+        "colon": "冒号",
+        "space": "空格"
+      },
+      "status": {
+        "new": "新账号",
+        "changed": "凭据有变化",
+        "same": "凭据相同",
+        "rotated": "令牌已轮换",
+        "conflict": "类型不同",
+        "duplicate": "重复",
+        "invalid": "格式错误",
+        "unmatched": "找不到邮局"
+      },
+      "microsoftAuth": "微软授权",
+      "saveOnImport": "导入时保存",
+      "keepServer": "保持原邮局",
+      "empty": "这一类没有行",
+      "loading": "正在逐行预检…",
+      "header": "第 {{line}} 行是表头，已跳过。各列依次是：{{columns}}",
+      "headerIgnored": "；不认识、不导入的列：第 {{columns}} 列",
+      "column": {
+        "email": "邮箱",
+        "password": "密码",
+        "clientId": "client_id",
+        "refreshToken": "refresh_token",
+        "note": "备注",
+        "ignored": "（忽略）"
+      },
+      "note": "备注：{{note}}"
+    },
+    "existing": {
+      "label": "已存在的账号",
+      "skip": "跳过",
+      "update": "更新密码和令牌",
+      "hint": "只更新密码、令牌和微软账号的 client_id，分组、邮局、备注不变；本机令牌轮换过的默认不勾选"
+    },
+    "probe": {
+      "label": "导入后立即测试连接",
+      "offHint": "账号标为未检测，可稍后右键「重新检测通道」，程序下次启动也会自动补测"
+    },
+    "file": {
+      "loaded": "已读入 {{name}}（{{encoding}} 编码）",
+      "unsupported": "只支持 .txt、.csv、.tsv 文件",
+      "multiple": "一次只能读入一个文件，已读入第一个：{{name}}",
+      "busy": "上一批导入还在检测，请等它结束后再读入新文件",
+      "running": "正在导入，请等这一批写完再读入新文件",
+      "readFailed": "读不了这个文件",
+      "encoding": {
+        "utf-8": "UTF-8",
+        "utf-16le": "UTF-16LE",
+        "utf-16be": "UTF-16BE",
+        "gbk": "GBK"
+      }
+    },
     "lineNo": "第 {{line}} 行",
-    "sample": "将导入：",
-    "sampleMore": " 等 {{count}} 个",
-    "footerNote": "导入后会自动检测每个账号的收信通道。",
+    "footerNote": "导入前可以逐行勾选；格式有问题的行不会导入。",
     "clear": "清空",
     "run": "导入",
-    "runCount": "导入 {{count}} 个账号",
+    "runAdd": "导入 {{count}} 个",
+    "runBoth": "导入 {{add}} 个，更新 {{update}} 个",
+    "runUpdate": "更新 {{count}} 个",
     "running": "正在导入…",
     "progress": {
       "running": "正在检测收信通道…",
       "finished": "检测完成",
-      "nothingAdded": "没有新增账号",
-      "added": "已导入 {{count}} 个账号",
+      "nothingAdded": "没有导入或更新账号",
+      "archivedOnly": "更新完成，不用测试连接",
+      "archived": "其中 {{count}} 个微软账号只换了存档密码，不用重新测试",
       "skippedExisting": "跳过已存在的 {{count}} 个",
       "skippedInvalid": "忽略格式错误的 {{count}} 行",
       "barLabel": "通道检测进度",
@@ -664,7 +786,14 @@
       "waitingFirst": "正在等待第一个结果…",
       "backgroundNote": "关闭窗口不会中断检测，进度会显示在账号栏底部。",
       "again": "继续导入",
-      "runInBackground": "在后台继续"
+      "runInBackground": "在后台继续",
+      "summary": "已导入 {{added}} 个、更新 {{updated}} 个",
+      "skippedSame": "其中凭据相同 {{count}} 个",
+      "unselected": "未勾选 {{count}} 个",
+      "unmatched": "找不到邮局 {{count}} 个",
+      "notProbed": "没有测试连接，账号标为未检测",
+      "probeNow": "现在测试",
+      "probeFailed": "无法开始测试"
     }
   },
   "serverManager": {
@@ -1114,7 +1243,7 @@
       },
       "importAccounts": {
         "title": "批量导入邮箱",
-        "keywords": "导入 批量 四段式 账号 导入账号 批量导入账号 导入邮箱 import"
+        "keywords": "导入 批量 四段式 二段式 表格 csv 文件 账号 导入账号 批量导入账号 导入邮箱 import"
       },
       "createGroup": {
         "title": "新建分组",

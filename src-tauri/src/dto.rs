@@ -6,14 +6,14 @@ use freemail_core::export::Exported;
 use freemail_core::imap::check::{ConnTestReport, ConnTestStep};
 use freemail_core::imap::conn::Stage;
 use freemail_core::imap::presets::ImapPreset;
-use freemail_core::import::InvalidLine;
+use freemail_core::import::{HeaderInfo, InvalidLine};
 use freemail_core::model::{
     Account, AccountState, Channel, Group, ImapSecurity, MailServer, MailServerInput, Provider, SmtpEndpoint,
 };
 use freemail_core::proxy::ProxyRoute;
 use freemail_core::service::{
-    AccountEdit, AccountSecrets, DomainCount, ImapConfigInput, ImportOptions, ImportPreview,
-    ServerCount,
+    AccountEdit, AccountSecrets, DomainCount, ImapConfigInput, ImportChoice, ImportOptions, ImportPick,
+    ImportPreview, PreviewRow, ServerCount,
 };
 use serde::{Deserialize, Serialize};
 
@@ -330,12 +330,41 @@ impl From<ImportOptionsDto> for ImportOptions {
     }
 }
 
+/// 导入时在预检表里的选择。前端不传时是一个空对象：导入全部新行、跳过已存在的、导入后立即测试。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImportChoiceDto {
+    pub picks: Option<Vec<ImportPickDto>>,
+    pub update_existing: bool,
+    /// 导入后是否立即测试连接；不传表示是
+    pub probe: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPickDto {
+    pub line_no: usize,
+    pub email: String,
+}
+
+impl From<ImportChoiceDto> for ImportChoice {
+    fn from(choice: ImportChoiceDto) -> Self {
+        Self {
+            picks: choice.picks.map(|picks| {
+                picks.into_iter().map(|pick| ImportPick { line_no: pick.line_no, email: pick.email }).collect()
+            }),
+            update_existing: choice.update_existing,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportInvalidLineDto {
     pub line_no: usize,
     pub reason: String,
     pub preview: String,
+    pub delimiter: Option<&'static str>,
 }
 
 impl From<InvalidLine> for ImportInvalidLineDto {
@@ -344,6 +373,60 @@ impl From<InvalidLine> for ImportInvalidLineDto {
             line_no: line.line_no,
             reason: line.reason,
             preview: line.preview,
+            delimiter: line.delimiter.map(|d| d.as_str()),
+        }
+    }
+}
+
+/// 预检表里的一行。没有密码和令牌。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRowDto {
+    pub line_no: usize,
+    pub email: Option<String>,
+    pub kind: Option<&'static str>,
+    pub delimiter: Option<&'static str>,
+    pub server_id: Option<i64>,
+    pub server_name: Option<String>,
+    pub status: &'static str,
+    pub account_id: Option<i64>,
+    pub first_line: Option<usize>,
+    pub reason: Option<String>,
+    pub note: Option<String>,
+}
+
+impl From<PreviewRow> for ImportRowDto {
+    fn from(row: PreviewRow) -> Self {
+        Self {
+            line_no: row.line_no,
+            email: row.email,
+            kind: row.kind.map(|kind| kind.as_str()),
+            delimiter: row.delimiter.map(|d| d.as_str()),
+            server_id: row.server_id,
+            server_name: row.server_name,
+            status: row.status.as_str(),
+            account_id: row.account_id,
+            first_line: row.first_line,
+            reason: row.reason,
+            note: row.note,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportHeaderDto {
+    pub line_no: usize,
+    pub delimiter: &'static str,
+    pub columns: Vec<&'static str>,
+}
+
+impl From<HeaderInfo> for ImportHeaderDto {
+    fn from(header: HeaderInfo) -> Self {
+        Self {
+            line_no: header.line_no,
+            delimiter: header.delimiter.as_str(),
+            columns: header.columns.iter().map(|column| column.as_str()).collect(),
         }
     }
 }
@@ -395,6 +478,9 @@ pub struct ImportPreviewDto {
     pub duplicates: usize,
     pub existing: usize,
     pub sample: Vec<String>,
+    pub rows: Vec<ImportRowDto>,
+    pub header: Option<ImportHeaderDto>,
+    pub updatable: usize,
 }
 
 impl From<ImportPreview> for ImportPreviewDto {
@@ -409,6 +495,9 @@ impl From<ImportPreview> for ImportPreviewDto {
             duplicates: preview.duplicates,
             existing: preview.existing,
             sample: preview.sample,
+            rows: preview.rows.into_iter().map(Into::into).collect(),
+            header: preview.header.map(Into::into),
+            updatable: preview.updatable,
         }
     }
 }
@@ -417,10 +506,19 @@ impl From<ImportPreview> for ImportPreviewDto {
 #[serde(rename_all = "camelCase")]
 pub struct ImportRunResultDto {
     pub added: Vec<i64>,
+    /// 更新了登录凭据的已有账号：状态改回未检测，要重新探测
+    pub updated: Vec<i64>,
+    /// 只更新了存档密码的微软账号：状态不变，不用重新探测
+    pub archived: Vec<i64>,
     pub skipped_existing: usize,
+    /// 其中凭据相同的行数
+    pub skipped_same: usize,
+    /// 能导入但没有勾选的行数
+    pub unselected: usize,
     pub invalid: usize,
     /// 因为找不到邮局而没有导入的账号数
     pub unmatched: usize,
+    /// 随后启动的通道探测任务；没有写入账号、或者选择了不测试时为空
     pub job_id: Option<String>,
 }
 
@@ -741,6 +839,60 @@ mod tests {
         let chosen: ImportOptionsDto =
             serde_json::from_value(serde_json::json!({ "serverId": 3, "groupId": null })).unwrap();
         assert_eq!((chosen.server_id, chosen.group_id), (Some(3), None));
+
+        // 导入的选择：空对象表示全部新行、跳过已存在的、导入后测试
+        let empty: ImportChoiceDto = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.picks.is_none() && !empty.update_existing && empty.probe.is_none());
+        assert_eq!(ImportChoice::from(empty), ImportChoice::default());
+        let full: ImportChoiceDto = serde_json::from_value(serde_json::json!({
+            "picks": [{ "lineNo": 3, "email": "a@example.com" }],
+            "updateExisting": true,
+            "probe": false,
+        }))
+        .unwrap();
+        assert_eq!(full.probe, Some(false));
+        let choice = ImportChoice::from(full);
+        assert!(choice.update_existing);
+        assert_eq!(choice.picks, Some(vec![ImportPick { line_no: 3, email: "a@example.com".into() }]));
+    }
+
+    #[test]
+    fn 导入预检行的字段名() {
+        use freemail_core::import::{Column, Delimiter};
+        use freemail_core::service::{RowKind, RowStatus};
+        let row = PreviewRow {
+            line_no: 4,
+            email: Some("a@example.com".into()),
+            kind: Some(RowKind::Password),
+            delimiter: Some(Delimiter::FullWidthComma),
+            status: RowStatus::Rotated,
+            server_id: None,
+            server_name: Some("imap.example.com".into()),
+            account_id: Some(9),
+            first_line: None,
+            reason: Some("原因".into()),
+            note: Some("备注".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(ImportRowDto::from(row)).unwrap(),
+            serde_json::json!({
+                "lineNo": 4, "email": "a@example.com", "kind": "password", "delimiter": "fullComma",
+                "serverId": null, "serverName": "imap.example.com", "status": "rotated", "accountId": 9,
+                "firstLine": null, "reason": "原因", "note": "备注",
+            })
+        );
+        let header = HeaderInfo { line_no: 1, delimiter: Delimiter::Tab, columns: vec![Column::Note, Column::Email, Column::ClientId, Column::Ignored] };
+        assert_eq!(
+            serde_json::to_value(ImportHeaderDto::from(header)).unwrap(),
+            serde_json::json!({ "lineNo": 1, "delimiter": "tab", "columns": ["note", "email", "clientId", "ignored"] })
+        );
+        let statuses: Vec<_> = [
+            RowStatus::New, RowStatus::Changed, RowStatus::Same, RowStatus::Rotated,
+            RowStatus::Conflict, RowStatus::Duplicate, RowStatus::Invalid, RowStatus::Unmatched,
+        ]
+        .map(RowStatus::as_str)
+        .to_vec();
+        assert_eq!(statuses, ["new", "changed", "same", "rotated", "conflict", "duplicate", "invalid", "unmatched"]);
     }
 
     #[test]

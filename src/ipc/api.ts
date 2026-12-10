@@ -19,6 +19,7 @@ import type {
   GroupDto,
   ImapConfigInput,
   ImapPreset,
+  ImportChoice,
   ImportOptions,
   ImportPreview,
   ImportRunResult,
@@ -201,7 +202,7 @@ export interface Api {
 
   // ---------- 导入 ----------
   importPreview(text: string, options?: ImportOptions): Promise<ImportPreview>;
-  importRun(text: string, options?: ImportOptions): Promise<ImportRunResult>;
+  importRun(text: string, options?: ImportOptions, choice?: ImportChoice): Promise<ImportRunResult>;
 
   // ---------- 微软登录 ----------
   /** 打开系统浏览器开始登录，结果走 auth://ms-finished 事件 */

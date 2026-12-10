@@ -10,6 +10,7 @@ import { useUi } from "@/stores/ui";
 import { AccountNoteDialog } from "@/features/accounts/AccountNoteDialog";
 import { RemoveAccountsDialog } from "@/features/accounts/RemoveAccountsDialog";
 import { AddAccountDialog } from "@/features/add-account/AddAccountDialog";
+import { ImportFileDrop } from "@/features/add-account/ImportFileDrop";
 import { ProxyPoolDialog } from "@/features/proxy/ProxyPoolDialog";
 import { ProxyRouteDialog } from "@/features/proxy/ProxyRouteDialog";
 import { useApiEvents } from "@/hooks/useApiEvents";
@@ -27,6 +28,8 @@ export default function App() {
   return (
     <TooltipProvider delayDuration={500} skipDelayDuration={150}>
       <AppShell />
+      {/* 文件拖进窗口就能导入账号；也负责拦下拖放的默认行为，所以启动时就挂上 */}
+      <ImportFileDrop />
       <AddAccountDialog />
       <RemoveAccountsDialog />
       <AccountNoteDialog />

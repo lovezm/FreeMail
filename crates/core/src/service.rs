@@ -5,11 +5,18 @@ mod alias;
 mod forward;
 #[cfg(test)]
 mod forward_tests;
+#[cfg(test)]
+mod import_tests;
+mod importing;
 mod proxy;
 mod receiving;
 mod token_status;
 #[cfg(test)]
 mod token_receive_tests;
+pub use importing::{
+    DomainCount, ImportChoice, ImportInserted, ImportOptions, ImportPick, ImportPreview, PreviewRow, RowKind,
+    RowStatus, ServerCount,
+};
 pub use receiving::SeenOutcome;
 pub use token_status::TokenStatus;
 
@@ -29,7 +36,7 @@ use crate::http::{HttpClient, ReqwestClient};
 use crate::imap::check::{self, ConnTestReport};
 use crate::imap::conn::{ConnFailureKind, ImapAuth, ImapEndpoint};
 use crate::imap::presets;
-use crate::import::{self, InvalidLine, MicrosoftEntry, Parsed, PasswordEntry};
+use crate::import;
 use crate::model::{
     Account, AccountState, AccountUpdate, Group, ImapSecurity, MailServer, MailServerInput,
     NewAccount, Provider, SecretKind, clean_server_host, domain_of,
@@ -38,61 +45,8 @@ use crate::probe::{self, ChannelTester, LiveTester, ProbeOutcome, server_endpoin
 use crate::secrets::{Cipher, KeyStore};
 use crate::store::Store;
 
-/// 预览里展示的邮箱个数。
-const PREVIEW_SAMPLE: usize = 5;
 /// 浏览器登录最长等待时间。
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// 导入时的选项。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ImportOptions {
-    /// 手动指定的邮局：二段式的行全部使用它。为空则按域名自动匹配
-    pub server_id: Option<i64>,
-    /// 导入到哪个分组，为空表示不分组
-    pub group_id: Option<i64>,
-}
-
-/// 预览里"某个邮局将导入多少个账号"。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerCount {
-    /// 为空表示这是内置预设，还没有保存成邮局，导入时会自动创建
-    pub server_id: Option<i64>,
-    pub name: String,
-    pub count: usize,
-}
-
-/// 预览里"某个域名有多少个账号找不到邮局"。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DomainCount {
-    pub domain: String,
-    pub count: usize,
-}
-
-/// 导入前的预览。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportPreview {
-    pub total: usize,
-    /// 将被导入的账号数：微软账号加上匹配到邮局的密码账号
-    pub valid: usize,
-    pub microsoft: usize,
-    pub servers: Vec<ServerCount>,
-    /// 找不到邮局、不会被导入的域名
-    pub unmatched: Vec<DomainCount>,
-    pub invalid: Vec<InvalidLine>,
-    pub duplicates: usize,
-    pub existing: usize,
-    pub sample: Vec<String>,
-}
-
-/// 导入写库的结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportInserted {
-    pub added: Vec<i64>,
-    pub skipped_existing: usize,
-    pub invalid: usize,
-    /// 因为找不到邮局而没有导入的账号数
-    pub unmatched: usize,
-}
 
 /// 添加单个自定义账号时用户填写的内容。
 #[derive(Debug, Clone)]
@@ -427,221 +381,7 @@ impl Core {
         Ok(check::run_handshake(&endpoint).await)
     }
 
-    // ---------- 导入 ----------
-
-    fn parse_import(&self, text: &str) -> Result<Parsed> {
-        Ok(import::parse_with_aliases(text, &self.store.exact_aliases()?))
-    }
-
-    pub fn import_preview(&self, text: &str, options: &ImportOptions) -> Result<ImportPreview> {
-        let parsed = self.parse_import(text)?;
-        let plan = self.plan_import(&parsed, options)?;
-        if let Some(group_id) = options.group_id
-            && !self.store.list_groups()?.iter().any(|g| g.id == group_id)
-        {
-            return Err(Error::Invalid("所选的分组不存在，可能已被删除".into()));
-        }
-
-        // 按出现的先后汇总：每个邮局几个、每个未匹配的域名几个
-        let mut servers: Vec<ServerCount> = Vec::new();
-        let mut unmatched: Vec<DomainCount> = Vec::new();
-        for (_, target) in &plan.password {
-            match target {
-                Target::Saved(server) => {
-                    match servers.iter_mut().find(|s| s.server_id == Some(server.id)) {
-                        Some(entry) => entry.count += 1,
-                        None => servers.push(ServerCount {
-                            server_id: Some(server.id),
-                            name: server.name.clone(),
-                            count: 1,
-                        }),
-                    }
-                }
-                Target::Preset { host } => {
-                    match servers.iter_mut().find(|s| s.server_id.is_none() && s.name == *host) {
-                        Some(entry) => entry.count += 1,
-                        None => servers.push(ServerCount {
-                            server_id: None,
-                            name: host.clone(),
-                            count: 1,
-                        }),
-                    }
-                }
-                Target::Unmatched { domain } => match unmatched.iter_mut().find(|d| d.domain == *domain) {
-                    Some(entry) => entry.count += 1,
-                    None => unmatched.push(DomainCount {
-                        domain: domain.clone(),
-                        count: 1,
-                    }),
-                },
-            }
-        }
-
-        let matched: Vec<&str> = plan
-            .password
-            .iter()
-            .filter(|(_, target)| !matches!(target, Target::Unmatched { .. }))
-            .map(|(entry, _)| entry.email.as_str())
-            .collect();
-        Ok(ImportPreview {
-            total: parsed.total,
-            valid: plan.microsoft.len() + matched.len(),
-            microsoft: plan.microsoft.len(),
-            servers,
-            unmatched,
-            duplicates: parsed.duplicates,
-            existing: plan.existing,
-            sample: plan
-                .microsoft
-                .iter()
-                .map(|entry| entry.email.as_str())
-                .chain(matched)
-                .take(PREVIEW_SAMPLE)
-                .map(str::to_string)
-                .collect(),
-            invalid: parsed.invalid,
-        })
-    }
-
-    /// 把文本里的新账号写入数据库。已存在的邮箱跳过，不覆盖；找不到邮局的行不导入。
-    /// 新账号的状态是"未探测"，调用方随后应当对返回的编号做通道探测。
-    pub fn import_insert(&self, text: &str, options: &ImportOptions) -> Result<ImportInserted> {
-        let parsed = self.parse_import(text)?;
-        let plan = self.plan_import(&parsed, options)?;
-
-        let mut items: Vec<(NewAccount, Vec<(SecretKind, &str)>)> = Vec::new();
-        for entry in &plan.microsoft {
-            let mut secrets = vec![(SecretKind::RefreshToken, entry.refresh_token.as_str())];
-            // 密码不参与登录，只为导出时原样带回
-            if !entry.password.is_empty() {
-                secrets.push((SecretKind::Password, entry.password.as_str()));
-            }
-            items.push((
-                NewAccount::microsoft(entry.email.clone(), Some(entry.client_id.clone()))
-                    .in_group(options.group_id),
-                secrets,
-            ));
-        }
-
-        let mut unmatched = 0;
-        // 同一个内置预设在一次导入里只创建一次邮局
-        let mut created: HashMap<String, i64> = HashMap::new();
-        for (entry, target) in &plan.password {
-            let server_id = match target {
-                Target::Saved(server) => server.id,
-                Target::Preset { host } => match created.get(host) {
-                    Some(id) => *id,
-                    None => {
-                        let server = self.ensure_server(host, 993, ImapSecurity::Tls, false)?;
-                        created.insert(host.clone(), server.id);
-                        server.id
-                    }
-                },
-                Target::Unmatched { .. } => {
-                    unmatched += 1;
-                    continue;
-                }
-            };
-            // 内置预设对应的域名顺带归到这个邮局名下，以后同域名直接命中
-            if matches!(target, Target::Preset { .. })
-                && let Some(domain) = domain_of(&entry.email)
-            {
-                self.store.bind_domain_if_free(server_id, &domain)?;
-            }
-            items.push((
-                NewAccount::password(entry.email.clone(), server_id, AccountState::New)
-                    .in_group(options.group_id),
-                vec![(SecretKind::Password, entry.password.as_str())],
-            ));
-        }
-
-        Ok(ImportInserted {
-            added: self.store.insert_accounts(&items)?,
-            skipped_existing: plan.existing,
-            invalid: parsed.invalid.len(),
-            unmatched,
-        })
-    }
-
-    /// 决定每一行怎么处理：跳过已存在的，给二段式的行找邮局。
-    fn plan_import<'a>(
-        &self,
-        parsed: &'a Parsed,
-        options: &ImportOptions,
-    ) -> Result<ImportPlan<'a>> {
-        let existing: HashSet<String> = self.store.existing_emails()?;
-        let manual = match options.server_id {
-            Some(id) => Some(self.store.get_server(id).map_err(|error| match error {
-                Error::NotFound => Error::Invalid("所选的邮局不存在，可能已被删除".into()),
-                other => other,
-            })?),
-            None => None,
-        };
-
-        let mut plan = ImportPlan::default();
-        for entry in &parsed.microsoft {
-            if existing.contains(&entry.email.to_lowercase()) {
-                plan.existing += 1;
-            } else {
-                plan.microsoft.push(entry);
-            }
-        }
-
-        // 同一个域名只查一次
-        let mut by_domain: HashMap<String, Target> = HashMap::new();
-        for entry in &parsed.password {
-            if existing.contains(&entry.email.to_lowercase()) {
-                plan.existing += 1;
-                continue;
-            }
-            let target = match &manual {
-                Some(server) => Target::Saved(server.clone()),
-                None => {
-                    // 解析阶段已经确认过地址里有合法的域名
-                    let domain = domain_of(&entry.email).unwrap_or_default();
-                    match by_domain.get(&domain) {
-                        Some(target) => target.clone(),
-                        None => {
-                            let target = self.match_server(&domain)?;
-                            by_domain.insert(domain, target.clone());
-                            target
-                        }
-                    }
-                }
-            };
-            if let Target::Saved(server) = &target {
-                check_password_imap_host(&server.host)?;
-            }
-            plan.password.push((entry, target));
-        }
-        Ok(plan)
-    }
-
-    /// 按域名找邮局：先找用户保存的，再找内置预设。
-    fn match_server(&self, domain: &str) -> Result<Target> {
-        if let Some(server) = self.store.find_server_by_domain(domain)? {
-            return Ok(Target::Saved(server));
-        }
-        // 已进邮局管理清单的域名以用户当前保存的归属为准，删除或解绑后不回落到旧预设。
-        let legacy_preset = if crate::store::is_catalog_domain(domain)? { None } else { presets::known(domain) };
-        let Some(preset) = legacy_preset else {
-            return Ok(Target::Unmatched {
-                domain: domain.to_string(),
-            });
-        };
-        // 预设对应的服务器可能已经保存过，只是这个域名还没挂上去
-        Ok(
-            match self.store.find_server_by_endpoint(
-                &preset.host,
-                preset.port,
-                preset.security,
-                false,
-            )? {
-                Some(server) => Target::Saved(server),
-                None => Target::Preset { host: preset.host },
-            },
-        )
-    }
+    // ---------- 导入（解析、预检、写库在 importing.rs） ----------
 
     /// 找到连接参数相同的邮局；没有就新建一个，名称取服务器地址。
     fn ensure_server(
@@ -929,25 +669,6 @@ impl Core {
         self.probe_or_record(id).await;
         self.store.get_account(id)
     }
-}
-
-/// 二段式的一行将使用哪个邮局。
-#[derive(Debug, Clone)]
-enum Target {
-    /// 已保存的邮局
-    Saved(MailServer),
-    /// 内置预设，导入时才保存成邮局
-    Preset { host: String },
-    /// 找不到，不导入
-    Unmatched { domain: String },
-}
-
-#[derive(Default)]
-struct ImportPlan<'a> {
-    microsoft: Vec<&'a MicrosoftEntry>,
-    password: Vec<(&'a PasswordEntry, Target)>,
-    /// 库里已经存在、将被跳过的账号数
-    existing: usize,
 }
 
 /// 去掉首尾空白；空串视为没有填。

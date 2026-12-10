@@ -6,6 +6,7 @@ mod mail_clipboard;
 mod translation;
 mod receive;
 mod dto;
+mod forward;
 mod local_api;
 mod state;
 mod updates;
@@ -45,6 +46,8 @@ pub fn run() {
             receive::backfill_verifications(app.handle().clone(), state.clone());
             // 本地 API 服务：设置里开着就开始监听。端口被占用之类的问题只记在状态里，不影响启动
             local_api::start(app.handle(), state.clone());
+            // 新邮件转发：收取时核心库入队，这里的后台任务负责发
+            forward::start(app.handle(), state.clone());
             // 后台自动收取、新邮件通知和托盘
             auto_receive::start(app.handle(), state);
             Ok(())
@@ -87,6 +90,11 @@ pub fn run() {
             local_api::local_api_save,
             local_api::local_api_new_key,
             local_api::local_api_token,
+            forward::forward_rule_list,
+            forward::forward_rule_save,
+            forward::forward_rule_remove,
+            forward::forward_rule_set_enabled,
+            forward::forward_rule_test,
             commands::apple_alias_list,
             commands::apple_alias_save,
             commands::apple_alias_remove,

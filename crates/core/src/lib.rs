@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod error;
 pub mod export;
+pub mod forward;
 pub mod http;
 pub mod graph;
 mod html;

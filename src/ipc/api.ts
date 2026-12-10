@@ -11,6 +11,9 @@ import type {
   ExportCopyResult,
   ExportSaveResult,
   ExportText,
+  ForwardResult,
+  ForwardRule,
+  ForwardRuleInput,
   GroupDto,
   ImapConfigInput,
   ImapPreset,
@@ -66,6 +69,8 @@ export interface ApiEvents {
   "receive://settings": null;
   /** 点了新邮件通知。mail 是要打开的那封；通知里是好几封时为 null，只回到全部邮件 */
   "mail://open": { mail: MailRow | null };
+  /** 转发规则有增删改，或者后台发了转发、规则的最近结果变了 */
+  "forward://changed": null;
 }
 
 export interface Api {
@@ -163,6 +168,18 @@ export interface Api {
   proxyPoolReset(): Promise<number>;
   /** 经这个代理连一次微软邮箱的收信端口，看通不通 */
   proxyTest(id: number): Promise<ProxyTestReport>;
+
+  // ---------- 新邮件转发 ----------
+  forwardRuleList(): Promise<ForwardRule[]>;
+  /** 新建（id 为 null）或修改一条规则。input.target 为 null 表示保留已保存的地址 */
+  forwardRuleSave(id: number | null, input: ForwardRuleInput): Promise<ForwardRule>;
+  forwardRuleRemove(ids: number[]): Promise<number>;
+  forwardRuleSetEnabled(id: number, enabled: boolean): Promise<void>;
+  /**
+   * 用表单里（可能还没保存）的设置发一条测试消息。发送失败不算出错，看结果里的 ok。
+   * 给了 id、而且地址（留空或与已保存的相同）、格式、代理都和已保存的一样时，结果才记到规则上
+   */
+  forwardRuleTest(id: number | null, input: ForwardRuleInput): Promise<ForwardResult>;
 
   // ---------- 邮局 ----------
   serverList(): Promise<ServerDto[]>;

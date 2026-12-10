@@ -193,6 +193,66 @@ export interface ProxyTestReport {
   error: string | null;
 }
 
+// ---------- 新邮件转发 ----------
+
+/** json：通用 JSON；telegram：Telegram 机器人；wecom：企业微信群机器人；feishu：飞书群机器人 */
+export type ForwardFormat = "json" | "telegram" | "wecom" | "feishu";
+/** 规则管哪些邮箱 */
+export type ForwardScope = { kind: "all" } | { kind: "accounts"; ids: number[] } | { kind: "groups"; ids: number[] };
+/** 空的框表示不限；一个框里多个词用逗号、顿号或换行分开，命中任一即可；不同的框要同时满足 */
+export interface ForwardConditions {
+  sender: string;
+  subject: string;
+  /** 邮件头里的收件地址，以及收下这封邮件的邮箱本身 */
+  recipient: string;
+  /** 只转发认出了验证码或验证链接的 */
+  verificationOnly: boolean;
+}
+export interface ForwardRuleInput {
+  name: string;
+  enabled: boolean;
+  scope: ForwardScope;
+  conditions: ForwardConditions;
+  format: ForwardFormat;
+  /** 目标地址。编辑时 null 表示保留已保存的地址；新建时必填 */
+  target: string | null;
+  /** 经哪个代理发；null 是直连 */
+  proxyId: number | null;
+}
+/** 一次发送的结果 */
+export interface ForwardResult {
+  ok: boolean;
+  /** 对方返回的状态码；没连上时为 null */
+  http: number | null;
+  /** 失败原因，已去掉密钥；成功时为 null */
+  detail: string | null;
+  /** 是"发送测试消息"的结果 */
+  test: boolean;
+  at: number;
+  /** 实际发了几次：重试过一次是 2，没发出去（比如代理已删）是 0 */
+  attempts: number;
+}
+/** 一条规则。只有遮过的地址，没有明文 */
+export interface ForwardRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  scope: ForwardScope;
+  conditions: ForwardConditions;
+  format: ForwardFormat;
+  /** 遮住密钥部分的地址；保存的地址解不开时是一句提示 */
+  targetMasked: string;
+  /** 目标主机；地址解不开（换了本机主密钥）时为空字符串 */
+  targetHost: string;
+  proxyId: number | null;
+  last: ForwardResult | null;
+  /** 近一天里因为超过每轮上限没有转发的封数 */
+  skippedRecent: number;
+  /** 近一天里等了一小时以上还没发出去、不再发的封数 */
+  expiredRecent: number;
+  createdAt: number;
+}
+
 // ---------- 邮局 ----------
 
 export interface SmtpEndpoint {

@@ -6,6 +6,7 @@ import { api } from "@/ipc";
 import type { ApiEvents, Unlisten } from "@/ipc";
 import { openMailFromNotice, RECEIVE_SETTINGS_KEY } from "@/features/mail/useMailbox";
 import { PROXIES_KEY } from "@/features/proxy/proxy";
+import { FORWARD_KEY } from "@/features/forward/forward";
 import { showError } from "@/lib/errors";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
@@ -56,6 +57,9 @@ export function useApiEvents(): void {
         .catch((error: unknown) => showError(error));
     };
 
+    // 删邮箱、删分组时，转发规则里指定的邮箱和分组跟着去掉（数据库级联删除，后端不另发 forward://changed）。
+    // 规则列表一直有侧栏在看着、不会自己过期，这里不刷新的话，编辑页会带着已删的分组去保存
+    const refreshForward = createRefresher(queryClient, FORWARD_KEY);
     const refreshAccounts = createRefresher(queryClient, ACCOUNTS_KEY);
     subscribe("accounts://changed", () => {
       refreshAccounts();
@@ -63,11 +67,13 @@ export function useApiEvents(): void {
       void queryClient.invalidateQueries({ queryKey: ["mail-list"] });
       // 删邮箱、换分组、改代理设置都会改各代理"在用"的数字
       void queryClient.invalidateQueries({ queryKey: PROXIES_KEY });
+      refreshForward();
     });
     const refreshGroups = createRefresher(queryClient, GROUPS_KEY);
     subscribe("groups://changed", () => {
       refreshGroups();
       void queryClient.invalidateQueries({ queryKey: PROXIES_KEY });
+      refreshForward();
     });
     subscribe("servers://changed", createRefresher(queryClient, SERVERS_KEY));
     subscribe("probe://progress", (event) => useTasks.getState().handleProgress(event));
@@ -77,6 +83,8 @@ export function useApiEvents(): void {
     subscribe("receive://changed", () => void queryClient.invalidateQueries({ queryKey: ["receive-status"] }));
     subscribe("receive://settings", () => void queryClient.invalidateQueries({ queryKey: RECEIVE_SETTINGS_KEY }));
     subscribe("mail://open", ({ mail }) => openMailFromNotice(queryClient, mail));
+    // 转发规则改了，或者后台发完转发、最近结果变了
+    subscribe("forward://changed", refreshForward);
 
     return () => {
       disposed = true;

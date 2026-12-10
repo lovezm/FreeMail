@@ -1,6 +1,9 @@
 //! 面向界面层的操作入口。把存储、授权、探测这些部件组装起来，
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
+mod forward;
+#[cfg(test)]
+mod forward_tests;
 mod proxy;
 mod receiving;
 mod token_status;
@@ -151,6 +154,14 @@ pub struct Core {
     reconciled: Mutex<HashMap<i64, std::time::Instant>>,
     tester: Arc<dyn ChannelTester>,
     http: Arc<dyn HttpClient>,
+    /// 有新的转发要发时叫醒外壳的发送任务
+    forward_wake: Arc<tokio::sync::Notify>,
+    /// 后台处理完一条转发时叫醒外壳，让它通知界面刷新
+    forward_updates: Arc<tokio::sync::Notify>,
+    /// 同一时间只有一个在发转发（定时兜底和叫醒可能同时到）
+    forwarding: tokio::sync::Mutex<()>,
+    /// 发往每个聊天机器人的下一条最早什么时候能发（键是目标地址的哈希），见 `pace`
+    forward_pace: Mutex<HashMap<u64, tokio::time::Instant>>,
 }
 
 impl Core {
@@ -176,6 +187,10 @@ impl Core {
             store,
             tester,
             http,
+            forward_wake: Arc::new(tokio::sync::Notify::new()),
+            forward_updates: Arc::new(tokio::sync::Notify::new()),
+            forwarding: tokio::sync::Mutex::new(()),
+            forward_pace: Mutex::new(HashMap::new()),
         }
     }
 

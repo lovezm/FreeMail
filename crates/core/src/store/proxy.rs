@@ -154,12 +154,12 @@ impl Store {
         }
     }
 
-    /// 删除一批代理，返回实际删掉的个数。还被邮箱或分组指定着的不能删，整批都不动。
+    /// 删除一批代理，返回实际删掉的个数。还被邮箱、分组或转发规则指定着的不能删，整批都不动。
     /// 代理池分出去的不拦：那些邮箱下次联网时会重新分到别的代理。
     pub(crate) fn delete_proxies(&self, ids: &[i64]) -> Result<usize> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let (mut accounts, mut groups, mut deleted) = (0i64, 0i64, 0);
+        let (mut accounts, mut groups, mut rules, mut deleted) = (0i64, 0i64, 0i64, 0);
         for id in ids.iter().collect::<HashSet<_>>() {
             accounts += tx.query_row(
                 "SELECT count(*) FROM accounts WHERE proxy_mode = 'fixed' AND proxy_id = ?1",
@@ -171,6 +171,12 @@ impl Store {
                 [id],
                 |row| row.get::<_, i64>(0),
             )?;
+            rules += tx.query_row("SELECT count(*) FROM forward_rules WHERE proxy_id = ?1", [id], |row| row.get::<_, i64>(0))?;
+        }
+        if rules > 0 {
+            return Err(Error::Invalid(format!(
+                "还有 {accounts} 个邮箱、{groups} 个分组、{rules} 条转发规则指定了要删的代理，不能删除。请先给它们换一个代理或改成别的方式"
+            )));
         }
         if accounts + groups > 0 {
             return Err(Error::Invalid(format!(
@@ -482,6 +488,32 @@ mod tests {
         assert_eq!(store.delete_proxies(&[proxy[0], proxy[0], 999])?, 1);
         // 分到的代理被删了：下次重新分一个，不会落到直连
         assert_eq!(store.resolve_proxy(ids[0], DefaultRoute::Direct)?.as_deref(), Some(B));
+        Ok(())
+    }
+
+    #[test]
+    fn 被转发规则指定的代理删不掉() -> Result<()> {
+        use crate::forward::ForwardScope;
+        use crate::store::forward::tests::{WECOM, input};
+        let store = memory_store();
+        let ids = accounts(&store, 1);
+        let proxy = proxies(&store, &[A, B]);
+        store.set_accounts_proxy(&ids, ProxyRoute::Fixed { proxy_id: proxy[1] })?;
+        let mut rule = input("经代理转发", ForwardScope::All, Some(WECOM));
+        rule.proxy_id = Some(proxy[0]);
+        let rule_id = store.save_forward_rule(None, &rule)?;
+
+        let refused = store.delete_proxies(&[proxy[0]]).unwrap_err().to_string();
+        assert!(refused.contains("0 个邮箱、0 个分组、1 条转发规则"), "{refused}");
+        let both = store.delete_proxies(&[proxy[0], proxy[1]]).unwrap_err().to_string();
+        assert!(both.contains("1 个邮箱、0 个分组、1 条转发规则"), "{both}");
+        assert_eq!(store.list_proxies(false)?.len(), 2, "整批都不动");
+
+        // 规则改成直连以后就能删了
+        rule.proxy_id = None;
+        rule.target = None;
+        store.save_forward_rule(Some(rule_id), &rule)?;
+        assert_eq!(store.delete_proxies(&[proxy[0]])?, 1);
         Ok(())
     }
 

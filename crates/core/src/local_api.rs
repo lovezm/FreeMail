@@ -297,10 +297,7 @@ fn mail_json(row: &MailRow) -> Value {
             .map(|r| json!({ "name": r.name, "address": r.address }))
             .collect(),
     };
-    // 公元 9999 年以后的时间写不成通用的四位年份格式，当作没有可用的时间
-    let date = chrono::DateTime::from_timestamp_millis(row.received_at)
-        .filter(|at| row.received_at > 0 && chrono::Datelike::year(at) <= 9999)
-        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let date = crate::receive::rfc3339(row.received_at);
     json!({
         "id": row.id,
         "account": row.email,

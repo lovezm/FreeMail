@@ -2,6 +2,7 @@
 
 mod mail;
 mod apple_alias;
+pub(crate) mod forward;
 mod proxy;
 
 use std::collections::{HashMap, HashSet};
@@ -35,6 +36,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0014_proxies.sql")),
     Migration::Schema(include_str!("../migrations/0015_viewed_mail.sql")),
     Migration::Schema(include_str!("../migrations/0016_folder_state.sql")),
+    Migration::Schema(include_str!("../migrations/0017_forward_rules.sql")),
 ];
 
 enum Migration {

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { FolderPlus, Inbox, Plug, Plus, RotateCw, Search, SearchX, Server, X } from "lucide-react";
+import { FolderPlus, Inbox, Plug, Plus, RotateCw, Search, SearchX, Send, Server, X } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
@@ -9,6 +9,7 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
 import { api, type AccountDto, type GroupDto } from "@/ipc";
 import { LOCAL_API_KEY } from "@/features/local-api/localApi";
+import { hasFailure, useForwardRules } from "@/features/forward/forward";
 import { formatUnread, groupOf, matchesQuery, type StatusGroup } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
@@ -24,6 +25,16 @@ type Filter = "all" | StatusGroup;
 
 const ServerManager = lazy(() => import("@/features/servers/ServerManager").then((m) => ({ default: m.ServerManager })));
 const LocalApiDialog = lazy(() => import("@/features/local-api/LocalApiDialog").then((m) => ({ default: m.LocalApiDialog })));
+const ForwardRulesDialog = lazy(() => import("@/features/forward/ForwardRulesDialog").then((m) => ({ default: m.ForwardRulesDialog })));
+
+/**
+ * 顶部一排按钮按侧栏内容宽度收放：窄时收紧间距、"添加账号"只留图标，再窄（只有 Windows 和 Linux）收起"新建分组"
+ * （账号右键菜单里也能新建）。Windows 和 Linux 左边是 82 像素宽的标志，比 macOS 的红绿灯多占地方，断点各算各的，
+ * 侧栏拖到最窄（240）时按钮也不越过右边界。类名要写全，Tailwind 才认得出来。
+ */
+const HEADER = isMac
+  ? { bar: "gap-0.5 @min-[260px]/accounts:gap-1 @min-[330px]/accounts:gap-2", group: "", add: "@max-[330px]/accounts:pr-1.5", text: "hidden @min-[330px]/accounts:inline" }
+  : { bar: "gap-0.5 @min-[280px]/accounts:gap-1 @min-[356px]/accounts:gap-2", group: "@max-[256px]/accounts:hidden", add: "@max-[356px]/accounts:pr-1.5", text: "hidden @min-[356px]/accounts:inline" };
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_GROUPS: GroupDto[] = [];
@@ -38,6 +49,7 @@ export function AccountSidebar() {
   const [serverManagerOpen, setServerManagerOpen] = useState(false);
   const serverButtonRef = useRef<HTMLButtonElement>(null);
   const localApiButtonRef = useRef<HTMLButtonElement>(null);
+  const forwardButtonRef = useRef<HTMLButtonElement>(null);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -51,6 +63,9 @@ export function AccountSidebar() {
   const openAddDialog = useUi((state) => state.openAddDialog);
   const localApiOpen = useUi((state) => state.localApiOpen);
   const localApi = useQuery({ queryKey: LOCAL_API_KEY, queryFn: () => api.localApiState() }).data?.status;
+  const forwardOpen = useUi((state) => state.forwardOpen);
+  // 有规则最近一次没发成时在入口上标红点，不打开窗口也看得到
+  const forwardFailed = hasFailure(useForwardRules().data);
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
   const counts = useMemo(() => {
@@ -121,7 +136,7 @@ export function AccountSidebar() {
 
   return (
     <div className="@container/accounts flex h-full min-h-0 flex-col">
-      <PaneHeader className="gap-1 pr-2.5 @min-[286px]/accounts:gap-2" style={{ paddingLeft: isMac ? TRAFFIC_LIGHT_WIDTH : 12 }}>
+      <PaneHeader className={cn("pr-2.5", HEADER.bar)} style={{ paddingLeft: isMac ? TRAFFIC_LIGHT_WIDTH : 12 }}>
         {!isMac && (
           <div data-tauri-drag-region className="flex items-center gap-1.5">
             <Logo className="pointer-events-none" />
@@ -131,6 +146,7 @@ export function AccountSidebar() {
         <Button
           variant="ghost"
           size="icon-sm"
+          className={HEADER.group}
           aria-label={t("groups.createTitle")}
           title={t("groups.createTitle")}
           onClick={() => useUi.getState().openGroupCreate()}
@@ -166,9 +182,24 @@ export function AccountSidebar() {
           {/* 开着或者没起来时在按钮上留个记号：启动时端口被占用，不打开窗口也看得到 */}
           {(localApi?.running || localApi?.error) && <span aria-hidden className={cn("absolute right-1 top-1 size-1.5 rounded-full", localApi.running ? "bg-emerald-500" : "bg-destructive")} />}
         </Button>
-        <Button size="sm" aria-label={t("accounts.add")} title={t("accounts.add")} onClick={() => openAddDialog()}>
+        <Button
+          ref={forwardButtonRef}
+          variant="ghost"
+          size="icon-sm"
+          className="relative"
+          aria-label={t("forward.title")}
+          title={forwardFailed ? t("forward.entryFailed") : t("forward.title")}
+          data-forward-entry={forwardFailed ? "error" : "ok"}
+          aria-haspopup="dialog"
+          aria-expanded={forwardOpen}
+          onClick={() => useUi.getState().openForward()}
+        >
+          <Send />
+          {forwardFailed && <span aria-hidden className="absolute right-1 top-1 size-1.5 rounded-full bg-destructive" />}
+        </Button>
+        <Button size="sm" className={HEADER.add} aria-label={t("accounts.add")} title={t("accounts.add")} onClick={() => openAddDialog()}>
           <Plus data-icon="inline-start" />
-          <span className="hidden @min-[286px]/accounts:inline">{t("accounts.add")}</span>
+          <span className={HEADER.text}>{t("accounts.add")}</span>
         </Button>
       </PaneHeader>
 
@@ -276,6 +307,9 @@ export function AccountSidebar() {
       </Suspense>}
       {localApiOpen && <Suspense fallback={null}>
         <LocalApiDialog onClose={() => useUi.getState().closeLocalApi()} onReturnFocus={() => localApiButtonRef.current?.focus()} />
+      </Suspense>}
+      {forwardOpen && <Suspense fallback={null}>
+        <ForwardRulesDialog onClose={() => useUi.getState().closeForward()} onReturnFocus={() => forwardButtonRef.current?.focus()} />
       </Suspense>}
     </div>
   );

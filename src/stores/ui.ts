@@ -63,6 +63,8 @@ interface UiState {
   removeGroupTarget: GroupDto | null;
   /** 本地 API 服务的设置窗口；侧栏按钮和账号右键的提示都能打开它 */
   localApiOpen: boolean;
+  /** 新邮件转发规则的窗口 */
+  forwardOpen: boolean;
   /** 正在给谁设置代理 */
   proxyRoute: ProxyRouteTarget | null;
   /** 代理池窗口；收发设置和设置代理的对话框都能打开它 */
@@ -103,6 +105,8 @@ interface UiState {
   clearRemoveGroup(): void;
   openLocalApi(): void;
   closeLocalApi(): void;
+  openForward(): void;
+  closeForward(): void;
   /** 给一批邮箱或一个分组设置代理 */
   openProxyRoute(target: ProxyRouteTarget): void;
   closeProxyRoute(): void;
@@ -139,6 +143,7 @@ export const useUi = create<UiState>()(
       groupDialog: null,
       removeGroupTarget: null,
       localApiOpen: false,
+      forwardOpen: false,
       proxyRoute: null,
       proxyPoolOpen: false,
       collapsedGroups: [],
@@ -229,6 +234,8 @@ export const useUi = create<UiState>()(
       clearRemoveGroup: () => set({ removeGroupTarget: null }),
       openLocalApi: () => set({ localApiOpen: true }),
       closeLocalApi: () => set({ localApiOpen: false }),
+      openForward: () => set({ forwardOpen: true }),
+      closeForward: () => set({ forwardOpen: false }),
       openProxyRoute: (target) => {
         if (target.kind === "group") { set({ proxyRoute: { kind: "group", group: { ...target.group } } }); return; }
         if (!target.accounts.length) return;

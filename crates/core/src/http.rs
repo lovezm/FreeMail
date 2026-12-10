@@ -20,6 +20,15 @@ impl HttpResponse {
     }
 }
 
+/// `post_json` 没拿到完整应答时，请求到没到对方。说明里不带地址。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostError {
+    /// 没连上（含连接阶段超时、代理不通）：对方肯定没收到，可以放心再发一次
+    Unsent(String),
+    /// 请求可能已经到了对方：等应答超时、读应答时断开。再发可能让对方收到两条
+    Uncertain(String),
+}
+
 pub trait HttpClient: Send + Sync {
     /// 以表单形式 POST。
     fn post_form<'a>(
@@ -50,6 +59,15 @@ pub trait HttpClient: Send + Sync {
         token: &'a str,
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<HttpResponse>>;
+
+    /// 以 JSON POST 到用户给的地址（转发规则用）。不带令牌，不跟随跳转，本身不重试。
+    /// 对方的应答不是 UTF-8 时按有损方式解码，状态码照常交回：别人的服务回什么编码由不得我们，
+    /// 成败看状态码和机器人的字段就够了。正文只留前 64 KiB。
+    fn post_json<'a>(
+        &'a self,
+        url: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, std::result::Result<HttpResponse, PostError>>;
 }
 
 /// 基于 reqwest 的真实实现。
@@ -160,6 +178,48 @@ impl HttpClient for ReqwestClient {
             .await
         })
     }
+
+    fn post_json<'a>(
+        &'a self,
+        url: &'a str,
+        body: &'a serde_json::Value,
+    ) -> BoxFuture<'a, std::result::Result<HttpResponse, PostError>> {
+        Box::pin(async move {
+            let sent = crate::netroute::http_client(&self.inner).post(url).json(body).send().await;
+            let mut response = sent.map_err(|error| {
+                // 连接阶段的超时也算没连上：这时请求还没发出去
+                if error.is_connect() {
+                    PostError::Unsent(if error.is_timeout() {
+                        "连接超时，请检查网络或代理设置".into()
+                    } else {
+                        "无法连接到服务器，请检查网络或代理设置".into()
+                    })
+                } else if error.is_timeout() {
+                    PostError::Uncertain("请求已发出，对方没有及时应答".into())
+                } else {
+                    PostError::Uncertain(error.without_url().to_string())
+                }
+            })?;
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse().ok());
+            const LIMIT: usize = 64 * 1024;
+            let mut bytes = Vec::new();
+            while bytes.len() < LIMIT {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]),
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Err(PostError::Uncertain(format!("对方已应答 HTTP {status}，读取内容时连接断开")));
+                    }
+                }
+            }
+            Ok(HttpResponse { status, body: String::from_utf8_lossy(&bytes).into_owned(), retry_after })
+        })
+    }
 }
 
 async fn read(sent: reqwest::Result<reqwest::Response>) -> Result<HttpResponse> {
@@ -256,6 +316,80 @@ mod header_tests {
                 && seen[0].contains("outlook.allow-unsafe-html")
         );
         assert!(seen[1].contains(r#"IdType="ImmutableId""#));
+    }
+
+    /// 转发规则的 POST：带 JSON 类型，不带令牌和 Prefer，对方要求跳转时原样交回 3xx，不去连第二次。
+    #[tokio::test]
+    async fn post_json带json类型不带令牌也不跟随跳转() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let capture = tokio::spawn(async move {
+            let (mut conn, _) = server.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0; 1024];
+            while !data.windows(4).any(|s| s == b"\r\n\r\n") || !data.ends_with(b"}") {
+                let n = conn.read(&mut buf).await.unwrap();
+                assert!(n > 0 && data.len() < 8192);
+                data.extend_from_slice(&buf[..n]);
+            }
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            drop(conn);
+            // 跳转目标就是本机这个端口：跟随的话会再连进来一次
+            let again = tokio::time::timeout(Duration::from_millis(300), server.accept()).await;
+            (String::from_utf8(data).unwrap(), again.is_err())
+        });
+        let http = ReqwestClient::new().unwrap();
+        let body = serde_json::json!({ "text": "你好" });
+        let response = http.post_json(&format!("http://{addr}/hook?key=abc"), &body).await.unwrap();
+        assert_eq!(response.status, 302);
+        let (request, no_second) = capture.await.unwrap();
+        let head = request.to_ascii_lowercase();
+        assert!(request.starts_with("POST /hook?key=abc HTTP/1.1\r\n"), "{request}");
+        assert!(head.contains("content-type: application/json"), "{request}");
+        assert!(!head.contains("authorization:") && !head.contains("prefer:"), "{request}");
+        assert!(request.ends_with(r#"{"text":"你好"}"#), "{request}");
+        assert!(no_second, "跳转不该被跟随");
+    }
+
+    /// 应答不是 UTF-8 也照常交回状态码；连不上算没发出去；发出以后对方断开算说不准。
+    #[tokio::test]
+    async fn post_json分得清没发出去和说不准() {
+        let http = ReqwestClient::new().unwrap();
+        let body = serde_json::json!({ "text": "你好" });
+        let reply = |bytes: &'static [u8]| async move {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (mut conn, _) = server.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = conn.read(&mut buf).await.unwrap();
+                conn.write_all(bytes).await.unwrap();
+            });
+            (addr, task)
+        };
+
+        // GBK 编码的正文：不是 UTF-8，状态码照常拿到
+        let (addr, task) = reply(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\xb3\xc9\xb9\xa6").await;
+        let response = http.post_json(&format!("http://{addr}/in"), &body).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains('\u{fffd}'), "解不了的字节换成替换符：{:?}", response.body);
+
+        // 状态行发了、正文没发完就断开：请求肯定到了对方
+        let (addr, task) = reply(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial").await;
+        let error = http.post_json(&format!("http://{addr}/in"), &body).await.unwrap_err();
+        task.await.unwrap();
+        assert!(matches!(&error, PostError::Uncertain(message) if message.contains("HTTP 200")), "{error:?}");
+
+        // 端口上没有人：连不上，肯定没发出去
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let error = http.post_json(&format!("http://{addr}/in?key=secret-value"), &body).await.unwrap_err();
+        assert!(matches!(&error, PostError::Unsent(message) if !message.contains("secret-value")), "{error:?}");
     }
 }
 
@@ -378,6 +512,27 @@ pub(crate) mod fake {
                 json: Some(body.clone()),
             };
             Box::pin(async move { self.handle(call) })
+        }
+
+        /// 应答函数报 `Error::Network` 当作没连上，报别的错当作请求发出以后断了。
+        fn post_json<'a>(
+            &'a self,
+            url: &'a str,
+            body: &'a serde_json::Value,
+        ) -> BoxFuture<'a, std::result::Result<HttpResponse, PostError>> {
+            let call = Call {
+                method: "POST",
+                url: url.to_string(),
+                form: HashMap::new(),
+                bearer: None,
+                json: Some(body.clone()),
+            };
+            Box::pin(async move {
+                self.handle(call).map_err(|error| match error {
+                    Error::Network(message) => PostError::Unsent(message),
+                    other => PostError::Uncertain(other.to_string()),
+                })
+            })
         }
     }
 }

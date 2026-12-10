@@ -42,12 +42,17 @@ function parseLine(line: string, fallback: ProxyScheme): Omit<Stored, "id" | "no
 const sameProxy = (a: Omit<Stored, "id" | "note" | "inPool">, b: Omit<Stored, "id" | "note" | "inPool">) =>
   a.scheme === b.scheme && a.host === b.host && a.port === b.port && a.username === b.username && a.password === b.password;
 
+/**
+ * `rulesUsing` 给出转发规则指定的代理编号（一条规则一个，可以重复）：被指定着的代理不能删。
+ * 返回值里的 `hosts` 不是 Api 的一部分，给转发规则的模拟实现查代理用。
+ */
 export function createMockProxy(
   getAccounts: () => Owner[],
   getGroups: () => GroupDto[],
   poolByDefault: () => Promise<boolean>,
   changed: (what: "accounts" | "groups") => void,
-): Pick<Api, "proxyList" | "proxyImport" | "proxyUpdate" | "proxyRemove" | "proxyPoolReset" | "proxyTest" | "accountSetProxy" | "groupSetProxy"> {
+  rulesUsing: () => number[] = () => [],
+): Pick<Api, "proxyList" | "proxyImport" | "proxyUpdate" | "proxyRemove" | "proxyPoolReset" | "proxyTest" | "accountSetProxy" | "groupSetProxy"> & { hosts(): { id: number; host: string }[] } {
   // 地址栏带 ?proxies=1 时先放三个代理，省得每次手动添加
   const seeded = new URLSearchParams(location.search).get("proxies") === "1";
   let proxies: Stored[] = seeded ? [
@@ -69,6 +74,8 @@ export function createMockProxy(
   }
 
   return {
+    hosts: () => proxies.map(({ id, host }) => ({ id, host })),
+
     async proxyList() {
       await sleep(80);
       const byDefault = await poolByDefault();
@@ -128,6 +135,8 @@ export function createMockProxy(
       const doomed = new Set(ids);
       const accounts = getAccounts().filter((account) => account.proxy.mode === "fixed" && doomed.has(account.proxy.proxyId)).length;
       const groups = getGroups().filter((group) => group.proxy.mode === "fixed" && doomed.has(group.proxy.proxyId)).length;
+      const rules = rulesUsing().filter((id) => doomed.has(id)).length;
+      if (rules > 0) throw invalid(`还有 ${accounts} 个邮箱、${groups} 个分组、${rules} 条转发规则指定了要删的代理，不能删除。请先给它们换一个代理或改成别的方式`);
       if (accounts + groups > 0) throw invalid(`还有 ${accounts} 个邮箱、${groups} 个分组指定了要删的代理，不能删除。请先给它们换一个代理或改成别的方式`);
       const before = proxies.length;
       proxies = proxies.filter((proxy) => !doomed.has(proxy.id));

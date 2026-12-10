@@ -31,6 +31,8 @@ pub const EVENT_RECEIVE_CHANGED: &str = "receive://changed";
 pub const EVENT_RECEIVE_SETTINGS_CHANGED: &str = "receive://settings";
 /// 点了新邮件通知：回到主窗口，带着要打开的那封邮件
 pub const EVENT_MAIL_OPEN: &str = "mail://open";
+/// 转发规则有增删改，或者后台发了转发、规则的最近结果变了
+pub const EVENT_FORWARD_CHANGED: &str = "forward://changed";
 
 pub struct AppState {
     pub core: Core,

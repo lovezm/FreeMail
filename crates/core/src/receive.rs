@@ -223,6 +223,14 @@ pub(crate) fn collect_recipients(
     out
 }
 
+/// 邮件时间写成通用格式（UTC，精确到秒），本地 API 和转发规则共用。
+/// 公元 9999 年以后的时间写不成四位年份，当作没有可用的时间。
+pub(crate) fn rfc3339(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .filter(|at| ms > 0 && chrono::Datelike::year(at) <= 9999)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
 /// "显示名 <地址>"；没有显示名或显示名就是地址时只给地址，没有地址时只给显示名。
 pub(crate) fn display_address(name: &str, address: &str) -> String {
     match (name.trim(), address.trim()) {
@@ -279,7 +287,7 @@ pub(crate) struct MailLocator {
     pub source_key: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailRow {
     pub id: i64,

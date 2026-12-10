@@ -6,8 +6,11 @@ import type { AccountDto, MailContent, MailRow, MailScope, OutgoingMail, Receive
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "fresh" | "autoReceive">;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 
-/** `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。 */
-export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => [], emit: Emit = () => {}): Pick<Api,
+/**
+ * `getAliases` 给出关联到某个账号的隐藏地址；示例邮件里每三封有一封寄给其中一个。
+ * `onArrived` 收到每个邮箱这一轮新到的邮件（真实程序里是转发规则入队的那些）：第一次收取的积压不算。
+ */
+export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => string[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
   "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
@@ -165,6 +168,8 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     async function worker() {
       while (next < targets.length) {
         const a = targets[next++];
+        // 这个邮箱这一轮新到的（不含第一次收取的积压），收完交给转发规则
+        const arrived: number[] = [];
         await new Promise((r) => setTimeout(r, 420));
         if (a.state === "auth_required" || a.state === "error") {
           current.failed++;
@@ -194,7 +199,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
               ? [{ name: "Hide My Email", address: alias, kind: "to" }, { name: "", address: a.email.toLowerCase(), kind: "delivered" }]
               : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
             if (known) { rows.set(id, { ...known, recipients }); continue; }
-            if (counting.has(a.id)) freshIds.add(id);
+            if (counting.has(a.id)) { freshIds.add(id); arrived.push(id); }
             const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 } as const;
             // 来信里每六封有一封带验证码（其中一半还带验证链接），另有少数只带验证链接；真实程序里这些是后端收信时认出来的
             const verification = folders === "sent" ? null : i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
@@ -225,8 +230,9 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             recipients: [{ name: "", address: a.email.toLowerCase(), kind: "to" }], subject: code ? "你的登录验证码" : "有人回复了你", receivedAt: Date.now(), seen: false, code, link: null });
           bodies.set(id, { text: code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "这是一封自动收取时刚到的示例邮件。", html: null, complete: true, legacy: false });
           a.unread++; current.messages++;
-          if (counting.has(a.id)) freshIds.add(id);
+          if (counting.has(a.id)) { freshIds.add(id); arrived.push(id); }
         }
+        if (arrived.length) onArrived(arrived.flatMap((id) => rows.get(id) ?? []));
         // 第一次收完才开始算新邮件
         if (a.state !== "auth_required" && a.state !== "error") counting.add(a.id);
         recount(a);

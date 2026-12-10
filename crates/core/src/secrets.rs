@@ -9,6 +9,8 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, Generate, Key, KeyInit, Payload},
 };
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 use crate::error::{Error, Result};
 
@@ -134,6 +136,15 @@ impl Sealed {
 /// 持有主密钥的加解密器。
 pub struct Cipher {
     cipher: XChaCha20Poly1305,
+    /// 从主密钥派生的摘要子密钥，见 `digest`。主密钥本身不保留
+    digest_key: [u8; KEY_LEN],
+}
+
+/// 派生摘要子密钥时用的标签。改了它，库里已有的摘要就全对不上了。
+const DIGEST_LABEL: &[u8] = b"freemail:digest:1";
+
+fn keyed(key: &[u8]) -> Hmac<Sha256> {
+    Hmac::<Sha256>::new_from_slice(key).expect("HMAC 接受任意长度的密钥")
 }
 
 impl Cipher {
@@ -158,7 +169,23 @@ impl Cipher {
             )));
         }
         let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| Error::Crypto)?;
-        Ok(Self { cipher })
+        let mut mac = keyed(key);
+        mac.update(DIGEST_LABEL);
+        let digest_key = mac.finalize().into_bytes().into();
+        Ok(Self { cipher, digest_key })
+    }
+
+    /// 带密钥的摘要（HMAC-SHA256），小写十六进制。用来给要落库的明文算去重用的指纹：
+    /// 拿到数据库、拿不到本机主密钥的人，没法用枚举把指纹反推回原文（比如验证码）。
+    /// `context` 区分用途，各段之间以 `\0` 分隔。
+    pub(crate) fn digest(&self, context: &[u8], parts: &[&[u8]]) -> String {
+        let mut mac = keyed(&self.digest_key);
+        mac.update(context);
+        for part in parts {
+            mac.update(&[0]);
+            mac.update(part);
+        }
+        hex(&mac.finalize().into_bytes())
     }
 
     /// 加密。`context` 会参与校验但不被加密，用来把密文绑定到它所属的记录，
@@ -238,6 +265,19 @@ mod tests {
             .unwrap();
         let again = Cipher::load_or_create(&store).unwrap();
         assert_eq!(again.open(b"ctx", &sealed).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn 摘要随主密钥和用途变且各段边界有区分() {
+        let one = Cipher::from_key(&[1; KEY_LEN]).unwrap();
+        let same = Cipher::from_key(&[1; KEY_LEN]).unwrap();
+        let other = Cipher::from_key(&[2; KEY_LEN]).unwrap();
+        let digest = one.digest(b"ctx", &[b"ab", b"c"]);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, same.digest(b"ctx", &[b"ab", b"c"]), "同一把主密钥算出来一样");
+        assert_ne!(digest, other.digest(b"ctx", &[b"ab", b"c"]), "换了主密钥就不一样");
+        assert_ne!(digest, one.digest(b"ctx2", &[b"ab", b"c"]));
+        assert_ne!(digest, one.digest(b"ctx", &[b"a", b"bc"]));
     }
 
     #[test]

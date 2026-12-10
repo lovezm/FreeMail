@@ -106,6 +106,12 @@ export const tauriApi: Api = {
   proxyPoolReset: () => invoke("proxy_pool_reset"),
   proxyTest: (id) => invoke("proxy_test", { id }),
 
+  forwardRuleList: () => invoke("forward_rule_list"),
+  forwardRuleSave: (id, input) => invoke("forward_rule_save", { id, input }),
+  forwardRuleRemove: (ids) => invoke("forward_rule_remove", { ids }),
+  forwardRuleSetEnabled: (id, enabled) => invoke("forward_rule_set_enabled", { id, enabled }),
+  forwardRuleTest: (id, input) => invoke("forward_rule_test", { id, input }),
+
   serverList: () => invoke("server_list"),
   serverSave: (input) => invoke("server_save", { input }),
   serverRemove: (id) => invoke("server_remove", { id }),

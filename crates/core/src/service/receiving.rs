@@ -304,8 +304,10 @@ impl Core {
         mut progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
         let _guard = self.lock_mailbox(target.id).await;
+        // 转发规则要知道这一轮新到了哪些邮件：记下开始的时刻和库里最大的行号（程序中途退出时留在库里）
+        let watch = self.forward_watch(target.id);
         let proxy = self.proxy_for(target.id)?;
-        crate::netroute::with_proxy(proxy.as_deref(), async {
+        let outcome = crate::netroute::with_proxy(proxy.as_deref(), async {
             let account = self.get_account(target.id)?;
             if account.email != target.email || account.created_at != target.created_at {
                 return Err(Error::NotFound);
@@ -397,7 +399,12 @@ impl Core {
             // 第一次收完：收下来的都是积压，从这里开始算新邮件
             self.store.start_counting_fresh(account.id)
         })
-        .await
+        .await;
+        // 中途失败时已经存下的那几页同样入队：下一轮的起点会越过它们，这时不入队就漏了
+        if let Some(watch) = watch {
+            self.queue_forwards(target.id, watch);
+        }
+        outcome
     }
 
     /// 把一个文件夹的服务器清单和本地缓存对账：立即应用"删除"和"已读变化"，返回要下载的新邮件。
@@ -815,7 +822,7 @@ impl SyncHooks for Reconciler<'_> {
 
 #[cfg(test)]
 #[path = "sync_tests.rs"]
-mod sync_tests;
+pub(crate) mod sync_tests;
 
 #[cfg(test)]
 mod tests {

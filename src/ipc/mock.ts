@@ -13,6 +13,7 @@
 import { createMockReceive } from "./mockReceive";
 import { createMockLocalApi } from "./mockLocalApi";
 import { createMockProxy } from "./mockProxy";
+import { createMockForward } from "./mockForward";
 import builtins from "../../shared/mail-providers.json";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { applePrivateMailHint, isApplePrivateDomain, normalizeHiddenAddress } from "@/lib/applePrivateMail";
@@ -105,6 +106,7 @@ const listeners: { [K in keyof ApiEvents]: Set<Handler<K>> } = {
   "receive://changed": new Set(),
   "receive://settings": new Set(),
   "mail://open": new Set(),
+  "forward://changed": new Set(),
 };
 
 function emit<K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]): void {
@@ -1001,6 +1003,11 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
 
 // ---------- Api ----------
 
+// 转发规则要查代理清单，代理清单删代理前要问转发规则：两边都用函数取对方，调用时都已建好
+const forward = createMockForward(() => accounts, () => groups, () => proxyHosts(), emit);
+const { hosts: proxyHosts, ...proxyApi } = createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
+  (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null), () => forward.proxyIdsInUse());
+
 export const mockApi: Api = {
   appVersion: async () => __APP_VERSION__,
   // 浏览器不请求 GitHub，预览中的状态明确标为模拟结果。
@@ -1010,11 +1017,11 @@ export const mockApi: Api = {
     const account = accounts.find(a => a.id === id);
     if (account?.provider !== "microsoft" || !account.refreshToken) return;
     if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
-  }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort(), emit),
+  }, id => [...appleAliases].filter(([, owner]) => owner === id).map(([address]) => address).sort(), emit, (rows) => forward.arrived(rows)),
   copySensitive: async (text) => navigator.clipboard.writeText(await text),
   ...createMockLocalApi(),
-  ...createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
-    (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null)),
+  ...proxyApi,
+  ...forward.api,
   async appleAliasList() {
     return [...appleAliases].sort(([a],[b]) => a.localeCompare(b)).map(([address,accountId]) => ({ address, accountId }));
   },

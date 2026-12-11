@@ -285,13 +285,26 @@ impl Core {
     /// 这个邮箱 `FULL_SYNC_EVERY` 之内照常对过账的，这一轮只找新邮件，不同步已读和删除，
     /// 间隔很短时也省流量；超过了（或者程序刚开）照常对账。
     pub async fn receive_account_auto(&self, target: &Account, progress: impl FnMut(usize) + Send) -> Result<()> {
-        let recent = self
-            .reconciled
-            .lock()
-            .expect("lock")
-            .get(&target.id)
-            .is_some_and(|at| at.elapsed() < FULL_SYNC_EVERY);
+        let recent = self.recently_reconciled(target.id);
         self.receive_inner(target, ReceiveFolders::Incoming, ReceiveMode::Sync, recent, progress).await
+    }
+
+    /// 等验证码时收一次：和自动收取一样只收收件箱和垃圾箱，最近对过账的只找新邮件。
+    ///
+    /// 邮箱正被收取或别的远端操作占着时不排队，直接返回 `Ok(false)`：别处收下来的邮件，
+    /// 等待那边每秒查一次本机照样看得到。收了返回 `Ok(true)`。
+    pub async fn receive_account_watch(&self, target: &Account, progress: impl FnMut(usize) + Send) -> Result<bool> {
+        let Some(guard) = self.try_lock_mailbox(target.id) else {
+            return Ok(false);
+        };
+        let recent = self.recently_reconciled(target.id);
+        self.receive_locked(guard, target, ReceiveFolders::Incoming, ReceiveMode::Sync, recent, progress).await?;
+        Ok(true)
+    }
+
+    /// 这个邮箱 `FULL_SYNC_EVERY` 之内照常对过账。
+    fn recently_reconciled(&self, id: i64) -> bool {
+        self.reconciled.lock().expect("lock").get(&id).is_some_and(|at| at.elapsed() < FULL_SYNC_EVERY)
     }
 
     /// `newest_only`：只找新邮件，不对账（见 `Reconciler`）。
@@ -301,9 +314,22 @@ impl Core {
         folders: ReceiveFolders,
         mode: ReceiveMode,
         newest_only: bool,
+        progress: impl FnMut(usize) + Send,
+    ) -> Result<()> {
+        let guard = self.lock_mailbox(target.id).await;
+        self.receive_locked(guard, target, folders, mode, newest_only, progress).await
+    }
+
+    /// 已经拿到这个邮箱的锁以后真正去收；锁在收完（连同转发入队）以后放开。
+    async fn receive_locked(
+        &self,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+        target: &Account,
+        folders: ReceiveFolders,
+        mode: ReceiveMode,
+        newest_only: bool,
         mut progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
-        let _guard = self.lock_mailbox(target.id).await;
         // 转发规则要知道这一轮新到了哪些邮件：记下开始的时刻和库里最大的行号（程序中途退出时留在库里）
         let watch = self.forward_watch(target.id);
         let proxy = self.proxy_for(target.id)?;

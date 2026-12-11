@@ -15,11 +15,19 @@ export function useReceiveSettings() {
   return useQuery({ queryKey: RECEIVE_SETTINGS_KEY, queryFn: api.receiveSettings, staleTime: 60000 });
 }
 
+/**
+ * 侧栏的选择换成邮件范围。选中邮件用的键是 JSON.stringify([范围, 文件夹])，
+ * 列表、阅读窗格和等验证码打开邮件时都靠这一个函数拼出一字不差的范围。
+ */
+export function scopeOf(ids: ReadonlySet<number>, group: { id: number | null } | null): MailScope {
+  return group ? { kind: "group", groupId: group.id } : ids.size
+    ? { kind: "accounts", ids: [...ids].sort((a, b) => a - b) } : { kind: "all" };
+}
+
 export function useMailScope(): MailScope {
   const ids = useUi((s) => s.selectedIds);
   const group = useUi((s) => s.groupMailbox);
-  return useMemo(() => group ? { kind: "group", groupId: group.id } : ids.size
-    ? { kind: "accounts", ids: [...ids].sort((a, b) => a - b) } : { kind: "all" }, [ids, group]);
+  return useMemo(() => scopeOf(ids, group), [ids, group]);
 }
 /** 只看寄给某个收件地址的邮件。筛选跟着账号走：换到别的账号或多选时自然不生效。 */
 export interface RecipientFilter { accountId: number; address: string }
@@ -84,11 +92,19 @@ export function membersOf<T extends { id: number; groupId: number | null }>(acco
 
 const NO_ACCOUNTS: AccountDto[] = [];
 
+/** 正在收取：开始命令还没回来，或者后台任务还在跑。按点下的当下判断，不用渲染时的旧值 */
+function receiveBusy(qc: QueryClient): boolean {
+  return qc.isMutating({ mutationKey: ["start-receive"] }) > 0 || !!qc.getQueryData<ReceiveJob>(["receive-status"])?.running;
+}
+
 /**
  * 收取当前范围：邮件列表上的「收取邮件」按钮、R 键和命令面板共用。
  * 看的是已发送时收已发送，否则收收件箱和垃圾箱；`disabled` 在正在收取或范围里没有邮箱时为真。
+ * `receiveIncoming` 不管看的是哪个文件夹，都收收件箱和垃圾箱：验证码提示里的「收取」用，验证码只在来信里。
  */
 export function useReceiveCurrent() {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
   const accounts = useAccounts().data ?? NO_ACCOUNTS;
   const scope = useMailScope();
   const folder = useReader((s) => s.folder);
@@ -101,6 +117,12 @@ export function useReceiveCurrent() {
   return {
     scope, folder, members, folders, running, disabled,
     receive: (mode: ReceiveMode = "sync") => start({ scope, folders, mode }),
+    // 提示里的按钮可能过了好几秒才点：那时再看一次是不是正在收
+    receiveIncoming: () => {
+      if (!members.length) { toast.info(t("shortcuts.noScope")); return; }
+      if (receiveBusy(qc)) { toast.info(t("shortcuts.receiveBusy")); return; }
+      start({ scope, folders: "incoming", mode: "sync" });
+    },
   };
 }
 

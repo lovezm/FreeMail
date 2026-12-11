@@ -316,6 +316,47 @@
     "codeCopy": "复制验证码",
     "codeCopyNamed": "复制验证码 {{code}}",
     "codeCopied": "已复制验证码 {{code}}",
+    "codeCopiedBefore": "已复制过",
+    "codeCopyNamedAgain": "复制验证码 {{code}}（已复制过）",
+    "latestCode": {
+      "button": "复制最新验证码",
+      "buttonHint": "复制最新验证码（{{key}}）",
+      "none": "没有找到验证码",
+      "noneHint": "只看当前范围最新的 20 封带验证码或验证链接的邮件，可以先收取一次",
+      "from": "来自 {{address}} · {{age}}",
+      "fromAlias": "寄给 {{address}}（{{email}}）· {{age}}",
+      "stale": "这是较早的验证码，请核对",
+      "repeat": "这封之前复制过，新邮件可能还没收到",
+      "receive": "收取"
+    },
+    "watch": {
+      "menu": "等验证码",
+      "minutes": "{{count}} 分钟",
+      "hint": "每 5 秒收一次，等到新的验证码就停；一次最多 10 个邮箱",
+      "tooMany": "当前范围有 {{count}} 个邮箱，一次最多等 10 个，请先选中要等的邮箱",
+      "waiting": "正在等验证码",
+      "left": "剩 {{time}}",
+      "cancel": "取消",
+      "many": "{{count}} 个邮箱",
+      "dropped": "{{count}} 个邮箱收不了，已不再等",
+      "found": "等到验证码 {{code}}",
+      "earlier": "这封是开始等待前刚到的",
+      "copy": "复制",
+      "timeout": "没等到新的验证码",
+      "timeoutHint": "可以重新等待，或者看看验证码是不是发到了别的邮箱",
+      "clockHint": "这段时间收到 {{count}} 封验证码邮件，但邮件时间比开始等待早了 5 分钟以上，没有算进来。这台电脑的时钟可能不准",
+      "failed": "等验证码停下了",
+      "retry": "重新等待",
+      "startFailed": "没能开始等验证码"
+    },
+    "age": {
+      "unknown": "时间未知",
+      "now": "刚刚收到",
+      "seconds": "{{count}} 秒前",
+      "minutes": "{{count}} 分钟前",
+      "hours": "{{count}} 小时前",
+      "days": "{{count}} 天前"
+    },
     "verifyLink": "验证链接",
     "verifyLinkCopy": "复制验证链接",
     "owner": "所属账号",
@@ -1242,6 +1283,8 @@
       "noAccounts": "还没有邮箱",
       "running": "正在收取，等这一轮结束",
       "noScope": "当前范围里没有邮箱",
+      "watching": "正在等验证码",
+      "tooManyForWatch": "当前范围有 {{count}} 个邮箱，一次最多等 10 个",
       "sentFolder": "已发送里的邮件不用标为已读",
       "filtering": "有搜索或筛选条件时不能用，先清除筛选"
     },
@@ -1259,6 +1302,18 @@
       "readAll": {
         "title": "全部标为已读",
         "keywords": "已读 未读 清零 全部已读 mark read all"
+      },
+      "copyLatestCode": {
+        "title": "复制最新验证码",
+        "keywords": "复制当前范围最新的验证码 验证码 最新 复制 copy code otp"
+      },
+      "watchCode": {
+        "title": "等验证码",
+        "keywords": "等验证码 等待 盯 新验证码 收取 wait watch code otp"
+      },
+      "watchCancel": {
+        "title": "取消等验证码",
+        "keywords": "取消等待 停止等待 取消 停止 等验证码 cancel stop wait"
       },
       "allInboxes": {
         "title": "查看全部收件箱",
@@ -1373,11 +1428,13 @@
       "focusSearch": "搜索邮件",
       "accountSearch": "搜索侧栏里的邮箱",
       "receive": "收取当前范围的邮件",
+      "mailWatch": "等验证码",
       "mailNext": "下一封",
       "mailPrev": "上一封",
       "mailOpen": "打开选中的邮件",
       "mailToggleSeen": "标为已读或未读",
       "mailCopyCode": "复制验证码",
+      "mailCopyLatestCode": "复制当前范围最新的验证码",
       "mailDelete": "仅从本机删除（先确认）",
       "mailSelectPage": "勾选本页全部邮件",
       "mailMenu": "打开这封邮件的右键菜单",
@@ -1394,8 +1451,10 @@
     "or": "或",
     "noMail": "先按 J 或 K 选中一封邮件",
     "noCode": "这封邮件里没有认出验证码",
+    "noMailCode": "没有选中邮件，按 {{key}} 复制最新验证码",
     "noScope": "当前范围里没有邮箱",
-    "receiveBusy": "正在收取，等这一轮结束"
+    "receiveBusy": "正在收取，等这一轮结束",
+    "watchBusy": "正在等验证码，可以在列表上方取消"
   },
   "backup": {
     "title": "备份与恢复",

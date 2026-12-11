@@ -31,6 +31,7 @@ use crate::alias::Via;
 use crate::model::{Account, now_ms};
 use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted};
 use crate::secrets::{hex, unhex};
+use crate::service::watch::{WAIT_LOOKBACK_MS, WAIT_POLL, WAIT_TICK};
 use crate::service::{Core, ListState};
 use crate::{Error, Result};
 
@@ -51,13 +52,6 @@ const REFRESH_PARALLEL: usize = 16;
 pub const WAIT_LIMIT: usize = 60;
 /// 同一个邮箱同时最多这么多个请求在等新邮件。等待的请求一直占着连接，不限的话一个邮箱的令牌就能把连接名额占满。
 const WAITERS_PER_MAILBOX: usize = 4;
-/// 等新邮件又没说从什么时候算起时，只认邮件时间在请求到达前这么久以内的。
-/// 没有它的话，邮箱有积压时第一次收取下载下来的旧验证码也会被当成新的。留出几分钟是为了容忍本机时钟不准。
-const WAIT_LOOKBACK_MS: i64 = 5 * 60 * 1000;
-/// 等新邮件期间，同一个邮箱每隔这么久收取一次。
-const WAIT_POLL: Duration = Duration::from_secs(5);
-/// 等新邮件期间，每隔这么久看一眼本机有没有（别处触发的收取也可能把它收下来）。
-const WAIT_TICK: Duration = Duration::from_secs(1);
 /// 附件清单还不知道时，联网补清单最多等这么久。
 const ATTACHMENT_WAIT: Duration = Duration::from_secs(20);
 /// 补清单失败以后这么久之内不再联网补，直接给出上次的原因。

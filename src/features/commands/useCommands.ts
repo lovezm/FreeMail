@@ -1,6 +1,7 @@
 // 命令面板里的命令清单。只在面板打开时调用；状态（禁用原因、开关）随数据实时变化。
 
 import { useMemo } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
@@ -8,11 +9,13 @@ import { accountLabel } from "@/lib/account";
 import { useUi } from "@/stores/ui";
 import { searching, type MailSearch } from "@/features/mail/mailSearch";
 import { useMarkAllRead, useReader, useReceiveCurrent, useStartReceive } from "@/features/mail/useMailbox";
+import { watchBlock } from "@/features/mail/codeWatch";
+import { cancelWatch, useWatchStatus } from "@/features/mail/useCodeWatch";
 import type { ShortcutId } from "./shortcuts";
 import { triggerShortcut } from "./useShortcut";
 
 export type CommandId =
-  | "receiveCurrent" | "receiveAll" | "readAll"
+  | "receiveCurrent" | "receiveAll" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
   | "filterUnread" | "filterToday" | "filterVerification" | "filterAttachments" | "filterClear" | "focusMailSearch" | "focusAccountSearch"
   | "addAccount" | "addMicrosoft" | "importAccounts" | "createGroup"
@@ -37,6 +40,11 @@ export interface Command {
   confirm?: { text: string; button: string; detail: string };
   /** 执行完以后把焦点放到哪里 */
   focusAfter?: "mailList";
+  /**
+   * 选中后先执行再关面板，不等关闭动画。要在按键或点击的当下写剪贴板的命令用它：
+   * Linux 的 WebKitGTK 只在正在处理用户操作时允许写剪贴板
+   */
+  immediate?: boolean;
   run(): void;
 }
 
@@ -52,6 +60,8 @@ export function useCommands(): Command[] {
   const groups = useGroups().data;
   const search = useReader((s) => s.search);
   const recipient = useReader((s) => s.recipient);
+  const qc = useQueryClient();
+  const watching = useWatchStatus((s) => s !== null).data ?? false;
 
   return useMemo(() => {
     const ui = useUi.getState();
@@ -86,6 +96,20 @@ export function useCommands(): Command[] {
         detail: t("commands.scope", { scope: `${scopeName} · ${t("mail.folder." + folder)}` }) },
       run: () => markAllRead({ scope, folder }),
     });
+    // 这两条交给邮件列表上登记的快捷键处理：范围、搜索条件、收件地址都在那里
+    list.push({
+      ...item("copyLatestCode"), section: "mail", shortcut: "mailCopyLatestCode", immediate: true,
+      disabled: !members.length ? t("commands.disabled.noScope") : null,
+      run: () => { triggerShortcut("mailCopyLatestCode"); },
+    });
+    const block = watchBlock(members.length, watching);
+    list.push({
+      ...item("watchCode"), section: "mail", shortcut: "mailWatch",
+      disabled: !block ? null : block.key === "noScope" ? t("commands.disabled.noScope")
+        : block.key === "busy" ? t("commands.disabled.watching") : t("commands.disabled.tooManyForWatch", { count: block.count }),
+      run: () => { triggerShortcut("mailWatch"); },
+    });
+    if (watching) list.push({ ...item("watchCancel"), section: "mail", run: () => cancelWatch(qc) });
 
     list.push({ ...item("allInboxes"), section: "view", run: () => ui.showAllInboxes() });
     for (const [id, value] of FOLDERS) list.push({ ...item(id), section: "view", current: folder === value, run: () => reader.setFolder(value) });
@@ -111,5 +135,5 @@ export function useCommands(): Command[] {
       { ...item("showShortcuts"), section: "manage", shortcut: "help", run: () => ui.openShortcutHelp() },
     );
     return list;
-  }, [t, scope, folder, folders, members, running, start, markAllRead, accounts, groups, search, recipient]);
+  }, [t, scope, folder, folders, members, running, start, markAllRead, accounts, groups, search, recipient, qc, watching]);
 }

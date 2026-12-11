@@ -16,8 +16,8 @@ export interface Combo {
 export type ShortcutGroup = "general" | "mail" | "accounts" | "palette";
 
 export type ShortcutId =
-  | "palette" | "help" | "focusSearch" | "accountSearch" | "receive"
-  | "mailNext" | "mailPrev" | "mailOpen" | "mailToggleSeen" | "mailCopyCode" | "mailDelete" | "mailSelectPage" | "mailMenu"
+  | "palette" | "help" | "focusSearch" | "accountSearch" | "receive" | "mailWatch"
+  | "mailNext" | "mailPrev" | "mailOpen" | "mailToggleSeen" | "mailCopyCode" | "mailCopyLatestCode" | "mailDelete" | "mailSelectPage" | "mailMenu"
   | "accountMove" | "accountExtend" | "accountSelectAll" | "accountEdit" | "accountRemove" | "accountCollapse"
   | "paletteMove" | "paletteRun" | "paletteClose";
 
@@ -73,12 +73,15 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "focusSearch", group: "general", combos: [{ key: "/" }], dispatch: true },
   { id: "accountSearch", group: "general", combos: [{ key: "f", mod: true }], dispatch: true, typing: true },
   { id: "receive", group: "general", combos: [{ key: "r" }], dispatch: true },
+  { id: "mailWatch", group: "general", combos: [{ key: "r", shift: true }], dispatch: true },
 
   { id: "mailNext", group: "mail", combos: [{ key: "j" }, { key: "ArrowDown", areas: MAIL_LIST }], dispatch: true, repeat: true },
   { id: "mailPrev", group: "mail", combos: [{ key: "k" }, { key: "ArrowUp", areas: MAIL_LIST }], dispatch: true, repeat: true },
   { id: "mailOpen", group: "mail", combos: [{ key: "Enter", areas: MAIL_LIST }], dispatch: false },
   { id: "mailToggleSeen", group: "mail", combos: [{ key: "u", areas: MAIL_AREAS }], dispatch: true },
   { id: "mailCopyCode", group: "mail", combos: [{ key: "c", areas: MAIL_AREAS }], dispatch: true },
+  // 复制最新验证码作用于整个范围、不是当前这封：和 R 一样不限区域，在侧栏点了邮箱就能按
+  { id: "mailCopyLatestCode", group: "mail", combos: [{ key: "c", shift: true }], dispatch: true },
   { id: "mailDelete", group: "mail", combos: [{ key: "Delete", areas: MAIL_AREAS }, { key: "Backspace", areas: MAIL_AREAS }], dispatch: true },
   { id: "mailSelectPage", group: "mail", combos: [{ key: "a", mod: true, areas: MAIL_LIST }], dispatch: false },
   { id: "mailMenu", group: "mail", combos: [{ key: "F10", shift: true, areas: MAIL_LIST }, { key: "ContextMenu", areas: MAIL_LIST }], dispatch: false },

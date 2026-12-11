@@ -41,6 +41,33 @@ test("字母不分大小写、Shift 要对上、Alt 一律不认，符号键不�
   assert.equal(idOf(key("ArrowDown", { shiftKey: true }), false, "mailList"), null);
 });
 
+test("Shift+C 复制最新验证码、Shift+R 等验证码，和不按 Shift 的 C、R 互不冲突", () => {
+  for (const k of ["c", "C"]) {
+    assert.equal(idOf(key(k, { shiftKey: true }), false, "mailList"), "mailCopyLatestCode", "Shift+" + k);
+    assert.equal(idOf(key(k, { shiftKey: true }), true, "none"), "mailCopyLatestCode", "macOS 上 Shift+" + k);
+  }
+  assert.equal(idOf(key("c"), false, "mailList"), "mailCopyCode", "不按 Shift 的 C 仍是复制这封的验证码");
+  assert.equal(idOf(key("C"), false, "reader"), "mailCopyCode", "CapsLock 开着也是");
+  assert.equal(idOf(key("c", { shiftKey: true, metaKey: true }), true, "mailList"), null, "⇧⌘C 不触发");
+  // 作用于整个范围、不是当前这封：和 R 一样不限区域，在侧栏点了邮箱以后照样能按
+  for (const area of [...MAIL_AREAS, "sidebar", "other"]) assert.ok(allowed(key("c", { shiftKey: true }), { area }), "Shift+C 在 " + area);
+  assert.equal(idOf(key("C", { shiftKey: true }), false, "sidebar"), "mailCopyLatestCode", "侧栏里也认");
+  assert.ok(!allowed(key("c"), { area: "sidebar" }), "不按 Shift 的 C 作用于当前这封，侧栏里仍不触发");
+  assert.ok(!allowed(key("C", { shiftKey: true }), { typing: true, area: "list" }), "输入框里 Shift+C 是打大写字母");
+  assert.ok(!allowed(key("C", { shiftKey: true }), { typing: true, area: "sidebar" }), "侧栏搜索框里也是打字");
+  assert.ok(!allowed(key("C", { shiftKey: true }), { overlay: true }), "开着窗口时不触发");
+  assert.ok(!allowed(key("C", { shiftKey: true }), { repeat: true }), "按住不放不连续复制");
+  for (const k of ["r", "R"]) assert.equal(idOf(key(k, { shiftKey: true }), false), "mailWatch", "Shift+" + k);
+  assert.equal(idOf(key("r"), false), "receive", "不按 Shift 的 R 仍是收取");
+  assert.ok(allowed(key("R", { shiftKey: true }), { area: "sidebar" }), "和 R 一样不限区域");
+  assert.ok(!allowed(key("R", { shiftKey: true }), { typing: true }), "输入框里不触发");
+  assert.ok(!allowed(key("R", { shiftKey: true }), { repeat: true }));
+  assert.equal(ariaShortcut(shortcutDef("mailCopyLatestCode"), true), "Shift+C");
+  assert.equal(comboText(shortcutDef("mailCopyLatestCode").combos[0], true), "⇧C");
+  assert.equal(comboText(shortcutDef("mailCopyLatestCode").combos[0], false), "Shift+C");
+  assert.equal(comboText(shortcutDef("mailWatch").combos[0], false), "Shift+R");
+});
+
 test("组字、开着窗口、输入框里、按住重复、区域不对时都不交给分发器", () => {
   assert.ok(allowed(key("j")));
   assert.ok(!allowed(key("j"), { composing: true }));
@@ -134,7 +161,7 @@ test("每个快捷键和命令的文案都写了", () => {
     assert.ok(zh.shortcuts.items[def.id], "缺少快捷键说明：" + def.id);
     assert.ok(zh.shortcuts.groups[def.group], "缺少分组名：" + def.group);
   }
-  const commands = ["receiveCurrent", "receiveAll", "readAll", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
+  const commands = ["receiveCurrent", "receiveAll", "readAll", "copyLatestCode", "watchCode", "watchCancel", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
     "filterUnread", "filterToday", "filterVerification", "filterAttachments", "filterClear", "focusMailSearch", "focusAccountSearch",
     "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
   for (const id of commands) {
@@ -143,7 +170,10 @@ test("每个快捷键和命令的文案都写了", () => {
   }
   assert.deepEqual(Object.keys(zh.commands.items).sort(), [...commands].sort(), "文案里有多余或缺少的命令");
   for (const k of ["mail", "view", "manage", "commands", "accounts", "groups", "aliases"]) assert.ok(zh.commands.sections[k], k);
-  for (const k of ["noMail", "noCode", "noScope", "receiveBusy", "title", "description", "or"]) assert.ok(zh.shortcuts[k], k);
+  for (const k of ["noMail", "noCode", "noMailCode", "noScope", "receiveBusy", "watchBusy", "title", "description", "or"]) assert.ok(zh.shortcuts[k], k);
+  assert.ok(zh.shortcuts.noMailCode.includes("{{key}}"), "按平台填入按键");
+  assert.notEqual(zh.shortcuts.noMail, zh.shortcuts.noMailCode, "U 键和 Delete 键的提示不变");
+  assert.ok(zh.commands.disabled.watching && zh.commands.disabled.tooManyForWatch.includes("{{count}}"));
   assert.ok(zh.mail.deleteModes.local.confirmCurrent && zh.mail.deleteModes.purge.confirmCurrent);
   assert.ok(zh.reading.shortcutHint.includes("{{palette}}"));
   // 说明窗口点名的「输入框里也能用的」就是表里标了 typing 的那两个
@@ -171,6 +201,8 @@ test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对�
     [zh.shortcuts.items.receive, ["receiveCurrent"]], [zh.shortcuts.items.help, ["showShortcuts"]], [zh.shortcuts.items.focusSearch, ["focusMailSearch"]],
     [zh.shortcuts.items.accountSearch, ["focusAccountSearch"]],
     [zh.mail.search.attachments, ["filterAttachments"]], ["附件", ["filterAttachments"]],
+    ["最新验证码", ["copyLatestCode"]], [zh.mail.latestCode.button, ["copyLatestCode"]], [zh.shortcuts.items.mailCopyLatestCode, ["copyLatestCode"]],
+    ["等验证码", ["watchCode"]], [zh.mail.watch.menu, ["watchCode"]], ["otp", ["copyLatestCode", "watchCode"]], ["取消等待", ["watchCancel"]],
   ];
   for (const [q, ids] of cases) {
     const ids2 = found(q);

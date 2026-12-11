@@ -16,6 +16,7 @@ import { createMockProxy } from "./mockProxy";
 import { createMockForward } from "./mockForward";
 import { createMockBackup } from "./mockBackup";
 import { createMockAttachments } from "./mockAttachments";
+import { createMockWatch } from "./mockWatch";
 import { aliasLoginHint, createMockAliases } from "./mockAliases";
 import { MAX_LINES, SEPARATOR, parseImportText, tooManyLines, type ParsedImport, type ParsedMicrosoft, type ParsedPassword } from "./importParse";
 import builtins from "../../shared/mail-providers.json";
@@ -115,6 +116,7 @@ const listeners: { [K in keyof ApiEvents]: Set<Handler<K>> } = {
   "forward://changed": new Set(),
   "backup://progress": new Set(),
   "attachment://progress": new Set(),
+  "mail://watch": new Set(),
 };
 
 function emit<K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]): void {
@@ -1070,11 +1072,14 @@ const forward = createMockForward(() => accounts, () => groups, () => proxyHosts
 const { hosts: proxyHosts, ...proxyApi } = createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
   (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null), () => forward.proxyIdsInUse());
 
-const { mailRows, attachmentStore, ...receiveApi } = createMockReceive(() => accounts, id => {
+const { mailRows, attachmentStore, deliverCode, ...receiveApi } = createMockReceive(() => accounts, id => {
   const account = accounts.find(a => a.id === id);
   if (account?.provider !== "microsoft" || !account.refreshToken) return;
   if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
 }, aliasBook.aliasesOf, emit, (rows) => forward.arrived(rows));
+
+// 等验证码：示例验证码邮件按 mockWatchControl 的设置到达
+const watchApi = createMockWatch({ accounts: () => accounts, deliver: deliverCode, rows: () => mailRows(), emit });
 
 // 附件：清单来自示例邮件，"保存"只记在内存里的虚拟文件夹
 const attachmentApi = createMockAttachments(emit, attachmentStore);
@@ -1093,6 +1098,7 @@ export const mockApi: Api = {
   openAppReleases: async () => { window.open("https://github.com/lovezm/FreeMail/releases", "_blank", "noopener,noreferrer"); },
   ...receiveApi,
   ...attachmentApi,
+  ...watchApi,
   copySensitive: async (text) => navigator.clipboard.writeText(await text),
   ...localApi,
   ...proxyApi,

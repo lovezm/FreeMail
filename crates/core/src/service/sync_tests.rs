@@ -578,6 +578,29 @@ async fn 自动收取最近对过账的邮箱只找新邮件() -> crate::Result<
 }
 
 #[tokio::test]
+async fn 等验证码的收取遇到邮箱正忙时不排队直接跳过() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    // 邮箱正被一次手动收取占着：不排队等它，这一拍直接跳过
+    let busy = f.core.lock_mailbox(f.account.id).await;
+    let before = f.http.calls().len();
+    let mut saved = 0;
+    assert!(!f.core.receive_account_watch(&f.account, |n| saved += n).await?);
+    assert_eq!((f.http.calls().len(), saved), (before, 0), "一次请求都没发");
+    drop(busy);
+
+    // 放开以后照常收（本机还没有缓存，走整页带正文的路径）
+    assert!(f.core.receive_account_watch(&f.account, |n| saved += n).await?);
+    assert_eq!((saved, f.cache().len()), (1, 1));
+    // 刚对过账：和自动收取一样只找新邮件
+    f.server.lock().unwrap().inbox.insert("m2".into(), false);
+    let before = f.http.calls().len();
+    assert!(f.core.receive_account_watch(&f.account, |n| saved += n).await?);
+    assert_eq!(f.listing_kinds(before), (0, 1));
+    assert_eq!((saved, f.cache().len()), (2, 2));
+    Ok(())
+}
+
+#[tokio::test]
 async fn 最新一页全是新邮件时改回照常对账() -> crate::Result<()> {
     let f = Fixture::new(&[("m00", false)]);
     f.receive_auto().await?;

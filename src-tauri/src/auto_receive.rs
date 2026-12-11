@@ -29,6 +29,8 @@ const SLACK_MS: i64 = 10 * 60 * 1000;
 const NOTICE_MAILS: usize = 3;
 /// 记住最近多少条通知各自对应哪封邮件；更早的通知点了只回到主窗口。
 const NOTICES_KEPT: usize = 64;
+/// 记住最近提醒过的多少封邮件，免得同一封提醒两次。
+const TOLD_KEPT: usize = 64;
 /// 通知里一段文字最多多少个字。系统本来也会截断，这里只是不把超长的主题整个交出去。
 const NOTICE_TEXT: usize = 80;
 
@@ -42,6 +44,9 @@ pub struct AutoReceive {
     /// 托盘里点了「收取全部邮箱」：下一轮不看时间也不看开关，收全部邮箱
     forced: AtomicBool,
     notices: Mutex<Notices>,
+    /// 最近已经提醒过的邮件编号。等验证码和自动收取可能同时收下同一封验证码邮件：
+    /// 谁先提醒谁记下，另一边就不再提它
+    told: Mutex<VecDeque<i64>>,
 }
 
 /// 发出去的通知。点通知时系统只告诉我们是哪一条，要打开哪封邮件得自己记着。
@@ -66,6 +71,42 @@ impl AutoReceive {
     fn mail_of(&self, notice: i32) -> Option<serde_json::Value> {
         let notices = self.notices.lock().unwrap_or_else(|e| e.into_inner());
         notices.sent.iter().find(|(id, _)| *id == notice).and_then(|(_, mail)| mail.clone())
+    }
+
+    /// 记下这封已经提醒过；之前就提醒过的返回假。
+    fn tell(&self, id: i64) -> bool {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        if told.contains(&id) {
+            return false;
+        }
+        remember_told(&mut told, id);
+        true
+    }
+
+    /// 编号大于 `before` 的里面提醒过几封：自动收取据此多取几封，剔掉以后才列得满。
+    fn told_after(&self, before: i64) -> usize {
+        self.told.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|id| **id > before).count()
+    }
+
+    /// 从一轮的新邮件里剔掉已经提醒过的，总数跟着减；最多留 `NOTICE_MAILS` 封，留下的记为提醒过。
+    /// 提醒过的那封排在多取的几封以外时剔不掉，只算进"还有几封"里，不会再单独提它。
+    fn untold(&self, mut page: MailPage) -> MailPage {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        let fetched = page.items.len();
+        page.items.retain(|row| !told.contains(&row.id));
+        page.total = page.total.saturating_sub(fetched - page.items.len());
+        page.items.truncate(NOTICE_MAILS);
+        for row in &page.items {
+            remember_told(&mut told, row.id);
+        }
+        page
+    }
+}
+
+fn remember_told(told: &mut VecDeque<i64>, id: i64) {
+    told.push_back(id);
+    while told.len() > TOLD_KEPT {
+        told.pop_front();
     }
 }
 
@@ -188,18 +229,63 @@ async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSetting
 }
 
 fn notify(app: &AppHandle, state: &AppState, before: i64, since: i64, show_code: bool) {
-    let page = match state.core.new_mail(before, since, NOTICE_MAILS) {
+    // 等验证码那边已经提醒过的要剔掉：多取几封，剔掉以后才列得满
+    let extra = state.auto.told_after(before);
+    let page = match state.core.new_mail(before, since, NOTICE_MAILS + extra) {
         Ok(page) => page,
         Err(error) => {
             eprintln!("自动收取查新邮件时出错：{error}");
             return;
         }
     };
+    let page = state.auto.untold(page);
     let Some(notice) = Notice::compose(&page, show_code) else { return };
+    show_notice(app, state, notice);
+}
+
+/// 发一条通知，记下它对应哪封邮件（点通知时打开）。
+fn show_notice(app: &AppHandle, state: &AppState, notice: Notice) {
     let id = state.auto.remember(notice.mail);
     if let Err(error) = app.notification().builder().id(id).title(notice.title).body(notice.body).show() {
         eprintln!("发新邮件通知时出错：{error}");
     }
+}
+
+/// 等验证码等到的那一封：主窗口不在眼前（藏在托盘、最小化、被别的窗口挡住）时发一条通知。
+/// 和自动收取的通知遵循同样的设置：新邮件通知关着就不发，关掉了显示验证码时正文里没有验证码。
+/// 自动收取这一轮可能也收下了它：已经在那边的通知里提过就不再发；反过来这里记下以后，那边也不再提。
+/// 窗口在眼前时界面上已经弹了提示，同样算提醒过。
+pub(crate) fn notify_mail(app: &AppHandle, state: &AppState, row: &MailRow) {
+    if !state.auto.tell(row.id) {
+        return;
+    }
+    let settings = match state.core.receive_settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("读取收发设置时出错：{error}");
+            return;
+        }
+    };
+    if let Some(notice) = single_notice(main_window_in_front(app), &settings, row) {
+        show_notice(app, state, notice);
+    }
+}
+
+/// 一封邮件的通知；窗口在眼前或者关了新邮件通知时不发。
+fn single_notice(in_front: bool, settings: &ReceiveSettings, row: &MailRow) -> Option<Notice> {
+    if in_front || !settings.notify_new_mail {
+        return None;
+    }
+    Notice::compose(&MailPage { total: 1, items: vec![row.clone()] }, settings.notify_show_code)
+}
+
+/// 主窗口看得见、没最小化、正拿着焦点。哪一项判断不了（比如 Wayland 下）都当作不在眼前，照常通知。
+fn main_window_in_front(app: &AppHandle) -> bool {
+    app.get_webview_window(MAIN_WINDOW).is_some_and(|window| {
+        window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(true)
+            && window.is_focused().unwrap_or(false)
+    })
 }
 
 /// 一条新邮件通知的文字。
@@ -424,6 +510,50 @@ mod tests {
         // 正好列得完时不写还有几封
         let two = MailPage { total: 2, items: vec![row(2, "a@example.test", "甲", None), row(1, "b@example.test", "乙", None)] };
         assert_eq!(text(&two, true).unwrap().1, "a@example.test：甲\nb@example.test：乙");
+    }
+
+    #[test]
+    fn 等到的验证码在窗口在眼前或关了通知时不发通知() {
+        let settings = ReceiveSettings::default();
+        assert!(settings.notify_new_mail && settings.notify_show_code, "缺省开着通知、显示验证码");
+        let mail = row(9, "Example 账号 <no-reply@example.test>", "登录验证码", Some("482913"));
+        assert!(single_notice(true, &settings, &mail).is_none(), "窗口在眼前时不打扰");
+        let notice = single_notice(false, &settings, &mail).unwrap();
+        assert_eq!((notice.title.as_str(), notice.mail.unwrap()["id"].as_i64()), ("Example 账号", Some(9)));
+        assert!(notice.body.contains("验证码 482913"));
+        let hidden = ReceiveSettings { notify_show_code: false, ..settings.clone() };
+        assert!(!single_notice(false, &hidden, &mail).unwrap().body.contains("482913"), "关掉显示验证码时正文里没有");
+        let off = ReceiveSettings { notify_new_mail: false, ..settings };
+        assert!(single_notice(false, &off, &mail).is_none(), "关了新邮件通知就不发");
+    }
+
+    #[test]
+    fn 等验证码和自动收取同一封邮件只提醒一次() {
+        let ids = |page: &MailPage| page.items.iter().map(|row| row.id).collect::<Vec<_>>();
+        let auto = AutoReceive::default();
+        // 等验证码先等到了 9：自动收取这一轮的通知里不再提它
+        assert!(auto.tell(9));
+        assert!(!auto.tell(9), "已经提醒过的不再发");
+        assert_eq!((auto.told_after(8), auto.told_after(9)), (1, 0), "编号不大于收取前的不会出现在这一轮里");
+        let code = row(9, "Example 账号 <no-reply@example.test>", "登录验证码", Some("482913"));
+        let page = auto.untold(MailPage { total: 2, items: vec![row(10, "a@example.test", "甲", None), code.clone()] });
+        assert_eq!((page.total, ids(&page)), (1, vec![10]));
+        assert_eq!(text(&page, true).unwrap().2, Some(10), "只剩一封时照常是单封的通知");
+        // 这一轮只有它一封：不发通知
+        assert!(text(&auto.untold(MailPage { total: 1, items: vec![code] }), true).is_none());
+        // 反过来：自动收取先在通知里列出了 10，等验证码随后等到它时不再发
+        assert!(!auto.tell(10));
+        // 多取的那一封补上，列满三封；列不下的不算提醒过
+        let many = [14, 13, 9, 12, 11].map(|id| row(id, "a@example.test", "新邮件", None));
+        let page = auto.untold(MailPage { total: 6, items: many.to_vec() });
+        assert_eq!((page.total, ids(&page)), (5, vec![14, 13, 12]));
+        assert_eq!(text(&page, true).unwrap().1.lines().last(), Some("还有 2 封"));
+        assert!(!auto.tell(12) && auto.tell(11), "列出来的算提醒过，没列出来的不算");
+        // 只记最近的一批
+        for id in 100..100 + TOLD_KEPT as i64 {
+            auto.tell(id);
+        }
+        assert!(auto.tell(9), "太早的不再记着");
     }
 
     #[test]

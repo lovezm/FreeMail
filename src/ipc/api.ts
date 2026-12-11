@@ -64,6 +64,8 @@ import type {
   ServerSaveResult,
   TokenStatus,
   UpdateCheckResult,
+  WatchEvent,
+  WatchStatus,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -90,6 +92,8 @@ export interface ApiEvents {
   "backup://progress": BackupProgress;
   /** 保存附件的进度，按 jobId 分发 */
   "attachment://progress": AttachmentProgress;
+  /** 等验证码的进度和结果 */
+  "mail://watch": WatchEvent;
 }
 
 export interface Api {
@@ -158,6 +162,17 @@ export interface Api {
   /** 点开了这些邮箱：到现在为止收下来的都不再算新邮件 */
   accountMarkViewed(ids: number[]): Promise<void>;
   mailDeleteLocal(id: number): Promise<void>;
+
+  // ---------- 等验证码 ----------
+  /**
+   * 盯着 1 到 10 个邮箱等一封新的验证码，等 60、180 或 300 秒。skip 是这次运行里复制过验证码的邮件，开始前查到它们不算等到。
+   * 立即返回状态，进度和结果走 mail://watch 事件；已经在等时报 busy
+   */
+  mailWatchStart(ids: number[], seconds: number, recipient: string | null, skip: number[]): Promise<WatchStatus>;
+  /** 取消；编号对不上（已经结束）时什么也不做 */
+  mailWatchCancel(id: string): Promise<void>;
+  /** 正在等的那一次；界面刷新后用它恢复等待条 */
+  mailWatchStatus(): Promise<WatchStatus | null>;
   mailPurge(id: number): Promise<void>;
   mailBody(id: number): Promise<string>;
 

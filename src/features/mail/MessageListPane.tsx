@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardCopy, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Timer, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
 import { currentMailId, emptyMailSelection, keyboardTargets, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection, seenToggle, stepCursor } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
@@ -23,11 +24,14 @@ import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
 import { MailSearchBar } from "./MailSearchBar";
 import { toMailQuery } from "./mailSearch";
-import { copyMailCode, RowVerification } from "./MailVerification";
+import { copyLatestCode, copyMailCode, RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
 import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent, useStartReceive } from "./useMailbox";
+import { CodeWatchStrip } from "./CodeWatchStrip";
+import { WATCH_SECONDS, watchBlock, type WatchBlock } from "./codeWatch";
+import { rememberedSeconds, useStartWatch, useWatchStatus } from "./useCodeWatch";
 import { useShortcut } from "@/features/commands/useShortcut";
-import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
+import { ariaShortcut, comboText, shortcutDef } from "@/features/commands/shortcuts";
 import { isMac } from "@/lib/platform";
 
 const NO_MAIL: MailRow[] = [];
@@ -35,7 +39,18 @@ const PAGE_SIZE = 50;
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
 /** 邮件列表容器上写明可以用的键，读屏能读出来 */
-const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
+const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailCopyLatestCode", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
+/** 复制最新验证码的按键，按平台写，例如 ⇧C 或 Shift+C */
+const LATEST_KEY = comboText(shortcutDef("mailCopyLatestCode").combos[0], isMac);
+const WATCH_KEY_TEXT = comboText(shortcutDef("mailWatch").combos[0], isMac);
+const WATCH_ARIA = ariaShortcut(shortcutDef("mailWatch"), isMac);
+
+/** 不能开始等验证码的原因，写给人看的 */
+function watchBlockText(t: TFunction, block: WatchBlock): string {
+  if (block.key === "noScope") return t("shortcuts.noScope");
+  if (block.key === "busy") return t("shortcuts.watchBusy");
+  return t("mail.watch.tooMany", { count: block.count });
+}
 
 /** 标题按当前范围切换，但任务指示始终跟踪全局的后台任务。 */
 export function MessageListPane() {
@@ -78,6 +93,21 @@ export function MessageListPane() {
     if (receiver.running) { toast.info(t("shortcuts.receiveBusy")); return; }
     if (!receiver.disabled) receiver.receive();
   });
+  // 复制当前范围最新的验证码：Shift+C、工具条按钮、命令面板共用
+  const copyLatest = () => copyLatestCode({ scope, folder, recipient, query, aliases: aliases ?? [], onReceive: receiver.receiveIncoming });
+  useShortcut("mailCopyLatestCode", () => {
+    if (!members.length) { toast.info(t("shortcuts.noScope")); return; }
+    void copyLatest();
+  });
+  // 等验证码：收取下拉菜单、Shift+R、命令面板共用。全局收取进行中照样可以开始
+  const watching = useWatchStatus((s) => s !== null).data ?? false;
+  const block = watchBlock(members.length, watching);
+  const startWatch = useStartWatch();
+  const lastSeconds = rememberedSeconds();
+  useShortcut("mailWatch", () => {
+    if (block) { toast.info(watchBlockText(t, block)); return; }
+    startWatch(members.map((a) => a.id), rememberedSeconds(), recipient);
+  });
   const qc = useQueryClient();
   const completedId = job && !job.running ? job.id : null;
   // 大批次未结束时，已落盘的分页也可先读。不在每封邮件写入时反复查询数据库。
@@ -109,23 +139,35 @@ export function MessageListPane() {
       <span className="flex min-w-0 items-center gap-1.5 truncate text-[11.5px] text-muted-foreground">
         {single ? <><StatusDot kind={statusOf(single)} />{t("status." + statusOf(single))}</> : t("list.accountCount", { count: members.length })}
       </span>
-      {/* 主按钮是增量：只下载新邮件。全量重新收取收在旁边的小菜单里。 */}
+      {/* 主按钮是增量：只下载新邮件。全量重新收取和等验证码收在旁边的小菜单里。 */}
       <div className="flex shrink-0 items-center">
+        <Button size="icon-sm" variant="ghost" className="mr-1" data-copy-latest-code disabled={!members.length}
+          aria-label={t("mail.latestCode.button")} title={t("mail.latestCode.buttonHint", { key: LATEST_KEY })}
+          aria-keyshortcuts={ariaShortcut(shortcutDef("mailCopyLatestCode"), isMac)} onClick={() => void copyLatest()}><ClipboardCopy /></Button>
         <Button size="sm" variant="outline" className="rounded-r-none" disabled={receiveDisabled} aria-keyshortcuts="R"
           title={`${t(folder === "sent" ? "mail.fetchSent" : "mail.fetch." + scope.kind)}：${t("mail.fetchSyncHint")}`}
           onClick={() => receiver.receive("sync")}>{receiver.running ? <LoaderCircle className="animate-spin" /> : <Download />}
           {t(job?.running ? "mail.running" : folder === "sent" ? "mail.fetchSent" : "mail.fetchShort")}</Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button size="sm" variant="outline" className="-ml-px rounded-l-none px-1.5" disabled={receiveDisabled}
+            <Button size="sm" variant="outline" className="-ml-px rounded-l-none px-1.5" disabled={!members.length} data-receive-more
               aria-label={t("mail.fetchMore")} title={t("mail.fetchMore")}><ChevronDown /></Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-64">
-            <DropdownMenuItem className="items-start" onSelect={() => receiver.receive("full")}>
+            <DropdownMenuItem className="items-start" disabled={receiveDisabled} onSelect={() => receiver.receive("full")}>
               <RefreshCcw className="mt-0.5" />
               <span className="grid gap-0.5"><span>{t("mail.fetchFull")}</span>
                 <span className="text-[11px] leading-snug text-muted-foreground">{t("mail.fetchFullHint")}</span></span>
             </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>{t("mail.watch.menu")}</DropdownMenuLabel>
+            <p data-watch-note className="px-1.5 pb-1 text-[11px] leading-snug text-muted-foreground">{block ? watchBlockText(t, block) : t("mail.watch.hint")}</p>
+            {WATCH_SECONDS.map((seconds) => <DropdownMenuItem key={seconds} data-watch-seconds={seconds} disabled={!!block}
+              aria-keyshortcuts={seconds === lastSeconds ? WATCH_ARIA : undefined}
+              onSelect={() => startWatch(members.map((a) => a.id), seconds, recipient)}>
+              <Timer />{t("mail.watch.minutes", { count: seconds / 60 })}
+              {seconds === lastSeconds && <><Check aria-hidden className="text-primary" /><DropdownMenuShortcut>{WATCH_KEY_TEXT}</DropdownMenuShortcut></>}
+            </DropdownMenuItem>)}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -145,6 +187,7 @@ export function MessageListPane() {
     </label>}
     <MailSearchBar />
     {job && <JobStrip key={job.id} job={job} />}
+    <CodeWatchStrip />
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
     <MailList key={JSON.stringify([scope, folder, recipient, query, jumps])} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => useUi.getState().closeReceiveSettings()} onReturnFocus={() => settingsButton.current?.focus()} />}
@@ -315,9 +358,10 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   useShortcut("mailCopyCode", () => {
     const id = currentId();
     const row = id === null ? undefined : items.find(item => item.id === id);
-    if (!row) { noMail(); return; }
+    // 没有当前邮件时多半是想要最新的验证码：告诉他按哪个键
+    if (!row) { toast.info(t("shortcuts.noMailCode", { key: LATEST_KEY })); return; }
     if (!row.code) { toast.info(t("shortcuts.noCode")); return; }
-    void copyMailCode(row.code);
+    void copyMailCode(row.code, row.id);
   });
   useShortcut("mailDelete", () => {
     const id = currentId();

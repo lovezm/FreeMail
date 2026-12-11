@@ -13,6 +13,7 @@ use freemail_core::backup::{
     BackupControl, BackupEstimate, BackupPhase, BackupProgress, FILE_EXTENSION, Zeroizing, check_password,
     default_file_name,
 };
+use freemail_core::service::watch::Halt;
 use freemail_core::service::{BackupInspect, BackupOptions};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
@@ -82,6 +83,12 @@ impl BackupState {
             std::thread::sleep(RECEIVE_POLL);
         }
         true
+    }
+
+    /// 测试里直接设恢复标记，不用真去恢复。
+    #[cfg(test)]
+    pub(crate) fn force_restoring(&self, on: bool) {
+        self.restoring.store(on, Ordering::SeqCst);
     }
 
     fn claim(&self) -> CommandResult<JobGuard<'_>> {
@@ -273,11 +280,15 @@ pub async fn backup_restore(
     let path = state.backup.picked(&id)?;
     let job = state.backup.claim()?;
     state.backup.restoring.store(true, Ordering::SeqCst);
+    // 先设恢复标记再叫停等验证码：那边是在同一把锁里查标记、登记的，两边不会错过对方
+    crate::watch::halt(state.inner(), Halt::Restoring);
     crate::local_api::stop(state.inner()).await;
-    if crate::receive::is_running(&state) {
+    // 手动、自动收取占着任务位；等验证码发出的收取另有登记
+    let receiving = |state: &AppState| crate::receive::is_running(state) || crate::watch::is_fetching(state);
+    if receiving(&state) {
         let _ = app.emit(EVENT_BACKUP_PROGRESS, BackupProgress { phase: BackupPhase::Drain, done: 0, total: 0 });
         let deadline = Instant::now() + RECEIVE_DRAIN;
-        while crate::receive::is_running(&state) && Instant::now() < deadline {
+        while receiving(&state) && Instant::now() < deadline {
             if job.cancel.load(Ordering::SeqCst) {
                 let cancelled = freemail_core::Error::Cancelled.into();
                 return Err(restore_failed(&app, state.inner(), job, cancelled).await);

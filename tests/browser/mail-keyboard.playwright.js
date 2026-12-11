@@ -2,6 +2,9 @@
 // 覆盖：R 收取当前邮箱；J、K、方向键在邮件列表里移动，回车打开，焦点不在列表时从正在读的那封接着走，到页尾停住；
 // U 标为已读或未读（勾了多封时一起变；焦点在阅读窗格里时作用于正在读的那封，标回未读后不会又被自动标成已读；
 // 勾了别的邮件、焦点停在列表容器上时作用于勾选的那几封，这是 macOS 上点复选框以后的情形）；C 复制验证码、没有验证码时的提示；
+// Shift+C 复制当前范围最新的验证码（按 C 复制过的同样算复制过、提示之前复制过；只看当前文件夹、已发送改查来信、尊重搜索条件；
+// 较早的验证码提醒核对并给收取按钮、点了收一轮来信（看着已发送时也收收件箱和垃圾箱）；没找到时说明只看最新 20 封带验证码或验证链接的邮件、给收取按钮；
+// 复制过的标签变淡；没有选中邮件时按 C 提示按 Shift+C；在侧栏点了邮箱以后直接按也行；命令面板、工具条按钮；搜索框里不触发）；
 // Delete 和 Backspace 仅本地删除（先确认、默认焦点在取消、确认框开着时再按不重复弹、取消后焦点回到这一行、删完焦点落到原位置的下一封、
 // 勾了两封时列两封；删完以后列表没刷新出来、焦点去了搜索框，刷新好了也不抢回来）；焦点在侧栏的按钮上按 Delete 不删邮件；
 // 在搜索框和侧栏搜索框里打字不触发、组字时不触发、右键菜单和窗口开着时不触发；/ 聚焦邮件搜索框；? 打开快捷键说明；
@@ -130,6 +133,162 @@ async (p) => {
   await p.keyboard.press("c");
   await toast("这封邮件里没有认出验证码");
   results.code = withCode.code;
+
+  at("Shift+C 复制最新验证码");
+  // 预期值按同样的条件直接查：当前范围、当前文件夹（已发送改查来信）、叠加验证码筛选的最新 20 封里第一封有验证码的
+  const noQuery = { text: "", addresses: [], unread: false, since: null, verification: true, attachments: false };
+  const latestIn = async (folder, text = "") => (await call("mailList", { kind: "accounts", ids: [owner.id] }, folder, 0, 20, null, { ...noQuery, text })).items.find(r => r.code);
+  const copiedCount = () => p.evaluate(() => window.__copied.length);
+  const lastCopied = () => p.evaluate(() => window.__copied.at(-1));
+  const codeToast = text => p.locator("[data-sonner-toast]").filter({ has: p.locator("[data-code-toast]") }).filter({ hasText: text }).first();
+  // 记下每次开始收取的参数：提示里的「收取」收的是哪些文件夹
+  await p.evaluate(async () => {
+    const { api } = await import("/src/ipc/index.ts");
+    window.__starts = [];
+    const start = api.receiveStart;
+    api.receiveStart = (...args) => { window.__starts.push(args); return start(...args); };
+  });
+  const lastStart = () => p.evaluate(() => window.__starts.at(-1) ?? null);
+  // 鼠标停在提示上时提示不会消失，叠起来的几条还会盖住文件夹按钮。点了提示里的按钮、那条提示随即收起时，
+  // 提示区收不到"鼠标离开"，也会一直停着：先在剩下的提示上划过一下再挪开，等提示都收起
+  const settleToasts = async () => {
+    const left = p.locator("[data-sonner-toast]").first();
+    if (await left.count()) await left.hover({ force: true }).catch(() => {});
+    await p.mouse.move(700, 500);
+    await until(async () => await p.locator("[data-sonner-toast]").count() === 0, "提示都收起");
+  };
+  // 点提示里的「收取」，等这一轮收完，交回开始收取的参数
+  const receiveFromToast = async (toastLocator, what) => {
+    const from = await jobId();
+    const starts = await p.evaluate(() => window.__starts.length);
+    await toastLocator.getByRole("button", { name: "收取", exact: true }).click();
+    const job = await until(async () => { const s = await call("receiveStatus"); return s && s.id !== from && !s.running ? s : null; }, what);
+    assert(await p.evaluate(() => window.__starts.length) === starts + 1, what + "：只开始了一次收取");
+    return { job, args: await lastStart() };
+  };
+  const latestAll = await latestIn("all");
+  assert(latestAll && latestAll.id === withCode.id, "第一页最新的验证码就是刚才按 C 复制的那封");
+  let copies = await copiedCount();
+  await toBody();
+  await p.keyboard.press("Shift+C");
+  await until(async () => await copiedCount() === copies + 1, "Shift+C 写了剪贴板");
+  assert(await lastCopied() === latestAll.code, "复制到最新的验证码");
+  // 按 C 复制过的也记着：提示同一封、给收取按钮
+  const repeatToast = codeToast("这封之前复制过，新邮件可能还没收到");
+  await repeatToast.waitFor();
+  const repeatText = await repeatToast.innerText();
+  assert(repeatText.includes("已复制验证码 " + latestAll.code) && repeatText.includes("来自 " + owner.email + " · "), "提示里写验证码和来自哪个邮箱：" + repeatText);
+  assert(!repeatText.includes("这是较早的验证码"), "复制过的只提醒复制过");
+  assert(await repeatToast.getByRole("button", { name: "收取", exact: true }).count() === 1, "复制过的给收取按钮");
+  assert(await rowOf(latestAll.id).locator("button[data-mail-code]").getAttribute("data-copied") === "true", "按 C 复制过的标签已经变淡");
+
+  // 垃圾箱里：没有选中邮件时按 C 告诉人按哪个键；Shift+C 只看当前文件夹
+  await p.getByRole("group", { name: "邮件文件夹" }).getByRole("button", { name: "垃圾箱", exact: true }).click();
+  await p.locator("button[data-mail-id]").first().waitFor();
+  const onMac = await p.evaluate(() => /Mac OS X|Macintosh/.test(navigator.userAgent));
+  await toBody();
+  await p.keyboard.press("c");
+  await toast("没有选中邮件，按 " + (onMac ? "⇧C" : "Shift+C") + " 复制最新验证码");
+  const latestJunk = await latestIn("junk");
+  assert(latestJunk && latestJunk.id !== latestAll.id, "垃圾箱里另有一封验证码邮件");
+  const junkChip = rowOf(latestJunk.id).locator("button[data-mail-code]");
+  assert(await junkChip.getAttribute("data-copied") === null && await junkChip.getAttribute("title") === "复制验证码", "还没复制过");
+  copies = await copiedCount();
+  await p.keyboard.press("Shift+C");
+  await until(async () => await copiedCount() === copies + 1 && await lastCopied() === latestJunk.code, "复制垃圾箱里最新的验证码");
+  const staleToast = codeToast("这是较早的验证码，请核对");
+  await staleToast.waitFor();
+  assert((await staleToast.innerText()).includes("已复制验证码 " + latestJunk.code), "示例邮件都是几小时前的，提醒核对");
+  assert(/小时前|天前/.test(await staleToast.innerText()), "写收到多久了");
+  await until(async () => await junkChip.getAttribute("data-copied") === "true", "复制过的标签变淡");
+  assert(await junkChip.getAttribute("title") === "已复制过", "悬停提示写已复制过");
+  assert(await junkChip.getAttribute("aria-label") === "复制验证码 " + latestJunk.code + "（已复制过）", "读屏也说已复制过");
+  copies = await copiedCount();
+  await p.keyboard.press("Shift+C");
+  await until(async () => await copiedCount() === copies + 1, "再按一次照样复制");
+  const again = codeToast("这封之前复制过");
+  await again.waitFor();
+  assert(await p.locator("[data-sonner-toast]").filter({ has: p.locator("[data-code-toast]") }).count() === 1, "连按时替换上一条提示，不叠加");
+  // 提示里的收取按钮：收当前范围的来信
+  const fromToast = await receiveFromToast(again, "提示里点收取以后收完一轮");
+  assert(fromToast.job.total === 1, "收的是当前范围：" + fromToast.job.total);
+  assert(JSON.stringify(fromToast.args) === JSON.stringify([{ kind: "accounts", ids: [owner.id] }, "incoming", "sync"]), "增量收来信：" + JSON.stringify(fromToast.args));
+
+  // 搜索结果里没有验证码：提示最近没有，剪贴板不动
+  await p.getByRole("group", { name: "邮件文件夹" }).getByRole("button", { name: "全部邮件", exact: true }).click();
+  const searchInput = p.getByRole("searchbox", { name: "搜索邮件" });
+  await searchInput.fill("周报");
+  await searchInput.press("Enter");
+  await until(async () => (await pageIds()).length > 0 && (await p.locator("li[data-mail-row] button[data-mail-code]").count()) === 0, "搜出来的都是周报");
+  assert(!(await latestIn("all", "周报")), "周报里没有验证码");
+  copies = await copiedCount();
+  await toBody();
+  await p.keyboard.press("Shift+C");
+  await toast("没有找到验证码");
+  const noneToast = p.locator("[data-sonner-toast]").filter({ hasText: "没有找到验证码" }).first();
+  assert((await noneToast.innerText()).includes("只看当前范围最新的 20 封带验证码或验证链接的邮件"), "说明只看最新 20 封带验证码或验证链接的邮件：" + await noneToast.innerText());
+  assert(await noneToast.getByRole("button", { name: "收取", exact: true }).count() === 1, "没找到时给收取按钮");
+  await p.waitForTimeout(300);
+  assert(await copiedCount() === copies, "没有验证码时不写剪贴板");
+  await searchInput.focus();
+  await p.keyboard.press("Escape");
+  await until(async () => await searchInput.inputValue() === "", "清除搜索");
+
+  // 已发送里不识别验证码：改查来信；提示里的收取也收来信，不像 R 那样只收已发送
+  await settleToasts();
+  await p.getByRole("group", { name: "邮件文件夹" }).getByRole("button", { name: "已发送", exact: true }).click();
+  await toBody();
+  copies = await copiedCount();
+  await p.keyboard.press("Shift+C");
+  await until(async () => await copiedCount() === copies + 1 && await lastCopied() === latestAll.code, "已发送里照样复制来信里最新的验证码");
+  const sentToast = codeToast("这封之前复制过");
+  await sentToast.waitFor();
+  const fromSent = await receiveFromToast(sentToast, "已发送里点提示的收取以后收完一轮");
+  assert(fromSent.args[1] === "incoming", "已发送里点提示的收取，收的是收件箱和垃圾箱：" + JSON.stringify(fromSent.args));
+  await settleToasts();
+  await p.getByRole("group", { name: "邮件文件夹" }).getByRole("button", { name: "全部邮件", exact: true }).click();
+  await p.locator("button[data-mail-id]").first().waitFor();
+
+  // 在侧栏点了邮箱以后不挪焦点，直接按 Shift+C
+  await p.locator('[data-account-id="' + owner.id + '"]').click();
+  assert(await p.evaluate(() => document.activeElement?.closest("[data-shortcut-area]")?.getAttribute("data-shortcut-area")) === "sidebar", "焦点在侧栏");
+  copies = await copiedCount();
+  await p.keyboard.press("Shift+C");
+  await until(async () => await copiedCount() === copies + 1 && await lastCopied() === latestAll.code, "侧栏里按 Shift+C 照样复制");
+
+  // 命令面板：选中后当下就复制，面板关掉
+  copies = await copiedCount();
+  await toBody();
+  await p.keyboard.press("ControlOrMeta+k");
+  const latestPalette = p.locator("[data-command-palette]");
+  await latestPalette.waitFor();
+  await latestPalette.getByRole("combobox").fill("最新验证码");
+  await until(async () => await latestPalette.locator('[data-command="copyLatestCode"]').count() > 0, "面板里找到复制最新验证码");
+  assert(await latestPalette.locator('[data-command="copyLatestCode"]').getAttribute("aria-keyshortcuts") === "Shift+C", "面板里写明快捷键");
+  await p.keyboard.press("Enter");
+  await latestPalette.waitFor({ state: "detached" });
+  await until(async () => await copiedCount() === copies + 1 && await lastCopied() === latestAll.code, "从命令面板复制");
+
+  // 工具条按钮
+  const latestButton = p.locator("[data-copy-latest-code]");
+  assert(await latestButton.getAttribute("aria-label") === "复制最新验证码", "按钮有名字");
+  assert(await latestButton.getAttribute("title") === "复制最新验证码（" + (onMac ? "⇧C" : "Shift+C") + "）", "悬停提示按平台写按键");
+  assert(await latestButton.getAttribute("aria-keyshortcuts") === "Shift+C");
+  copies = await copiedCount();
+  await latestButton.click();
+  await until(async () => await copiedCount() === copies + 1 && await lastCopied() === latestAll.code, "点工具条按钮复制");
+
+  // 搜索框里按 Shift+C 是打大写字母
+  copies = await copiedCount();
+  await searchInput.click();
+  await p.keyboard.press("Shift+C");
+  assert(await searchInput.inputValue() === "C", "字母打进搜索框：" + await searchInput.inputValue());
+  await p.waitForTimeout(300);
+  assert(await copiedCount() === copies, "搜索框里不复制");
+  await p.keyboard.press("Escape");
+  await until(async () => await searchInput.inputValue() === "", "清空搜索框");
+  assert((await p.locator("[data-mail-list]").getAttribute("aria-keyshortcuts")).split(" ").includes("Shift+C"), "列表上写明 Shift+C");
+  results.latestCode = latestAll.code;
 
   at("阅读窗格里按 U");
   // 打开一封本来就是已读的邮件，焦点放到阅读窗格的按钮上：U 作用于正在读的那封，标回未读以后不会又被自动标成已读

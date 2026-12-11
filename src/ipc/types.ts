@@ -679,6 +679,34 @@ export interface MailRow {
 }
 export interface InlineMailImage { cid: string; dataUrl: string }
 
+// ---------- 等验证码 ----------
+
+/** 收不了、已经不再等的一个邮箱 */
+export interface WatchFailure { accountId: number; email: string; message: string }
+/** 正在等的那一次 */
+export interface WatchStatus {
+  id: string;
+  /** 盯着的邮箱 */
+  ids: number[];
+  /** 只等寄给这个地址的 */
+  recipient: string | null;
+  /** 一共等多少秒 */
+  seconds: number;
+  /** 还剩多少秒 */
+  left: number;
+  dropped: WatchFailure[];
+}
+/**
+ * mail://watch 事件：进行中每秒一次；结束时一次。found 的 copied 表示后台已经复制好（只有 macOS 会），
+ * earlier 表示这封是开始等待前就收下来的；timeout 的 skipped 是符合条件、但邮件时间太早没算进来的封数
+ */
+export type WatchEvent =
+  | ({ state: "running" } & WatchStatus)
+  | { id: string; state: "found"; mail: MailRow; code: string; copied: boolean; earlier: boolean }
+  | { id: string; state: "timeout"; skipped: number }
+  | { id: string; state: "cancelled" }
+  | { id: string; state: "failed"; reason: string; errors: WatchFailure[] };
+
 // ---------- 附件 ----------
 
 /** file 普通文件；message 被转发的整封邮件（存成 .eml）；link 云端链接附件，不能下载 */

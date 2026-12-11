@@ -7,6 +7,8 @@ import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailConten
 
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "fresh" | "autoReceive">;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
+/** 给一个邮箱收下一封未读验证码邮件；邮箱不在了返回 null */
+export type DeliverCode = (ownerId: number, opts?: { receivedAt?: number; recipient?: string | null }) => MailRow | null;
 
 /** 整域登记的别名在示例邮件里轮流寄给这几个地址 */
 const DOMAIN_LOCALS = ["shop", "bank", "news"];
@@ -77,10 +79,11 @@ function demoAttachments(slot: number): DemoAttachments {
 /**
  * `getAliases` 给出别名簿里归某个账号的别名；示例邮件里每三封有一封寄给其中一个（整个域名轮流寄给 shop@、bank@、news@）。
  * `onArrived` 收到每个邮箱这一轮新到的邮件（真实程序里是转发规则入队的那些）：第一次收取的积压不算。
- * 返回值里另有 `mailRows`：模拟收下来的全部邮件，别名簿的自动发现按它现算。
+ * 返回值里另有 `mailRows`：模拟收下来的全部邮件，别名簿的自动发现按它现算；
+ * `deliverCode`：给一个邮箱收下一封刚到的未读验证码邮件（等验证码的模拟用它），收件人默认是邮箱本身。
  */
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => MailAlias[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore } {
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore; deliverCode: DeliverCode } {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
@@ -143,6 +146,22 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   }
   return {
     mailRows: () => [...rows.values()],
+    // 和自动收取每一轮来的那封一样：未读、算进未读数和新邮件、交给转发规则
+    deliverCode: (ownerId, opts = {}) => {
+      const a = getAccounts().find((owner) => owner.id === ownerId);
+      if (!a) return null;
+      const id = a.id * 1000 + 500 + ++arrivals;
+      const code = String(100000 + (id * 7919) % 900000);
+      const row: MailRow = { id, accountId: a.id, email: a.email, folder: "INBOX", kind: "inbox", sender: "Example 账号 <no-reply@example.invalid>",
+        recipients: [{ name: "", address: (opts.recipient ?? a.email).toLowerCase(), kind: "to" }], subject: "你的登录验证码",
+        receivedAt: opts.receivedAt ?? Date.now(), seen: false, code, link: null, attachmentCount: 0 };
+      rows.set(id, row);
+      bodies.set(id, { text: `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。`, html: null, complete: true, legacy: false });
+      a.unread++;
+      if (counting.has(a.id)) { freshIds.add(id); onArrived([row]); }
+      recount(a);
+      return row;
+    },
     attachmentStore: {
       items: (id) => {
         const row = rows.get(id);

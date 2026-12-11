@@ -58,11 +58,10 @@ fn sensitive_text(text: &str) -> Result<&str, AppError> {
     Ok(text)
 }
 
-/// 复制访问密钥、令牌这类敏感的短文本。只在 macOS 上由原生代码写：
-/// 那里的网页视图要求在点击的当下写剪贴板，等过后端的计算结果就写不进去了。
-#[tauri::command]
-pub fn copy_sensitive_text(text: String) -> Result<(), AppError> {
-    let text = sensitive_text(&text)?;
+/// 把敏感的短文本写进系统剪贴板（带敏感标记、只留在本机）。只在 macOS 上由原生代码写，别的平台返回 `clipboard_unavailable`。
+/// 等验证码等到以后也从后台调它：用户主动开始的等待，等到的就是要复制的那一个。
+pub(crate) fn write_sensitive(text: &str) -> Result<(), AppError> {
+    let text = sensitive_text(text)?;
     #[cfg(target_os = "macos")]
     {
         if write_concealed(&objc2_app_kit::NSPasteboard::generalPasteboard(), text) {
@@ -79,6 +78,13 @@ pub fn copy_sensitive_text(text: String) -> Result<(), AppError> {
             "当前平台使用网页视图复制",
         ))
     }
+}
+
+/// 复制访问密钥、令牌这类敏感的短文本。只在 macOS 上由原生代码写：
+/// 那里的网页视图要求在点击的当下写剪贴板，等过后端的计算结果就写不进去了。
+#[tauri::command]
+pub fn copy_sensitive_text(text: String) -> Result<(), AppError> {
+    write_sensitive(&text)
 }
 
 #[cfg(target_os = "macos")]

@@ -14,6 +14,7 @@
     "test:import": "node --test tests/import-parse.test.mjs",
     "test:backup": "node --test tests/backup.test.mjs",
     "test:attachments": "node --test tests/attachments.test.mjs",
+    "test:latest-code": "node --test tests/latest-code.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

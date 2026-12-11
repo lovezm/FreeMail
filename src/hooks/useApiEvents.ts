@@ -5,6 +5,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "@/ipc";
 import type { ApiEvents, Unlisten } from "@/ipc";
 import { openMailFromNotice, RECEIVE_SETTINGS_KEY } from "@/features/mail/useMailbox";
+import { handleWatchEvent } from "@/features/mail/useCodeWatch";
 import { PROXIES_KEY } from "@/features/proxy/proxy";
 import { FORWARD_KEY } from "@/features/forward/forward";
 import { ALIASES_KEY, FOUND_KEY } from "@/features/aliases/useAliases";
@@ -86,6 +87,8 @@ export function useApiEvents(): void {
     subscribe("receive://changed", () => void queryClient.invalidateQueries({ queryKey: ["receive-status"] }));
     subscribe("receive://settings", () => void queryClient.invalidateQueries({ queryKey: RECEIVE_SETTINGS_KEY }));
     subscribe("mail://open", ({ mail }) => openMailFromNotice(queryClient, mail));
+    // 等验证码：每秒的进度，和等到、超时、取消、失败。界面刷新后的等待条靠 WATCH_KEY 的查询在挂载时取一次
+    subscribe("mail://watch", (event) => handleWatchEvent(queryClient, event));
     // 转发规则改了，或者后台发完转发、最近结果变了
     subscribe("forward://changed", refreshForward);
 

@@ -28,7 +28,9 @@ use freemail_core::imap::conn::{self, ImapAuth, ImapEndpoint, ImapSession};
 use freemail_core::model::{Account, ImapSecurity, MailServerInput, domain_of};
 use freemail_core::receive::{FolderKind, FolderView, MailRow, MailScope, ReceiveFolders, ReceiveMode};
 use freemail_core::secrets::MemoryKeyStore;
+use freemail_core::service::watch::{WatchOutcome, WatchPlan, WatchSource, watch_code};
 use freemail_core::service::{Core, ImportOptions};
+use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
 
 /// 要连接的服务器和登录密码。
@@ -592,6 +594,69 @@ async fn 自动收取最近对过账时只找新邮件() {
     other.deliver("a4").await;
     assert_eq!(local.auto().await, 1);
     assert_eq!(local.mails().len(), 3);
+}
+
+/// 等验证码时的收取和查本机都交给真的核心库。
+struct CoreSource(std::sync::Arc<Local>);
+
+impl WatchSource for CoreSource {
+    fn last_mail_id(&self) -> freemail_core::Result<i64> {
+        self.0.core.last_mail_id()
+    }
+
+    fn search(
+        &self,
+        scope: &MailScope,
+        filter: &freemail_core::receive::MailFilter<'_>,
+        limit: usize,
+    ) -> freemail_core::Result<freemail_core::receive::MailPage> {
+        self.0.core.mail_search(scope, FolderView::All, filter, 0, limit)
+    }
+
+    fn fetch(&self, account: Account) -> BoxFuture<'static, freemail_core::Result<bool>> {
+        let local = self.0.clone();
+        async move { local.core.receive_account_watch(&account, |_| {}).await }.boxed()
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 等验证码时几秒后投递的验证码能等到() {
+    use std::time::Duration;
+    let user = fresh_user("watch");
+    let server = Server::dovecot();
+    let mut other = Other::login(&server, &user).await;
+    other.deliver("w1").await;
+    let local = std::sync::Arc::new(Local::new("watch", &server, &user).await);
+    // 先像自动收取那样对一次账：之后每 5 秒只找新邮件
+    assert_eq!(local.auto().await, 1);
+
+    let plan = WatchPlan {
+        targets: vec![local.account.clone()],
+        recipient: None,
+        skip: vec![],
+        deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+    };
+    // 3 秒后另一条连接投递一封 UTF-8 正文的验证码邮件；不指定内部日期，邮件时间就是现在
+    let to = user.clone();
+    let deliver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let raw = format!(
+            "From: no-reply@example.invalid\r\nTo: {to}\r\nSubject: Your login code\r\n\
+             Message-ID: <watch-code@example.invalid>\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
+             你的验证码是 482913，10 分钟内有效。\r\n"
+        );
+        other.deliver_raw(raw.as_bytes()).await;
+    });
+    let (_stop, halted) = tokio::sync::watch::channel(None);
+    let started = std::time::Instant::now();
+    let outcome = watch_code(&plan, &CoreSource(local.clone()), halted, freemail_core::model::now_ms, |_| {}).await;
+    deliver.await.unwrap();
+    let waited = started.elapsed();
+    let WatchOutcome::Found { mail, earlier } = outcome else { panic!("应该等到验证码：{outcome:?}") };
+    assert_eq!((mail.code.as_deref(), earlier), (Some("482913"), false));
+    assert!(waited >= Duration::from_secs(3) && waited < Duration::from_secs(15), "等了 {waited:?}");
 }
 
 /// 简单的 quoted-printable 编码：可见 ASCII 原样，其余写成 =XX，回车换行保留，每行不超过 72 个字符。

@@ -37,6 +37,8 @@ pub const EVENT_FORWARD_CHANGED: &str = "forward://changed";
 pub const EVENT_BACKUP_PROGRESS: &str = "backup://progress";
 /// 保存附件的进度
 pub const EVENT_ATTACHMENT_PROGRESS: &str = "attachment://progress";
+/// 等验证码的进度和结果：每秒一次进行中，结束时一次等到、超时、取消或失败
+pub const EVENT_MAIL_WATCH: &str = "mail://watch";
 
 pub struct AppState {
     pub core: Core,
@@ -49,6 +51,8 @@ pub struct AppState {
     pub(crate) backup: crate::backup::BackupState,
     /// 正在保存的附件和保存结果（"在访达中显示"按编号找路径）
     pub(crate) attachments: crate::attachments::AttachmentJobs,
+    /// 等验证码：正在等的那一次和叫它停下的开关
+    pub(crate) code_watch: crate::watch::WatchState,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
@@ -65,6 +69,7 @@ impl AppState {
             auto: Default::default(),
             backup: Default::default(),
             attachments: Default::default(),
+            code_watch: Default::default(),
             probing: Mutex::new(HashSet::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),

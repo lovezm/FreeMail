@@ -78,6 +78,12 @@ async fn get_optional<T: DeserializeOwned>(
                 }
                 tokio::time::sleep(Duration::from_secs(delay)).await;
             }
+            // 服务器那边的暂时故障，或者限流重试用完了：算网络错误，调用方可以过一会儿再试
+            status if status >= 500 || status == 429 => {
+                return Err(Error::Network(format!(
+                    "微软服务暂时不可用（HTTP {status}），请稍后重新收信"
+                )));
+            }
             status => {
                 return Err(Error::Protocol(format!(
                     "Graph 收信请求失败（HTTP {status}）"
@@ -1095,7 +1101,24 @@ mod tests {
             |_| panic!("不应保存"),
         )
         .await;
-        assert!(matches!(result, Err(Error::Protocol(_))));
+        // 服务器的暂时故障算网络错误：等验证码、自动收取过一会儿会再试
+        assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 收信遇到服务器暂时故障或限流用完算网络错误() {
+        for (status, calls) in [(500, 1), (502, 1), (504, 1), (503, 4), (429, 4)] {
+            let http = FakeHttp::new(move |_| json(status, ""));
+            let error = fetch(&http, "t", ReceiveFolders::Sent, |_| Ok(())).await.unwrap_err();
+            assert!(matches!(&error, Error::Network(m) if m.contains(&status.to_string())), "{status}：{error:?}");
+            assert_eq!(http.calls().len(), calls, "{status}");
+        }
+        // 别的失败重试也没用，照旧算协议错误
+        for status in [400, 404, 409] {
+            let http = FakeHttp::new(move |_| json(status, ""));
+            let error = fetch(&http, "t", ReceiveFolders::Sent, |_| Ok(())).await.unwrap_err();
+            assert!(matches!(error, Error::Protocol(_)), "{status}：{error:?}");
+        }
     }
 
     #[tokio::test]

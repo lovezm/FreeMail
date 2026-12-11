@@ -12,6 +12,7 @@ mod forward;
 mod local_api;
 mod state;
 mod updates;
+mod watch;
 
 use freemail_core::model::AccountState;
 use tauri::Manager;
@@ -103,6 +104,9 @@ pub fn run() {
             attachments::mail_inline_images,
             receive::mail_translate_local,
             receive::mail_send,
+            watch::mail_watch_start,
+            watch::mail_watch_cancel,
+            watch::mail_watch_status,
             local_api::local_api_state,
             local_api::local_api_save,
             local_api::local_api_new_key,

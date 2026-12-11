@@ -19,6 +19,7 @@ mod receiving;
 mod token_status;
 #[cfg(test)]
 mod token_receive_tests;
+pub mod watch;
 pub use importing::{
     DomainCount, ImportChoice, ImportInserted, ImportOptions, ImportPick, ImportPreview, PreviewRow, RowKind,
     RowStatus, ServerCount,

@@ -152,6 +152,8 @@ export default function PaletteDialog() {
       const { command } = option;
       if (command.disabled) return;
       if (command.confirm) { setConfirming(command); return; }
+      // 要在按键或点击的当下写剪贴板的命令：先执行再关面板，不等关闭动画
+      if (command.immediate) { command.run(); close(); return; }
       execute(command);
       return;
     }

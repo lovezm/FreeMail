@@ -30,6 +30,9 @@ pub struct TokenManager {
     cache: Mutex<HashMap<(i64, Resource), Cached>>,
     /// 每个账号一把锁：同一账号的两次刷新不能并发，否则会互相覆盖轮换后的刷新令牌
     locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// 最近一次换令牌确认刷新令牌本身失效（Grant）的时刻（毫秒时间戳）。换令牌成功、forget 时去掉。
+    /// 收取据此判断授权错误是不是凭据失效（见 `revoked_since`）
+    revoked: Mutex<HashMap<i64, i64>>,
 }
 
 impl TokenManager {
@@ -39,6 +42,7 @@ impl TokenManager {
             http,
             cache: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            revoked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -79,17 +83,21 @@ impl TokenManager {
         if !verify && let Some(token) = self.cached(account_id, resource) {
             return Ok(token);
         }
-        let (account, refresh_token) = self.store.refresh_input(account_id).map_err(internal)?;
-        let refresh_token = refresh_token
-            .ok_or_else(|| {
-                TokenFailure::new(TokenFailureKind::Grant, "这个账号没有保存刷新令牌，需要重新授权")
-            })?;
-        let tokens = self.refresh_any(&account, refresh_token, resource, verify).await?;
+        let tokens = match self.exchange(account_id, resource, verify).await {
+            Ok(tokens) => tokens,
+            Err(failure) => {
+                if failure.kind == TokenFailureKind::Grant {
+                    self.mark_revoked(account_id, &lock);
+                }
+                return Err(failure);
+            }
+        };
         // forget 与发布缓存以相同顺序持锁；旧刷新不能重新填入刚失效的缓存。
         let locks = self.locks.lock().unwrap();
         if !locks.get(&account_id).is_some_and(|current|Arc::ptr_eq(current,&lock)) {
             return Err(TokenFailure::new(TokenFailureKind::Other,"账号授权已变更，请重新操作"));
         }
+        self.revoked.lock().unwrap().remove(&account_id);
         self.cache.lock().unwrap().insert(
             (account_id, resource),
             Cached {
@@ -99,6 +107,32 @@ impl TokenManager {
             },
         );
         Ok(tokens.access_token)
+    }
+
+    /// 读出刷新令牌并与微软兑换。没存刷新令牌和刷新令牌被拒一样算 Grant。
+    async fn exchange(
+        &self, account_id: i64, resource: Resource, verify: bool,
+    ) -> Result<TokenSet, TokenFailure> {
+        let (account, refresh_token) = self.store.refresh_input(account_id).map_err(internal)?;
+        let refresh_token = refresh_token
+            .ok_or_else(|| {
+                TokenFailure::new(TokenFailureKind::Grant, "这个账号没有保存刷新令牌，需要重新授权")
+            })?;
+        self.refresh_any(&account, refresh_token, resource, verify).await
+    }
+
+    /// 记下这个账号的刷新令牌刚被确认失效。账号锁已经换了（期间 forget 过）就不记：
+    /// 旧刷新的结论不能落到刚换上的新凭据头上。
+    fn mark_revoked(&self, account_id: i64, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let locks = self.locks.lock().unwrap();
+        if locks.get(&account_id).is_some_and(|current| Arc::ptr_eq(current, lock)) {
+            self.revoked.lock().unwrap().insert(account_id, crate::model::now_ms());
+        }
+    }
+
+    /// 从 `since`（毫秒时间戳）起，有没有一次换令牌确认这个账号的刷新令牌失效、而且之后没再换成功或重新授权。
+    pub(crate) fn revoked_since(&self, account_id: i64, since: i64) -> bool {
+        self.revoked.lock().unwrap().get(&account_id).is_some_and(|at| *at >= since)
     }
 
     /// 丢弃缓存的访问令牌。服务器拒绝了一个看似有效的令牌时调用，下次会重新刷新。
@@ -111,6 +145,7 @@ impl TokenManager {
         let mut locks = self.locks.lock().unwrap();
         locks.remove(&account_id);
         self.cache.lock().unwrap().retain(|(id, _), _| *id != account_id);
+        self.revoked.lock().unwrap().remove(&account_id);
     }
 
     fn cached(&self, account_id: i64, resource: Resource) -> Option<String> {
@@ -496,6 +531,73 @@ mod tests {
         assert_eq!(manager.access_token(id, Resource::Graph).await.unwrap(), "GRAPH-AT");
         assert_eq!(manager.access_token(id, Resource::Outlook).await.unwrap(), "IMAP-AT");
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn 确认刷新令牌失效时记下成功或忘掉以后清掉() {
+        let mode = Arc::new(Mutex::new("grant"));
+        let current = mode.clone();
+        let (_, _, manager, id) = setup(None, move |_| match *current.lock().unwrap() {
+            "grant" => json(400, ERR_GRANT),
+            "scope" => json(400, ERR_SCOPE),
+            "network" => Err(crate::Error::Network("请求超时".into())),
+            _ => json(200, OK_IMAP),
+        });
+        let before = crate::model::now_ms();
+        assert!(!manager.revoked_since(id, before), "没换过令牌时不算");
+        let failure = manager.access_token(id, Resource::Outlook).await.unwrap_err();
+        assert_eq!(failure.kind, TokenFailureKind::Grant);
+        assert!(manager.revoked_since(id, before));
+        assert!(!manager.revoked_since(id, crate::model::now_ms() + 1), "只认给定时刻以后的");
+        // 重新登录、改凭据、删账号都走 forget
+        manager.forget(id);
+        assert!(!manager.revoked_since(id, before));
+
+        // 再失效一次，接着换令牌成功
+        assert!(manager.access_token(id, Resource::Outlook).await.is_err());
+        assert!(manager.revoked_since(id, before));
+        *mode.lock().unwrap() = "ok";
+        manager.access_token(id, Resource::Outlook).await.unwrap();
+        assert!(!manager.revoked_since(id, before), "换令牌成功以后不再算失效");
+
+        // 缺权限、网络错误都不是凭据失效
+        for kind in ["scope", "network"] {
+            *mode.lock().unwrap() = kind;
+            manager.invalidate(id, Resource::Outlook);
+            assert!(manager.access_token(id, Resource::Outlook).await.is_err(), "{kind}");
+            assert!(!manager.revoked_since(id, before), "{kind}");
+        }
+
+        // 账号没存刷新令牌：和刷新令牌被拒一样算失效
+        let store = Arc::new(memory_store());
+        let bare = store.insert_account(&NewAccount::microsoft("bare@example.com", None), &[]).unwrap();
+        let http = Arc::new(FakeHttp::new(|_| json(200, OK_IMAP)));
+        let manager = TokenManager::new(store, http.clone());
+        assert!(manager.access_token(bare, Resource::Graph).await.is_err());
+        assert!(manager.revoked_since(bare, before));
+        assert!(http.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn 旧刷新在forget之后才失效不标记() {
+        let slot: Arc<std::sync::OnceLock<Arc<TokenManager>>> = Arc::new(std::sync::OnceLock::new());
+        let handle = slot.clone();
+        let store = Arc::new(memory_store());
+        let id = store
+            .insert_account(&NewAccount::microsoft("a@example.test", None), &[(SecretKind::RefreshToken, "old")])
+            .unwrap();
+        let http = Arc::new(FakeHttp::new(move |_| {
+            // 请求还在路上，用户重新登录了这个账号
+            handle.get().expect("已经放进去了").forget(id);
+            json(400, ERR_GRANT)
+        }));
+        let manager = Arc::new(TokenManager::new(store, http.clone()));
+        assert!(slot.set(manager.clone()).is_ok());
+        let before = crate::model::now_ms();
+        let failure = manager.access_token(id, Resource::Outlook).await.unwrap_err();
+        assert_eq!(failure.kind, TokenFailureKind::Grant);
+        assert!(!http.calls().is_empty());
+        assert!(!manager.revoked_since(id, before), "旧刷新的结论不能落到刚换上的新凭据头上");
     }
 
     #[tokio::test]

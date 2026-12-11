@@ -636,6 +636,10 @@
     "removeFailed": "删除失败",
     "copied": "已复制 {{count}} 个邮箱地址",
     "copyFailed": "复制失败",
+    "receiveFailed": {
+      "badge": "最近一次收取失败",
+      "line": "最近一次收取失败：{{error}}"
+    },
     "filter": {
       "label": "按状态筛选",
       "all": "全部",
@@ -647,6 +651,7 @@
       "edit": "编辑账号与凭据",
       "reprobe": "重新检测通道",
       "relogin": "重新登录",
+      "editPassword": "修改密码",
       "switchToGraph": "改用 Graph 授权",
       "moveToGroup": "移到分组",
       "moveToNewGroup": "移到新分组…",
@@ -756,7 +761,7 @@
     "auth": {
       "title": "需要重新授权",
       "description": "这个账号的授权已经失效。",
-      "customHint": "如果密码或授权码已经更换，请删除这个账号后重新添加。"
+      "customHint": "密码或授权码换过的话，点「修改密码」更新即可，不用删除账号。"
     },
     "error": {
       "title": "这个账号出错了",
@@ -777,7 +782,18 @@
       "server": "服务器",
       "security": "加密方式",
       "name": "显示名称",
-      "added": "添加时间"
+      "added": "添加时间",
+      "lastReceiveOk": "上次成功收取",
+      "lastProbe": "上次检测",
+      "never": "还没有",
+      "lastReceiveOkLine": "上次成功收取：{{time}}",
+      "lastProbeLine": "上次检测：{{time}}"
+    },
+    "issue": {
+      "receiveTitle": "最近一次收取失败（{{time}}）",
+      "receiveAlso": "最近一次收取也失败了：{{error}}",
+      "collapse": "收起",
+      "expand": "展开"
     },
     "multi": {
       "ok": "{{count}} 个可用",

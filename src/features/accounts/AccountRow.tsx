@@ -1,13 +1,13 @@
 import { memo, type MouseEvent } from "react";
-import { Clock, Network } from "lucide-react";
+import { Clock, Network, TriangleAlert } from "lucide-react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
-import { formatUnread, splitEmail, statusOf, type StatusKind } from "@/lib/account";
+import { formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, type StatusKind } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { ChannelTag } from "./ChannelTag";
 import { routeNote } from "@/features/proxy/proxy";
-import { describeRoute } from "./describe";
+import { describeRoute, stampText } from "./describe";
 import { StatusDot } from "./StatusDot";
 
 /** 每一行占用的高度（像素），虚拟滚动按这个值排布 */
@@ -82,6 +82,10 @@ export const AccountRow = memo(function AccountRow({
                 {formatUnread(account.fresh)}
               </span>
             )}
+            {/* 最近一次收取失败、原因又不是状态灯已经说明的那个：旁边加个小标记 */}
+            {receiveBadge(account) && (
+              <TriangleAlert data-receive-failed role="img" aria-label={t("accounts.receiveFailed.badge")} className="size-3 shrink-0 text-warn" />
+            )}
             <ChannelTag account={account} />
           </div>
         </TooltipPrimitive.Trigger>
@@ -91,12 +95,16 @@ export const AccountRow = memo(function AccountRow({
   );
 });
 
-/** 悬停提示：完整地址、状态、通道或服务器，出错时附上 lastError。 */
+/** 悬停提示：完整地址、状态、通道或服务器、上次成功收取和上次检测，出错时附上 lastError 和收取失败的原因。 */
 function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKind }) {
   const { t } = useTranslation();
+  const errorShown = !!account.lastError && kind !== "ok";
+  // 收取失败的原因和上面已经显示的检测错误一样时不重复
+  const receiveError = receiveFailed(account) && !(errorShown && account.lastReceiveError === account.lastError) ? account.lastReceiveError : null;
   return (
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Content
+        data-account-tooltip
         side="right"
         align="start"
         sideOffset={12}
@@ -119,9 +127,18 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
         <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
         {account.autoReceive && <div className="mt-1 text-[12px] text-muted-foreground">{t("mail.auto.badge")}</div>}
         {routeNote(t, account.proxy) && <div data-proxy-note className="mt-1 text-[12px] text-muted-foreground">{routeNote(t, account.proxy)}</div>}
+        <div data-receive-facts className="mt-1 text-[12px] text-muted-foreground">
+          <div>{t("list.facts.lastReceiveOkLine", { time: stampText(t, account.lastReceiveOkAt) })}</div>
+          <div>{t("list.facts.lastProbeLine", { time: stampText(t, account.lastProbeAt) })}</div>
+        </div>
         <div className="mt-2 border-t pt-1.5 text-[11px] text-muted-foreground">{t("accounts.editHint")}</div>
-        {account.lastError && kind !== "ok" && (
+        {errorShown && (
           <p className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">{account.lastError}</p>
+        )}
+        {receiveError && (
+          <p data-receive-error className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">
+            {t("accounts.receiveFailed.line", { error: receiveError })}
+          </p>
         )}
       </TooltipPrimitive.Content>
     </TooltipPrimitive.Portal>

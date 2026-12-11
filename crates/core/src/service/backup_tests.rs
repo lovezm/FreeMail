@@ -426,6 +426,37 @@ fn 旧版本备份恢复后自动升级() {
 }
 
 #[test]
+fn 第十九版备份恢复后补上收取记录列() {
+    let work = tempfile::tempdir().unwrap();
+    let keys = BackupKeys::generate(PASSWORD, KdfParams::FAST).unwrap();
+    let db = work.path().join("v19.db");
+    {
+        let conn = create_db_at(&db, 19).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, auth_kind, state, last_error, last_probe_at, created_at, updated_at)
+             VALUES (7, 'legacy@example.com', 'microsoft', 'oauth2', 'auth_required', '令牌失效', 123, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+    let file = work.path().join("第十九版.freemail-backup");
+    let created = write_raw_backup(&db, 19, &keys, &file);
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(dir.path(), &MemoryKeyStore::default());
+    restore_at(&core, &file, PASSWORD, created).unwrap();
+    assert_eq!(user_version(&core), 20, "恢复后升级到第二十版");
+    // 读得出来说明新列都在；恢复后的连接是只读的，这里不写库
+    let account = core.store.get_account(7).unwrap();
+    assert_eq!(
+        (account.state, account.last_error.as_deref(), account.last_probe_at),
+        (crate::model::AccountState::AuthRequired, Some("令牌失效"), Some(123))
+    );
+    assert_eq!((account.last_receive_at, account.last_receive_ok_at, account.last_receive_error), (None, None, None));
+}
+
+#[test]
 fn 更新版本的备份被拒绝并提示升级() {
     let work = tempfile::tempdir().unwrap();
     let keys = BackupKeys::generate(PASSWORD, KdfParams::FAST).unwrap();

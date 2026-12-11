@@ -3,10 +3,12 @@
 // 地址栏参数：?receiveMs=毫秒 每个邮箱收取用多久，缺省 420；验收停止收取时调长一些，好在中途点停止。
 //
 // 验收脚本可以 import("/src/ipc/mockReceive.ts") 拿到 mockReceiveControl：
-//   · failWith({ 邮箱编号: { code, message } })：这些邮箱收取时按指定的类别和原因失败，一直生效到 reset；
-//     多次调用会合并。code 和后端的错误类别一样（auth、network、invalid、protocol 等）
+//   · failWith({ 邮箱编号: { code, message, revoked? } })：这些邮箱收取时按指定的类别和原因失败，一直生效到 reset；
+//     多次调用会合并。code 和后端的错误类别一样（auth、network、invalid、protocol 等）。
+//     revoked: true 表示确认凭据失效（IMAP 登录被拒、微软刷新令牌失效），这时和后端一样把账号标为需要重新授权
 //   · reset()：都回到默认
-//   没有指定时按邮箱状态推出失败：需要重新授权的算 auth；连接出错的，原因里有"超时、解析、连接"的算 network，其余算 protocol
+//   没有指定时按邮箱状态推出失败：需要重新授权的算 auth（确认凭据失效）；连接出错的，原因里有"超时、解析、连接"的算 network，其余算 protocol
+// 每次收完都和后端一样把结果记到账号上（见 recordReceive）
 // 控制状态放在全局对象上：开发服务器热更新过这个文件以后，验收脚本拿到的可能是另一份模块，状态仍要是同一份。
 import { publicMailUrl } from "@/lib/mailUrl";
 import { recipientMatches } from "@/features/aliases/aliasMatch";
@@ -14,8 +16,10 @@ import type { Api, ApiEvents } from "./api";
 import type { MockAttachmentStore } from "./mockAttachments";
 import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFailure, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings, ReceiveStatus } from "./types";
 
-type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "lastError" | "unread" | "fresh" | "autoReceive">;
-type Failure = Pick<ReceiveFailure, "code" | "message">;
+type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "lastError" | "unread" | "fresh" | "autoReceive"
+  | "lastProbeAt" | "lastReceiveAt" | "lastReceiveOkAt" | "lastReceiveError">;
+/** revoked 只在模拟里用：这次失败是不是确认了凭据失效 */
+type Failure = Pick<ReceiveFailure, "code" | "message"> & { revoked?: boolean };
 
 interface Control { failures: Record<number, Failure> }
 const shared = globalThis as { __freemailReceiveControl?: Control };
@@ -31,10 +35,41 @@ function failureOf(a: Owner): Failure | null {
   const forced = control.failures[a.id];
   if (forced) return { ...forced };
   const message = a.lastError || "示例账号连接失败，请检查登录状态";
-  if (a.state === "auth_required") return { code: "auth", message };
+  if (a.state === "auth_required") return { code: "auth", message, revoked: true };
   if (a.state === "error") return { code: /超时|解析|连接/.test(a.lastError ?? "") ? "network" : "protocol", message };
   return null;
 }
+/**
+ * 把一次收取的结果记到账号上，规则和后端的 record_receive_result 一样：收取结果三项总是写；
+ * 状态只在收取开始以后没检测过时才改：成功改回可用，确认凭据失效改成需要重新授权，其他失败不改。
+ * 后端另外看收取开始以后有没有换过凭据；模拟里不记换凭据的时刻，这一条不模拟。
+ */
+function recordReceive(a: Owner, started: number, failed: Failure | null): void {
+  const now = Date.now();
+  a.lastReceiveAt = now;
+  a.lastReceiveError = failed ? failed.message : null;
+  if (!failed) a.lastReceiveOkAt = now;
+  const notProbedSince = a.lastProbeAt === null || a.lastProbeAt < started;
+  if (!notProbedSince) return;
+  if (!failed) {
+    a.state = "ok";
+    a.lastError = null;
+  } else if (failed.revoked) {
+    a.state = "auth_required";
+    a.lastError = failed.message;
+  }
+}
+/**
+ * 等验证码的模拟收一次这个邮箱：会不会失败按 failureOf 推出（failWith 指定的优先），结果和真实收取一样记到账号上。
+ * 返回这次的失败，成功时为 null。
+ */
+export function receiveOnce(a: Owner): Failure | null {
+  const started = Date.now();
+  const failed = failureOf(a);
+  recordReceive(a, started, failed);
+  return failed;
+}
+export type ReceiveOwner = Owner;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 /** 给一个邮箱收下一封未读验证码邮件；邮箱不在了返回 null */
 export type DeliverCode = (ownerId: number, opts?: { receivedAt?: number; recipient?: string | null }) => MailRow | null;
@@ -371,13 +406,16 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
         current.active++;
         // 这个邮箱这一轮新到的（不含第一次收取的积压），收完交给转发规则
         const arrived: number[] = [];
+        const started = Date.now();
         await new Promise((r) => setTimeout(r, receiveMs));
         const failed = failureOf(a);
+        recordReceive(a, started, failed);
         // 手动收取真正收过这个邮箱：从上次手动收取的名单里去掉，再失败的记在这一次上
         if (!auto) dropLastManual((id) => id === a.id);
         if (failed) {
+          const { revoked: _revoked, ...shown } = failed;
           current.failed++;
-          current.errors.push({ accountId: a.id, email: a.email, ...failed });
+          current.errors.push({ accountId: a.id, email: a.email, ...shown });
         } else {
           onReceiveAuthorized(a.id);
           if (folders === "sent") for (const m of sent.filter((m) => m.accountId === a.id)) {

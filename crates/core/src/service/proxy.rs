@@ -261,6 +261,10 @@ mod tests {
         assert!(received.is_err(), "代理拒绝了，收取应当失败而不是改走直连");
         assert_eq!(*first_seen.lock().unwrap(), ["CONNECT imap-one.invalid:993 HTTP/1.1"]);
         assert!(second_seen.lock().unwrap().is_empty());
+        // 代理坏了不是凭据失效：状态灯不变，原因记在账号上
+        let after = core.get_account(ids[0])?;
+        assert_eq!((after.state, after.last_error.as_deref()), (AccountState::Ok, None));
+        assert!(after.last_receive_error.is_some() && after.last_receive_ok_at.is_none(), "{after:?}");
 
         let outcome = core.probe_account(ids[1]).await?;
         assert!(outcome.error.is_some());
@@ -300,6 +304,16 @@ mod tests {
         let account = core.store.get_account(id)?;
         assert_eq!(account.state, crate::model::AccountState::Error);
         assert_eq!(account.last_error, outcome.error);
+
+        // 收取也一样：取不到代理时不联网直接失败，原因记在账号上，状态仍以检测为准
+        use crate::receive::{ReceiveFolders, ReceiveMode};
+        let received = core.receive_account_with(&account, ReceiveFolders::Incoming, ReceiveMode::Sync, |_| {}).await;
+        let reason = received.expect_err("没有代理可用时收取应当失败").to_string();
+        assert!(reason.contains("代理池"), "{reason}");
+        let after = core.store.get_account(id)?;
+        assert_eq!(after.last_receive_error.as_deref(), Some(reason.as_str()));
+        assert!(after.last_receive_at.is_some());
+        assert_eq!((after.state, after.last_error), (crate::model::AccountState::Error, outcome.error));
         Ok(())
     }
 

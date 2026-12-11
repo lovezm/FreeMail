@@ -23,6 +23,7 @@ export default function App() {
   const accountAction = useUi(s => s.accountAction);
   const closeAction = useUi(s => s.closeAccountAction);
   const editId = useUi(s => s.editingAccountId);
+  const editFocus = useUi(s => s.editingFocus);
   const closeEditor = useUi(s => s.closeAccountEditor);
 
   return (
@@ -33,7 +34,7 @@ export default function App() {
       <AddAccountDialog />
       <RemoveAccountsDialog />
       <AccountNoteDialog />
-      {editId !== null && <AccountEditDialog key={editId} accountId={editId} onClose={closeEditor} />}
+      {editId !== null && <AccountEditDialog key={editId} accountId={editId} focus={editFocus} onClose={closeEditor} />}
       {accountAction?.kind === "export" && <AccountExportDialog targets={accountAction.targets} onClose={closeAction} />}
       {accountAction?.kind === "refresh" && <TokenRefreshDialog targets={accountAction.targets} onClose={closeAction} />}
       <GroupNameDialog />

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type Ref, type RefObject } from "react";
 import { Copy, Eye, EyeOff, KeyRound, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -6,11 +6,13 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { useServers } from "@/hooks/useServers";
 import { api, type AccountDto, type AccountEdit, type AccountSecrets } from "@/ipc";
 import { toAppError } from "@/lib/errors";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { useTasks } from "@/stores/tasks";
+import type { AccountEditorFocus } from "@/stores/ui";
 import { copyFourPart } from "./accountExport";
 import { MicrosoftTokenPanel } from "./MicrosoftTokenPanel";
 
@@ -27,9 +29,11 @@ interface FieldProps {
   multiline?: boolean;
   hint?: string;
   placeholder?: string;
+  /** 单行输入框的引用，用来把焦点直接放进去 */
+  inputRef?: Ref<HTMLInputElement>;
 }
 
-function CredentialField({ label, value, onChange, masked, multiline, hint, placeholder }: FieldProps) {
+function CredentialField({ label, value, onChange, masked, multiline, hint, placeholder, inputRef }: FieldProps) {
   const id = useId();
   const props = {
     id, value, placeholder, readOnly: !onChange, spellCheck: false,
@@ -50,7 +54,7 @@ function CredentialField({ label, value, onChange, masked, multiline, hint, plac
     <div className="flex items-start gap-1.5">
       {multiline && !masked
         ? <textarea {...props} rows={2} className={`scroll-thin min-h-14 w-full min-w-0 resize-y rounded-lg border border-input bg-transparent px-2.5 py-1.5 leading-[1.45] outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 ${inputClass}`} />
-        : <Input {...props} type={masked ? "password" : "text"} className={inputClass} />}
+        : <Input {...props} ref={inputRef} type={masked ? "password" : "text"} className={inputClass} />}
       <Button type="button" size="icon" variant="outline" disabled={!value} aria-label={"复制" + label} title={"复制" + label} onClick={() => void copy()}><Copy /></Button>
     </div>
     {hint && <p id={id + "-hint"} className={hintClass}>{hint}</p>}
@@ -59,13 +63,18 @@ function CredentialField({ label, value, onChange, masked, multiline, hint, plac
 
 type Load = { state: "loading" | "failed" } | { state: "ready"; id: number; secrets: AccountSecrets };
 
-export function AccountEditDialog({ accountId, onClose }: { accountId: number; onClose(): void }) {
+/** `focus` 为 password 时（中栏的「修改密码」），凭据读完就把焦点放进密码框并选中原值。 */
+export function AccountEditDialog({ accountId, focus = null, onClose }: { accountId: number; focus?: AccountEditorFocus | null; onClose(): void }) {
   const accounts = useAccounts();
   const account = accounts.data?.find(item => item.id === accountId);
   const [attempt, setAttempt] = useState(0);
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const submitting = useRef(false);
   const title = useRef<HTMLHeadingElement>(null);
+  // 关掉以后焦点还给打开它的地方（侧栏的账号列表，或者中栏的「修改密码」）；那里已经不在了
+  // （比如保存以后开始检测，按钮收起了），退回侧栏里这个账号所在的列表
+  const returnFocus = useReturnFocus(true, () => document.querySelector<HTMLElement>('[role="option"][data-account-id="' + accountId + '"]')
+    ?.closest<HTMLElement>('[role="listbox"]')?.focus({ preventScroll: true }));
   useEffect(() => {
     let active = true;
     // 不走 React Query / 全局仓库。延至微任务以排除 StrictMode 已取消的首次挂载。
@@ -89,14 +98,14 @@ export function AccountEditDialog({ accountId, onClose }: { accountId: number; o
   return <Dialog open onOpenChange={open => { if (!open) close(); }}>
     <DialogContent showCloseButton={false} className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[550px]"
       onOpenAutoFocus={e => { e.preventDefault(); title.current?.focus(); }}
-      onCloseAutoFocus={e => { e.preventDefault(); document.querySelector<HTMLElement>('[role="option"][data-account-id="' + accountId + '"]')?.closest<HTMLElement>('[role="listbox"]')?.focus({ preventScroll: true }); }}>
+      onCloseAutoFocus={returnFocus}>
       <div className="airmail-stripe h-[3px] shrink-0" aria-hidden="true" />
       <DialogHeader className="shrink-0 gap-1 border-b px-5 py-3">
         <DialogTitle ref={title} tabIndex={-1} className="flex items-center gap-2 text-[15px] font-semibold outline-none"><KeyRound className="size-4 text-primary" />编辑邮箱账号</DialogTitle>
         <DialogDescription className="text-xs">查看或修改这台设备上保存的账号资料和登录凭据。</DialogDescription>
       </DialogHeader>
       {!missing && account && load.state === "ready" && load.id === accountId
-        ? <Editor key={accountId} account={account} secrets={load.secrets} submitting={submitting} close={close} />
+        ? <Editor key={accountId} account={account} secrets={load.secrets} submitting={submitting} close={close} focus={focus} />
         : <div className="grid gap-4 px-5 py-4">
           <p role={failed || missing ? "alert" : "status"} className="text-sm">{missing ? "该账号已被移除，请关闭窗口。" : failed ? "读取本机账号资料或凭据失败，请检查本机密钥存储后重试。" : "正在读取本机凭据…"}</p>
           <div className="flex justify-end gap-2"><Button variant="outline" onClick={close}>取消</Button>
@@ -107,8 +116,8 @@ export function AccountEditDialog({ accountId, onClose }: { accountId: number; o
   </Dialog>;
 }
 
-function Editor({ account, secrets, submitting, close }: {
-  account: AccountDto; secrets: AccountSecrets; submitting: RefObject<boolean>; close(): void;
+function Editor({ account, secrets, submitting, close, focus }: {
+  account: AccountDto; secrets: AccountSecrets; submitting: RefObject<boolean>; close(): void; focus: AccountEditorFocus | null;
 }) {
   const groups = useGroups();
   const servers = useServers();
@@ -122,6 +131,14 @@ function Editor({ account, secrets, submitting, close }: {
   const verifyingRef = useRef(false);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // 凭据要读完才挂上这一块，读取期间焦点先停在标题上；挂上以后立刻移到密码框
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const focusPassword = focus === "password";
+  useEffect(() => {
+    if (!focusPassword) return;
+    passwordRef.current?.focus();
+    passwordRef.current?.select();
+  }, [focusPassword]);
   const [client, setClient] = useState(secrets.clientId ?? "");
   const [note, setNote] = useState(original.note ?? "");
   const [group, setGroup] = useState(original.groupId);
@@ -219,7 +236,7 @@ function Editor({ account, secrets, submitting, close }: {
           </div>
           <div className="grid min-w-0 gap-2.5 p-3">
             {microsoft && dirty && <p className={hintClass}>有未保存的修改，请先保存再复制四段式。</p>}
-            <CredentialField label="密码" value={password} onChange={setPassword} masked={!visible}
+            <CredentialField label="密码" value={password} onChange={setPassword} masked={!visible} inputRef={passwordRef}
               placeholder={microsoft ? "未保存密码" : "未保存密码或授权码"} hint={microsoft ? "微软登录使用令牌；此处仅展示或修改本机保存的密码。" : undefined} />
             {microsoft ? <>
               <CredentialField label="客户端 ID" value={client} onChange={setClient} masked={!visible} placeholder="使用内置应用"

@@ -83,6 +83,66 @@ export function canSwitchToGraph(account: AccountDto): boolean {
   );
 }
 
+type ReceiveFacts = Pick<AccountDto, "lastProbeAt" | "lastReceiveAt" | "lastReceiveError">;
+
+/**
+ * 最近一次收取失败、而且之后没有检测通过把问题排除掉。
+ * 收取成功会清空失败原因；失败以后又检测过（比如改了密码），以检测为准：检测没通过时状态灯本身就会变。
+ */
+export function receiveFailed(account: ReceiveFacts): boolean {
+  if (account.lastReceiveError === null) return false;
+  return account.lastProbeAt === null || (account.lastReceiveAt ?? 0) > account.lastProbeAt;
+}
+
+/** 中栏横幅要说的问题：状态灯异常（以检测为准），或者只是最近一次收取失败 */
+export type AccountIssue =
+  | {
+      source: "state";
+      kind: "auth" | "error";
+      message: string | null;
+      /** 最近一次收取也失败了、原因和上面不同时才有 */
+      receiveError: string | null;
+    }
+  | { source: "receive"; message: string };
+
+/** 正在检测时什么都不说：结论还没出来，收取失败的原因也可能马上被检测排除，横幅里的处理按钮这时也不能点 */
+export function accountIssue(account: AccountDto): AccountIssue | null {
+  const kind = statusOf(account);
+  if (kind === "probing") return null;
+  const failed = receiveFailed(account);
+  if (kind === "auth" || kind === "error") {
+    const receiveError = failed && account.lastReceiveError !== account.lastError ? account.lastReceiveError : null;
+    return { source: "state", kind, message: account.lastError, receiveError };
+  }
+  if (failed && account.lastReceiveError !== null) return { source: "receive", message: account.lastReceiveError };
+  return null;
+}
+
+/**
+ * 侧栏行里要不要加「最近一次收取失败」的小标记：和横幅同一套规则。
+ * 状态灯已经说明了同一个原因（比如收取确认凭据失效，状态灯变成需要重新授权）时不再重复标；检测中先不标。
+ */
+export function receiveBadge(account: AccountDto): boolean {
+  const issue = accountIssue(account);
+  if (issue === null) return false;
+  return issue.source === "receive" || issue.receiveError !== null;
+}
+
+/** 中栏已经是账号状态页时，状态类问题那里已经写了，不再重复；只是收取失败的照样显示 */
+export function showIssueBanner(issue: AccountIssue | null, accountStateShown: boolean): boolean {
+  return issue !== null && !(accountStateShown && issue.source === "state");
+}
+
+/** 中栏账号状态页自带处理按钮的几种状态（见 AccountState）：需要重新授权、出错、未检测 */
+export function stateOffersActions(kind: StatusKind): boolean {
+  return kind === "auth" || kind === "error" || kind === "new";
+}
+
+/** 横幅要不要给处理按钮：中栏已经是账号状态页、而且那里自带同样的按钮时只写原因，免得同一个按钮出现两次 */
+export function issueBannerActions(account: AccountDto, accountStateShown: boolean): boolean {
+  return !(accountStateShown && stateOffersActions(statusOf(account)));
+}
+
 export function matchesQuery(account: AccountDto, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (needle === "") return true;

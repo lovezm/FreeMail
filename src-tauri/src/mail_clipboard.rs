@@ -131,8 +131,16 @@ mod tests {
     use super::*;
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
+    /// 系统剪贴板接口没说多个线程同时用是安全的，测试又默认并行跑：这几个排队，免得偶发崩溃
+    static BOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn queue() -> std::sync::MutexGuard<'static, ()> {
+        BOARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn 凭据复制使用本机命名板且无有效行时保留原内容() {
+        let _queue = queue();
         use freemail_core::export::Exported;
         use objc2_foundation::NSString;
         let board = NSPasteboard::pasteboardWithUniqueName();
@@ -161,6 +169,7 @@ mod tests {
 
     #[test]
     fn 敏感内容写进命名板时带着敏感标记而不合法的内容不收() {
+        let _queue = queue();
         use objc2_foundation::NSString;
         // 只操作全新命名的测试板；绝不访问通用剪贴板。
         let board = NSPasteboard::pasteboardWithUniqueName();
@@ -186,6 +195,7 @@ mod tests {
 
     #[test]
     fn 独立命名剪贴板写入并读回正确链接() {
+        let _queue = queue();
         // 这个测试只操作全新命名的测试板；绝不访问通用剪贴板。
         let board = NSPasteboard::pasteboardWithUniqueName();
         let url = external_mail_url("https://fixture.invalid/mail?q=A%2BB#part").unwrap();

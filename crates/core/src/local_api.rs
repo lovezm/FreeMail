@@ -543,7 +543,7 @@ fn mailbox_of(core: &Core, settings: &LocalApiSettings, gate: &Gate) -> std::res
 /// `/api/accounts`：邮箱清单，可按分组和状态筛选。调用前已经核对过访问密钥本身。
 ///
 /// 先查参数的写法（400），再查分组在不在（404）；报错都不回显请求里的值。
-/// 不输出代理、登录名、最近一次出错的原文这类内容。
+/// 不输出代理、登录名、最近一次出错和收取失败的原文这类内容。
 fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, Reply> {
     let status = match query.get("status") {
         None => None,
@@ -588,6 +588,8 @@ fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, 
                 "autoReceive": account.auto_receive,
                 // 收件箱加垃圾箱里没读的，不含已发送
                 "unread": unread.get(&account.id).copied().unwrap_or(0),
+                // 上次成功收取的时刻（毫秒时间戳），没成功过是 null
+                "lastReceiveOkAt": account.last_receive_ok_at,
             })
         })
         .collect();

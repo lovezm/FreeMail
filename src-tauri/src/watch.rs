@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use freemail_core::model::{Account, now_ms};
+use freemail_core::model::{Account, AccountState, now_ms};
 use freemail_core::receive::{FolderView, MailFilter, MailPage, MailRow, MailScope};
 use freemail_core::service::watch::{
     Halt, WATCH_ACCOUNTS, WATCH_SECONDS, WATCH_SKIP_LIMIT, WatchFailure, WatchOutcome, WatchPlan, WatchProgress,
@@ -57,18 +57,37 @@ pub(crate) fn is_fetching(state: &AppState) -> bool {
     state.code_watch.fetching.load(Ordering::SeqCst) > 0
 }
 
+/// 账号上界面看得到的几项：状态灯、检测写的原因、上次收取失败的原因（侧栏的小三角和中栏横幅看它）。
+/// 收取和检测的时刻不算：成功又没有新邮件时变的只有收取时刻，为它每 5 秒刷新一次界面不值得。
+type Shown = (AccountState, Option<String>, Option<String>);
+
+fn shown(account: Account) -> Shown {
+    (account.state, account.last_error, account.last_receive_error)
+}
+
+/// 一次收取的结果。
+struct Received {
+    result: freemail_core::Result<bool>,
+    /// 这次存下了几封
+    saved: usize,
+    /// 收取记到账号上以后，界面看得到的那几项变了（比如成功以后清掉了上次的失败原因、状态灯改回可用）
+    changed: bool,
+}
+
 /// 收一个邮箱。先同步登记、再看恢复标记：恢复那边先设标记、再看登记数，两边不会错过对方。
-/// 返回收取结果和这次存下了几封。
-fn receive(state: Arc<AppState>, account: Account) -> impl Future<Output = (freemail_core::Result<bool>, usize)> + Send {
+fn receive(state: Arc<AppState>, account: Account) -> impl Future<Output = Received> + Send {
     let guard = Fetching::enter(&state);
     async move {
         let _guard = guard;
         if state.backup.restoring() {
-            return (Ok(false), 0);
+            return Received { result: Ok(false), saved: 0, changed: false };
         }
+        let read = |id| state.core.get_account(id).ok().map(shown);
+        let before = read(account.id);
         let mut saved = 0;
         let result = state.core.receive_account_watch(&account, |n| saved += n).await;
-        (result, saved)
+        let changed = read(account.id) != before;
+        Received { result, saved, changed }
     }
 }
 
@@ -212,9 +231,10 @@ impl WatchSource for Source {
         let app = self.app.clone();
         let run = receive(self.state.clone(), account);
         Box::pin(async move {
-            let (result, saved) = run.await;
-            // 中途出错时已经存下的那几页也要让界面看到
-            if saved > 0 {
+            let Received { result, saved, changed } = run.await;
+            // 中途出错时已经存下的那几页也要让界面看到；收取失败会记到账号上，状态灯可能变了；
+            // 成功又没有新邮件时只在界面看得到的那几项变了才发（比如之前失败过、这次成功了），每 5 秒一次的平常结果不发
+            if saved > 0 || result.is_err() || changed {
                 let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
             }
             result
@@ -368,7 +388,7 @@ mod tests {
     }
 
     fn account(id: i64) -> Account {
-        use freemail_core::model::{AccountState, AuthKind, Provider};
+        use freemail_core::model::{AuthKind, Provider};
         Account {
             id,
             email: format!("user{id}@example.com"),
@@ -384,6 +404,10 @@ mod tests {
             oauth_token_endpoint: None,
             state: AccountState::Ok,
             last_error: None,
+            last_probe_at: None,
+            last_receive_at: None,
+            last_receive_ok_at: None,
+            last_receive_error: None,
             created_at: 0,
             auto_receive: true,
             proxy: Default::default(),
@@ -405,14 +429,62 @@ mod tests {
         state.backup.force_restoring(true);
         let run = receive(state.clone(), account(1));
         assert!(is_fetching(&state));
-        let (result, saved) = run.await;
+        let Received { result, saved, changed } = run.await;
         assert!(matches!(result, Ok(false)), "{result:?}");
-        assert_eq!(saved, 0);
+        assert_eq!((saved, changed), (0, false));
         assert!(!is_fetching(&state), "结束以后注销");
 
         // 没执行就被丢掉的也注销
         drop(receive(state.clone(), account(2)));
         assert!(!is_fetching(&state));
+    }
+
+    #[test]
+    fn 只有界面看得到的几项变了才算变了() {
+        let base = account(1);
+        let same = Account { last_receive_at: Some(5), last_receive_ok_at: Some(5), last_probe_at: Some(3), ..base.clone() };
+        assert_eq!(shown(same), shown(base.clone()), "只是收取和检测的时刻变了");
+        let changes = [
+            Account { state: AccountState::AuthRequired, ..base.clone() },
+            Account { last_error: Some("登录被拒绝".into()), ..base.clone() },
+            Account { last_receive_error: Some("连接超时".into()), ..base.clone() },
+        ];
+        for changed in changes {
+            assert_ne!(shown(changed.clone()), shown(base.clone()), "{changed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 收取结果记到账号上以后界面看得到的变了才算变了() {
+        use freemail_core::model::{ImapSecurity, MailServerInput};
+        use freemail_core::service::{ImportChoice, ImportOptions};
+        let (_dir, state) = app();
+        // 本机一个刚放开的端口：连不上，算网络错误，不出本机
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = MailServerInput {
+            id: None,
+            name: "测试邮局".into(),
+            host: "127.0.0.1".into(),
+            port,
+            security: ImapSecurity::Tls,
+            accept_invalid_certs: false,
+            smtp: None,
+            domains: vec!["example.com".into()],
+        };
+        let (server, _) = state.core.save_server(&server).unwrap();
+        let options = ImportOptions { server_id: Some(server.id), group_id: None };
+        let added = state.core.import_apply("box@example.com----fixture-pw", &options, &ImportChoice::default()).unwrap().added;
+        let account = state.core.get_account(added[0]).unwrap();
+        assert_eq!(account.last_receive_error, None);
+
+        let first = receive(state.clone(), account.clone()).await;
+        assert!(first.result.is_err(), "{:?}", first.result);
+        assert!(first.changed, "第一次失败记下了原因，侧栏要出小三角");
+        assert!(state.core.get_account(account.id).unwrap().last_receive_error.is_some());
+        // 同样的原因再失败一次：只有收取的时刻变了
+        let second = receive(state.clone(), account).await;
+        assert!(second.result.is_err());
+        assert!(!second.changed, "界面看得到的没变");
     }
 
     #[test]

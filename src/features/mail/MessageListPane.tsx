@@ -16,10 +16,11 @@ import { FOUND_KEY, useAliases } from "@/features/aliases/useAliases";
 import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
 import { api, type AccountDto, type MailAlias, type MailFolder, type MailQuery, type MailScope, type MailRow } from "@/ipc";
-import { accountLabel, statusOf } from "@/lib/account";
+import { accountIssue, accountLabel, issueBannerActions, showIssueBanner, statusOf } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { errorMessage } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
+import { AccountIssueBanner } from "./AccountIssueBanner";
 import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
 import { MailSearchBar } from "./MailSearchBar";
@@ -363,6 +364,8 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     setAction({ kind: "local", target: batch ? "selection" : "current", rows });
   });
   let body;
+  // 中栏这时是不是账号状态页：是的话，状态类问题那里已经写了，横幅不再重复
+  let accountState = false;
   if (query.isError) body = <EmptyState tone="danger" icon={<TriangleAlert />} title={t("mail.listError")} description={errorMessage(query.error)}
     actions={<Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("common.retry")}</Button>} />;
   else if (query.isPending || pending) body = <EmptyState icon={<LoaderCircle className="animate-spin" />} title={t("mail.loading")} />;
@@ -380,7 +383,10 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     actions={<><Button size="sm" variant="outline" onClick={() => useReader.getState().clearSearch()}>{t("mail.search.clear")}</Button>
       {scope.kind !== "all" && <Button size="sm" onClick={() => useUi.getState().showAllInboxes()}>{t("mail.search.everywhere")}</Button>}</>} />;
   else if (total === 0 && recipient) body = <EmptyState icon={<Inbox />} title={t("mail.recipientEmpty")} description={t("mail.recipientEmptyHint")} />;
-  else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length === 1) body = <AccountState account={members[0]} />;
+  else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length === 1) {
+    accountState = true;
+    body = <AccountState account={members[0]} />;
+  }
   else if (total === 0 && folder === "all" && scope.kind === "accounts" && members.length > 1) body = <MultiSelectionState accounts={members} />;
   else if (total === 0) body = <EmptyState icon={<Inbox />} title={t(!members.length ? (scope.kind === "group" ? "mail.emptyGroup" : "list.noAccounts.title") : "mail.emptyTitle")}
     description={t(!members.length ? (scope.kind === "group" ? "mail.emptyGroupHint" : "list.noAccounts.description") : (folder === "sent" ? "mail.emptySent" : "mail.emptyDescription"))}
@@ -477,7 +483,13 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
       })}
     </ContextMenuContent>
   </ContextMenu>;
+  // 只看一个邮箱时，它的状态灯异常或者最近一次收取失败，在列表上方说明原因和怎么处理；读取完以后才判断，免得先闪一下
+  const single = scope.kind === "accounts" && members.length === 1 ? members[0] : null;
+  const issue = single && !query.isPending && !pending ? accountIssue(single) : null;
   return <>
+    {single && issue && showIssueBanner(issue, accountState) &&
+      <AccountIssueBanner key={[single.id, issue.source, issue.message ?? ""].join("|")} account={single} issue={issue}
+        actions={issueBannerActions(single, accountState)} />}
     {items.length > 0 && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-2.5 py-1.5 text-[11px] text-muted-foreground">
       <label className="flex cursor-pointer items-center gap-1.5" title="仅作用于当前页：Ctrl / ⌘ + A 全选，Shift 连选，Ctrl / ⌘ 点选不连续邮件。">
         <input type="checkbox" checked={allMarked} ref={el => { if (el) el.indeterminate = markedCount > 0 && !allMarked; }}

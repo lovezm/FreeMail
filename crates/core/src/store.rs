@@ -43,6 +43,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0017_forward_rules.sql")),
     Migration::Schema(include_str!("../migrations/0018_mail_aliases.sql")),
     Migration::Schema(include_str!("../migrations/0019_mail_attachments.sql")),
+    Migration::Schema(include_str!("../migrations/0020_receive_result.sql")),
 ];
 
 enum Migration {
@@ -59,7 +60,8 @@ const PROVIDERS_JSON: &str = include_str!("../../../shared/mail-providers.json")
 
 const ACCOUNT_COLUMNS: &str = "id, email, display_name, provider, channel, auth_kind, login_name, \
      server_id, group_id, note, oauth_client_id, oauth_token_endpoint, state, last_error, \
-     created_at, auto_receive, proxy_mode, proxy_id";
+     created_at, auto_receive, proxy_mode, proxy_id, last_probe_at, last_receive_at, last_receive_ok_at, \
+     last_receive_error";
 
 const GROUP_COLUMNS: &str = "id, name, proxy_mode, proxy_id";
 
@@ -92,6 +94,17 @@ pub(crate) struct CredentialUpdate<'a> {
     /// 参与登录的凭据有变化：状态改回未检测、清掉上次的错误，等重新探测。
     /// 为假时只换了微软账号的存档密码，状态不动
     pub reauth: bool,
+}
+
+/// 一次收取的结果，记到账号上时用（见 `Store::record_receive_result`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiveResult<'a> {
+    /// 收完了
+    Ok,
+    /// 确认登录凭据本身失效：IMAP 密码账号登录被拒或没存密码；微软账号换令牌时确认刷新令牌失效
+    Revoked(&'a str),
+    /// 其他失败（网络、代理、协议、权限不够、XOAUTH2 被拒、Graph 401/403、本机数据库或密钥出错）：只记原因
+    Failed(&'a str),
 }
 
 impl Store {
@@ -322,8 +335,10 @@ impl Store {
                 write_secret(&tx, update.id, kind, &sealed, now)?;
             }
             if update.reauth {
+                // 记下换凭据的时刻：开始得更早的收取用的是旧凭据，不能再改状态（见 record_receive_result）
                 tx.execute(
-                    "UPDATE accounts SET state = ?2, last_error = NULL, updated_at = ?3 WHERE id = ?1",
+                    "UPDATE accounts SET state = ?2, last_error = NULL, credentials_changed_at = ?3, updated_at = ?3 \
+                     WHERE id = ?1",
                     params![update.id, AccountState::New.as_str(), now],
                 )?;
             } else {
@@ -349,17 +364,19 @@ impl Store {
     /// 编辑账号：整体替换登录名、邮局、分组、备注和应用标识。
     /// 应用标识变了的话，原先记住的令牌端点不再可信，一并清掉。
     pub fn update_account(&self, id: i64, update: &AccountUpdate) -> Result<()> {
-        self.update_account_with_secrets(id, update, None, None)
+        self.update_account_with_secrets(id, update, None, None, false)
     }
 
     /// 一个账号编辑在同一事务中生效，避免后台刷新或网络探测看到只保存了一半的凭据。
     /// None 不更改该项；空密码清除本机存档，由服务层限制适用的账号类型。
+    /// `reauth` 表示这次改了参与登录的凭据或设置，要记下换凭据的时刻（见 record_receive_result）。
     pub(crate) fn update_account_with_secrets(
         &self,
         id: i64,
         update: &AccountUpdate,
         password: Option<&str>,
         refresh_token: Option<&str>,
+        reauth: bool,
     ) -> Result<()> {
         let note = clean_account_note(update.note.as_deref())?;
         let mut conn = self.conn();
@@ -368,7 +385,8 @@ impl Store {
         let updated = tx.execute(
             "UPDATE accounts SET login_name = ?2, server_id = ?3, group_id = ?4, note = ?5, \
              oauth_token_endpoint = CASE WHEN oauth_client_id IS ?6 THEN oauth_token_endpoint ELSE NULL END, \
-             oauth_client_id = ?6, updated_at = ?7 WHERE id = ?1",
+             oauth_client_id = ?6, updated_at = ?7, \
+             credentials_changed_at = CASE WHEN ?8 THEN ?7 ELSE credentials_changed_at END WHERE id = ?1",
             params![
                 id,
                 update.login_name,
@@ -377,6 +395,7 @@ impl Store {
                 note,
                 update.oauth_client_id,
                 now,
+                reauth,
             ],
         );
         match updated {
@@ -496,6 +515,70 @@ impl Store {
         Ok(())
     }
 
+    /// 记下一次收取的结果，返回有没有对上这个账号。
+    /// 编号和 created_at 都要对得上：账号删掉以后编号可能给了新账号。
+    /// 收取结果三列一般都写，只有收取开始以后换过凭据、这次又失败了时不写（旧凭据的失败原因已经过时）；
+    /// 状态和 last_error 只在收取开始以后既没检测过、也没换过凭据时才改
+    /// （last_probe_at、credentials_changed_at 都为空或早于 started_at）。检测过的以检测为准；
+    /// 换过凭据的，这次收取用的是旧凭据，结论已经过时。换凭据以后不一定跟着检测：导入时可以不测，
+    /// 检测也可以叫停，这时导入标成的未检测保持不动，等下次检测或启动补测。探测的写库不动，不比时间。
+    pub(crate) fn record_receive_result(
+        &self,
+        id: i64,
+        created_at: i64,
+        started_at: i64,
+        finished_at: i64,
+        result: ReceiveResult<'_>,
+    ) -> Result<bool> {
+        let error = match result {
+            ReceiveResult::Ok => None,
+            ReceiveResult::Revoked(message) | ReceiveResult::Failed(message) => Some(message),
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed_at: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT credentials_changed_at FROM accounts WHERE id = ?1 AND created_at = ?2",
+                params![id, created_at],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(changed_at) = changed_at else {
+            return Ok(false);
+        };
+        // 收取开始以后换过凭据又失败了：说的是旧凭据的事，不记。不然刚改好密码、检测也通过了，
+        // 侧栏和横幅却冒出旧密码的「登录被拒绝」。成功照记（邮件确实收到了），状态下面照样不动
+        if error.is_some() && changed_at.is_some_and(|at| at >= started_at) {
+            return Ok(true);
+        }
+        tx.execute(
+            "UPDATE accounts SET last_receive_at = ?3, \
+             last_receive_ok_at = CASE WHEN ?4 IS NULL THEN ?3 ELSE last_receive_ok_at END, \
+             last_receive_error = ?4 WHERE id = ?1 AND created_at = ?2",
+            params![id, created_at, finished_at, error],
+        )?;
+        // 收取开始以后探测写过（以探测为准）或者换过凭据（这次用的是旧凭据）：状态不动
+        const UNCHANGED_SINCE: &str = "id = ?1 AND (last_probe_at IS NULL OR last_probe_at < ?2) \
+             AND (credentials_changed_at IS NULL OR credentials_changed_at < ?2)";
+        match result {
+            ReceiveResult::Ok => {
+                tx.execute(
+                    &format!("UPDATE accounts SET state = 'ok', last_error = NULL WHERE {UNCHANGED_SINCE}"),
+                    params![id, started_at],
+                )?;
+            }
+            ReceiveResult::Revoked(message) => {
+                tx.execute(
+                    &format!("UPDATE accounts SET state = 'auth_required', last_error = ?3 WHERE {UNCHANGED_SINCE}"),
+                    params![id, started_at, message],
+                )?;
+            }
+            ReceiveResult::Failed(_) => {}
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// 记住哪个端点能换出令牌，下次优先用它。
     pub fn set_token_endpoint(&self, id: i64, endpoint: &str) -> Result<()> {
         self.conn().execute(
@@ -519,9 +602,10 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let now = now_ms();
+        // 换了应用或刷新令牌也算换凭据
         if tx.execute(
             "UPDATE accounts SET oauth_client_id = ?2, oauth_token_endpoint = NULL, \
-             updated_at = ?3 WHERE id = ?1 AND provider='microsoft'",
+             credentials_changed_at = ?3, updated_at = ?3 WHERE id = ?1 AND provider='microsoft'",
             params![id, client_id, now],
         )? == 0 {
             return Err(Error::NotFound);
@@ -1189,6 +1273,10 @@ fn account_from_row(row: &Row<'_>) -> rusqlite::Result<Account> {
         created_at: row.get(14)?,
         auto_receive: row.get(15)?,
         proxy: proxy_route_from_row(row, 16)?,
+        last_probe_at: row.get(18)?,
+        last_receive_at: row.get(19)?,
+        last_receive_ok_at: row.get(20)?,
+        last_receive_error: row.get(21)?,
     })
 }
 
@@ -1329,7 +1417,7 @@ pub(crate) mod tests {
             oauth_client_id: Some("新的客户端".into()),
             ..Default::default()
         };
-        assert!(db.update_account_with_secrets(id, &edited, Some("new-password"), Some("new-token")).is_err());
+        assert!(db.update_account_with_secrets(id, &edited, Some("new-password"), Some("new-token"), true).is_err());
         let (a, password, token) = db.account_credentials(id)?;
         assert!(a.note.is_none() && a.oauth_client_id.is_none());
         assert_eq!(password.as_deref(), Some("fixture-before"));
@@ -1526,10 +1614,12 @@ pub(crate) mod tests {
     fn 探测结果会更新通道状态和错误() {
         let store = memory_store();
         let id = store.insert_account(&NewAccount::microsoft("a@example.com", None), &[]).unwrap();
+        assert_eq!(store.get_account(id).unwrap().last_probe_at, None, "新建的账号还没检测过");
 
         store.set_probe_result(id, Some(Channel::Graph), AccountState::Ok, None).unwrap();
         let account = store.get_account(id).unwrap();
         assert_eq!((account.channel, account.state), (Some(Channel::Graph), AccountState::Ok));
+        assert!(account.last_probe_at.is_some(), "探测记下结束的时刻");
 
         store
             .set_probe_result(id, None, AccountState::AuthRequired, Some("令牌失效"))
@@ -1542,6 +1632,170 @@ pub(crate) mod tests {
             store.set_probe_result(999, None, AccountState::Error, None),
             Err(Error::NotFound)
         ));
+    }
+
+    /// 直接改库造出某个状态：状态、检测写的原因、上次检测的时刻。
+    fn force_state(store: &Store, id: i64, state: AccountState, error: Option<&str>, probed_at: Option<i64>) {
+        store
+            .conn()
+            .execute(
+                "UPDATE accounts SET state = ?2, last_error = ?3, last_probe_at = ?4 WHERE id = ?1",
+                params![id, state.as_str(), error, probed_at],
+            )
+            .unwrap();
+    }
+
+    fn receive_columns(account: &Account) -> (Option<i64>, Option<i64>, Option<&str>) {
+        (account.last_receive_at, account.last_receive_ok_at, account.last_receive_error.as_deref())
+    }
+
+    #[test]
+    fn 收取成功写三列并把异常状态改回可用() {
+        let store = memory_store();
+        for (n, state) in [AccountState::AuthRequired, AccountState::Error, AccountState::New].into_iter().enumerate() {
+            let (id, _) = password_account(&store, &format!("box{n}@example.com"));
+            force_state(&store, id, state, Some("上次检测的错误"), Some(100));
+            let created = store.get_account(id).unwrap().created_at;
+            assert!(store.record_receive_result(id, created, 200, 300, ReceiveResult::Ok).unwrap());
+            let account = store.get_account(id).unwrap();
+            assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None), "{state:?}");
+            assert_eq!(receive_columns(&account), (Some(300), Some(300), None), "{state:?}");
+            assert_eq!(account.last_probe_at, Some(100), "检测时刻不动");
+        }
+        // 原来就可用的照旧可用
+        let (id, _) = password_account(&store, "fine@example.com");
+        let created = store.get_account(id).unwrap().created_at;
+        assert!(store.record_receive_result(id, created, 1, 2, ReceiveResult::Ok).unwrap());
+        assert_eq!(store.get_account(id).unwrap().state, AccountState::Ok);
+    }
+
+    #[test]
+    fn 确认凭据失效改为需要重新授权并同步错误() {
+        let store = memory_store();
+        let (id, _) = password_account(&store, "a@example.com");
+        let created = store.get_account(id).unwrap().created_at;
+        store.record_receive_result(id, created, 10, 20, ReceiveResult::Ok).unwrap();
+        assert!(store.record_receive_result(id, created, 30, 40, ReceiveResult::Revoked("登录被拒绝")).unwrap());
+        let account = store.get_account(id).unwrap();
+        assert_eq!((account.state, account.last_error.as_deref()), (AccountState::AuthRequired, Some("登录被拒绝")));
+        assert_eq!(receive_columns(&account), (Some(40), Some(20), Some("登录被拒绝")), "上次成功的时刻保留");
+    }
+
+    #[test]
+    fn 其他失败只记收取结果不改状态() {
+        let store = memory_store();
+        let (ok, _) = password_account(&store, "ok@example.com");
+        let (bad, _) = password_account(&store, "bad@example.com");
+        let created = |id| store.get_account(id).unwrap().created_at;
+        for id in [ok, bad] {
+            store.record_receive_result(id, created(id), 1, 5, ReceiveResult::Ok).unwrap();
+        }
+        // 之后检测出错；收取开始得更晚，可以改状态，但普通失败不改
+        force_state(&store, bad, AccountState::Error, Some("检测：连接超时"), Some(6));
+        for id in [ok, bad] {
+            assert!(store.record_receive_result(id, created(id), 7, 9, ReceiveResult::Failed("网络错误：连接超时")).unwrap());
+        }
+        let account = store.get_account(ok).unwrap();
+        assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None));
+        assert_eq!(receive_columns(&account), (Some(9), Some(5), Some("网络错误：连接超时")));
+        let account = store.get_account(bad).unwrap();
+        assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Error, Some("检测：连接超时")));
+        assert_eq!(receive_columns(&account), (Some(9), Some(5), Some("网络错误：连接超时")));
+    }
+
+    #[test]
+    fn 收取开始以后探测写过时收取不改状态() {
+        let store = memory_store();
+        let (id, _) = password_account(&store, "a@example.com");
+        let created = store.get_account(id).unwrap().created_at;
+        store.set_probe_result(id, Some(Channel::Imap), AccountState::Error, Some("检测：连接超时")).unwrap();
+        let probed = store.get_account(id).unwrap().last_probe_at.expect("探测记下了时刻");
+        // 收取开始得比探测早，或者同一毫秒：以探测为准，只写三列
+        for started in [probed - 1, probed] {
+            assert!(store.record_receive_result(id, created, started, probed + 5, ReceiveResult::Ok).unwrap());
+            let account = store.get_account(id).unwrap();
+            assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Error, Some("检测：连接超时")), "{started}");
+            assert_eq!(receive_columns(&account), (Some(probed + 5), Some(probed + 5), None));
+            assert!(store.record_receive_result(id, created, started, probed + 6, ReceiveResult::Revoked("登录被拒绝")).unwrap());
+            let account = store.get_account(id).unwrap();
+            assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Error, Some("检测：连接超时")), "{started}");
+            assert_eq!(receive_columns(&account), (Some(probed + 6), Some(probed + 5), Some("登录被拒绝")));
+        }
+        // 收取在探测以后才开始：以收取为准
+        store.record_receive_result(id, created, probed + 1, probed + 7, ReceiveResult::Revoked("登录被拒绝")).unwrap();
+        let account = store.get_account(id).unwrap();
+        assert_eq!((account.state, account.last_error.as_deref()), (AccountState::AuthRequired, Some("登录被拒绝")));
+        store.record_receive_result(id, created, probed + 1, probed + 8, ReceiveResult::Ok).unwrap();
+        let account = store.get_account(id).unwrap();
+        assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None));
+        assert_eq!(account.last_probe_at, Some(probed), "收取不写检测时刻");
+    }
+
+    #[test]
+    fn 收取开始以后换过凭据时收取不改状态() {
+        let store = memory_store();
+        // 收取在 200 开始、读到旧凭据；之后才换凭据（现在的时刻远大于 200），换完没检测
+        let (imported, _) = password_account(&store, "imported@example.com");
+        let (edited, server) = password_account(&store, "edited@example.com");
+        let (noted, _) = password_account(&store, "noted@example.com");
+        let ms = store.insert_account(&NewAccount::microsoft("ms@example.com", None), &[(SecretKind::RefreshToken, "T")]).unwrap();
+        for id in [imported, edited, noted, ms] {
+            force_state(&store, id, AccountState::AuthRequired, Some("上次检测的错误"), Some(100));
+        }
+        let created = |id| store.get_account(id).unwrap().created_at;
+        // 导入换凭据：标成未检测
+        let update = CredentialUpdate {
+            id: imported,
+            email: "imported@example.com",
+            provider: Provider::Imap,
+            password: Some("pw2"),
+            refresh_token: None,
+            client_id: None,
+            reauth: true,
+        };
+        store.apply_import(&[], &[update]).unwrap();
+        // 编辑里改了密码；另一个只改备注
+        let edit = AccountUpdate { server_id: Some(server), ..Default::default() };
+        store.update_account_with_secrets(edited, &edit, Some("pw2"), None, true).unwrap();
+        store.update_account_with_secrets(noted, &AccountUpdate { server_id: Some(server), note: Some("备注".into()), ..Default::default() }, None, None, false).unwrap();
+        // 微软账号重新登录
+        store.replace_oauth_credentials(ms, None, Some("T-NEW")).unwrap();
+
+        let before = |id| store.get_account(id).unwrap();
+        let expected = [(imported, AccountState::New, None), (edited, AccountState::AuthRequired, Some("上次检测的错误")),
+            (ms, AccountState::AuthRequired, Some("上次检测的错误"))];
+        for (id, state, error) in expected {
+            assert_eq!((before(id).state, before(id).last_error.as_deref()), (state, error), "{id}");
+            // 旧凭据收取成功、旧凭据登录被拒、旧凭据收取断网：状态都不动；成功照记，失败不记
+            assert!(store.record_receive_result(id, created(id), 200, 300, ReceiveResult::Ok).unwrap());
+            assert!(store.record_receive_result(id, created(id), 200, 310, ReceiveResult::Revoked("登录被拒绝")).unwrap());
+            assert!(store.record_receive_result(id, created(id), 200, 320, ReceiveResult::Failed("网络错误")).unwrap());
+            let account = store.get_account(id).unwrap();
+            assert_eq!((account.state, account.last_error.as_deref()), (state, error), "{id}");
+            assert_eq!(receive_columns(&account), (Some(300), Some(300), None), "{id}");
+        }
+        // 只改备注不算换凭据：旧收取照样改状态
+        assert!(store.record_receive_result(noted, created(noted), 200, 300, ReceiveResult::Ok).unwrap());
+        assert_eq!(store.get_account(noted).unwrap().state, AccountState::Ok);
+        // 换凭据以后才开始的收取用的是新凭据：照常改
+        let later = now_ms() + 60_000;
+        for id in [imported, edited, ms] {
+            assert!(store.record_receive_result(id, created(id), later, later + 5, ReceiveResult::Ok).unwrap());
+            let account = store.get_account(id).unwrap();
+            assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None), "{id}");
+        }
+    }
+
+    #[test]
+    fn 创建时间对不上时不写() {
+        let store = memory_store();
+        let (id, _) = password_account(&store, "a@example.com");
+        let before = store.get_account(id).unwrap();
+        // 账号删掉以后编号给了新账号：编号对上、创建时间对不上
+        assert!(!store.record_receive_result(id, before.created_at + 1, 1, 2, ReceiveResult::Revoked("登录被拒绝")).unwrap());
+        assert!(!store.record_receive_result(id, before.created_at + 1, 1, 2, ReceiveResult::Ok).unwrap());
+        assert!(!store.record_receive_result(999, before.created_at, 1, 2, ReceiveResult::Failed("网络错误")).unwrap());
+        assert_eq!(store.get_account(id).unwrap(), before, "什么都没改");
     }
 
     #[test]
@@ -1854,10 +2108,10 @@ pub(crate) mod tests {
         confirm("test-initial", Some("test-rotated"))?;
         let history = db.refresh_history(id)?;
         let edit = AccountUpdate { note: Some("只改备注".into()), ..Default::default() };
-        db.update_account_with_secrets(id, &edit, Some("fixture-archive-password"), None)?;
+        db.update_account_with_secrets(id, &edit, Some("fixture-archive-password"), None, false)?;
         assert_eq!(db.refresh_history(id)?, history);
 
-        db.update_account_with_secrets(id, &edit, None, Some("new-test-grant"))?;
+        db.update_account_with_secrets(id, &edit, None, Some("new-test-grant"), true)?;
         assert_eq!(db.refresh_history(id)?, (None, None));
         confirm("new-test-grant", None)?;
         let changed_client = AccountUpdate { oauth_client_id: Some("other-client".into()), ..edit };
@@ -2042,6 +2296,26 @@ pub(crate) mod tests {
         let group = store.create_group("新分组").unwrap();
         store.set_accounts_group(&[1, 2], Some(group.id)).unwrap();
         store.insert_account(&NewAccount::password("d@corp.com", corp.id, AccountState::New), &[]).unwrap();
+    }
+
+    #[test]
+    fn 从第十九版升级后收取记录列为空且带出上次检测() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..19]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, provider, channel, auth_kind, state, last_error, last_probe_at, created_at, updated_at)
+               VALUES (5, 'old@example.com', 'microsoft', 'graph', 'oauth2', 'auth_required', '令牌失效', 1234, 10, 10);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let store = Store { conn: Mutex::new(conn), cipher: Cipher::load_or_create(&MemoryKeyStore::default()).unwrap() };
+        let account = store.get_account(5).unwrap();
+        assert_eq!(
+            (account.state, account.last_error.as_deref(), account.last_probe_at),
+            (AccountState::AuthRequired, Some("令牌失效"), Some(1234))
+        );
+        assert_eq!(receive_columns(&account), (None, None, None));
     }
 
     #[test]

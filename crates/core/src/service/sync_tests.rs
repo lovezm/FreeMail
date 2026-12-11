@@ -35,6 +35,10 @@ pub(crate) struct Server {
     pub(crate) contents: BTreeMap<String, Vec<u8>>,
     /// 接下来这么多次按值下载附件一律回答 401（令牌中途过期）
     pub(crate) attachment_denials: usize,
+    /// 有值时换令牌的请求一律用这个（状态码，正文）应答，例如刷新令牌失效
+    pub(crate) token_reply: Option<(u16, &'static str)>,
+    /// 有值时收件箱的清单请求一律用这个状态码应答，例如 Graph 拒绝访问
+    pub(crate) inbox_status: Option<u16>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Server>>;
@@ -81,11 +85,14 @@ fn attachment_answer(server: &mut Server, rest: &str) -> crate::Result<HttpRespo
 }
 
 fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
+    let mut server = server.lock().unwrap();
     // 换令牌的请求带表单
     if !call.form.is_empty() {
+        if let Some((status, body)) = server.token_reply {
+            return json(status, body);
+        }
         return json(200, r#"{"access_token":"token","expires_in":3600,"scope":"Mail.ReadWrite"}"#);
     }
-    let mut server = server.lock().unwrap();
     let url = call.url.as_str();
     if url.starts_with(HOOKS) {
         let (status, body) = server.hook_replies.pop_front().unwrap_or((200, String::new()));
@@ -121,6 +128,9 @@ fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
             Some(read) => json(200, &message(&server, id, *read).to_string()),
             None => json(404, ""),
         };
+    }
+    if let Some(status) = server.inbox_status {
+        return json(status, r#"{"error":{"code":"ErrorAccessDenied","message":"Access is denied."}}"#);
     }
     let items: Vec<serde_json::Value> = if rest.contains("$top=1000") {
         // 增量同步的轻量清单
@@ -169,6 +179,8 @@ impl Fixture {
             attachments: Default::default(),
             contents: Default::default(),
             attachment_denials: 0,
+            token_reply: None,
+            inbox_status: None,
         }));
         let handler = server.clone();
         let http = Arc::new(FakeHttp::new(move |call| answer(&handler, call)));
@@ -586,6 +598,7 @@ async fn 等验证码的收取遇到邮箱正忙时不排队直接跳过() -> cr
     let mut saved = 0;
     assert!(!f.core.receive_account_watch(&f.account, |n| saved += n).await?);
     assert_eq!((f.http.calls().len(), saved), (before, 0), "一次请求都没发");
+    assert_eq!(f.core.get_account(f.account.id)?.last_receive_at, None, "根本没收，不记收取结果");
     drop(busy);
 
     // 放开以后照常收（本机还没有缓存，走整页带正文的路径）
@@ -667,3 +680,67 @@ async fn 对账助手只在确实没变时才跳过() -> crate::Result<()> {
     Ok(())
 }
 
+
+/// 刷新令牌被微软确认失效的应答（和 `auth::token` 测试里的写法一样）。
+const ERR_GRANT: &str = r#"{"error":"invalid_grant","error_description":"AADSTS70008: expired"}"#;
+
+#[tokio::test]
+async fn 收取确认令牌失效后标为需要重新授权成功后恢复() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    f.server.lock().unwrap().token_reply = Some((400, ERR_GRANT));
+    let error = f.receive(ReceiveMode::Sync).await.unwrap_err();
+    assert_eq!(error.code(), "auth", "{error}");
+    let account = f.core.get_account(f.account.id)?;
+    assert_eq!(account.state, AccountState::AuthRequired);
+    assert!(account.last_error.is_some() && account.last_error == account.last_receive_error, "{account:?}");
+    assert!(account.last_receive_at.is_some() && account.last_receive_ok_at.is_none());
+
+    // 等验证码这个入口同样会记：先把记录抹掉，再收一次
+    f.store.execute_for_test(
+        "UPDATE accounts SET state = 'ok', last_error = NULL, last_receive_at = NULL, last_receive_error = NULL",
+    )?;
+    assert!(f.core.receive_account_watch(&f.account, |_| {}).await.is_err());
+    let account = f.core.get_account(f.account.id)?;
+    assert_eq!(account.state, AccountState::AuthRequired);
+    assert!(account.last_receive_at.is_some() && account.last_receive_error.is_some());
+
+    // 令牌又能换了：自动收取成功一次就恢复可用
+    f.server.lock().unwrap().token_reply = None;
+    f.core.receive_account_auto(&f.account, |_| {}).await?;
+    let account = f.core.get_account(f.account.id)?;
+    assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None));
+    assert_eq!(account.last_receive_error, None);
+    assert!(account.last_receive_ok_at.is_some() && account.last_receive_ok_at == account.last_receive_at);
+    Ok(())
+}
+
+#[tokio::test]
+async fn 收取被拒或网络失败只记原因不改状态() -> crate::Result<()> {
+    let f = Fixture::new(&[("m1", false)]);
+    f.receive(ReceiveMode::Sync).await?;
+    let ok_at = f.core.get_account(f.account.id)?.last_receive_ok_at;
+    assert!(ok_at.is_some());
+
+    // Graph 拒绝访问（403）：可能只是缺权限，不能断定凭据失效
+    f.server.lock().unwrap().inbox_status = Some(403);
+    let error = f.receive(ReceiveMode::Sync).await.unwrap_err();
+    assert_eq!(error.code(), "auth", "{error}");
+    let account = f.core.get_account(f.account.id)?;
+    assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None));
+    assert!(account.last_receive_error.as_deref().is_some_and(|m| m.contains("Graph")), "{account:?}");
+    assert_eq!(account.last_receive_ok_at, ok_at);
+
+    // 微软服务暂时出错：算网络错误，同样不改状态
+    {
+        let mut server = f.server.lock().unwrap();
+        server.inbox_status = None;
+        server.fail_junk = true;
+    }
+    let error = f.receive(ReceiveMode::Sync).await.unwrap_err();
+    assert_eq!(error.code(), "network", "{error}");
+    let account = f.core.get_account(f.account.id)?;
+    assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None));
+    assert_eq!(account.last_receive_error.as_deref(), Some(error.to_string().as_str()));
+    assert_eq!(account.last_receive_ok_at, ok_at);
+    Ok(())
+}

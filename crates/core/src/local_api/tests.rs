@@ -3,7 +3,7 @@ use crate::alias::{AliasInput, AliasKind};
 use crate::model::{AccountState, Channel, NewAccount, SecretKind};
 use crate::probe::tests::FakeTester;
 use crate::receive::{FetchedMail, Recipient};
-use crate::store::Store;
+use crate::store::{ReceiveResult, Store};
 use crate::store::tests::memory_store;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -603,11 +603,11 @@ async fn 健康检查不需要令牌而邮箱清单只认访问密钥() {
         json!([
             {
                 "email": "owner@example.test", "aliases": [ALIAS], "aliasDetails": [{ "address": ALIAS, "kind": "apple", "note": null }],
-                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 3,
+                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 3, "lastReceiveOkAt": null,
             },
             {
                 "email": "other@example.test", "aliases": [], "aliasDetails": [],
-                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 1,
+                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 1, "lastReceiveOkAt": null,
             },
         ])
     );
@@ -653,6 +653,11 @@ async fn 邮箱清单带分组状态备注自动收取和未读数() {
         ],
     );
     f.core.mark_mail_seen(&[f.id_of(&f.owner, "主题 direct")], true).unwrap();
+    // owner 上次收取成功；other 上次收取失败，原因不出现在清单里
+    f.store.record_receive_result(f.owner.id, f.owner.created_at, 1_767_226_300_000, 1_767_226_301_000, ReceiveResult::Ok).unwrap();
+    f.store
+        .record_receive_result(f.other.id, f.other.created_at, 1_767_226_300_000, 1_767_226_302_000, ReceiveResult::Failed("服务器原话 SECRET-RECEIVE"))
+        .unwrap();
 
     let response = f.get(&format!("/api/accounts?token={KEY}")).await;
     assert_eq!(emails(&response), ["owner@example.test", "other@example.test", "third@example.test"]);
@@ -665,11 +670,13 @@ async fn 邮箱清单带分组状态备注自动收取和未读数() {
     assert_eq!(pick(&list[2]), (Value::Null, json!("new"), Value::Null, json!(false), json!(0)));
     assert_eq!(list[0]["aliases"], json!([ALIAS]));
     assert_eq!(list[2]["aliases"], json!([]));
-    // 出错原文、凭据、代理、登录名这类内容不出现在清单里
+    let ok_at: Vec<&Value> = list.iter().map(|item| &item["lastReceiveOkAt"]).collect();
+    assert_eq!(ok_at, [&json!(1_767_226_301_000i64), &Value::Null, &Value::Null], "只有成功收取过的才有时刻");
+    // 出错原文、收取失败的原文、凭据、代理、登录名这类内容不出现在清单里
     let text = response.body.to_string();
-    assert!(!text.contains("SECRET-ERROR") && !text.contains("refresh"), "{text}");
+    assert!(!text.contains("SECRET-ERROR") && !text.contains("SECRET-RECEIVE") && !text.contains("refresh"), "{text}");
     for item in list {
-        for field in ["lastError", "proxy", "loginName", "clientId", "displayName", "channel"] {
+        for field in ["lastError", "lastReceiveError", "lastReceiveAt", "lastProbeAt", "proxy", "loginName", "clientId", "displayName", "channel"] {
             assert!(item.get(field).is_none(), "清单里不应有 {field}");
         }
     }

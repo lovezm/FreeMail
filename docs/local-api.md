@@ -228,6 +228,8 @@ curl -o 报告.pdf 'http://127.0.0.1:18765/api/attachment?email=user@example.com
 
 无论哪一种，HTTP 状态码都是 200，邮件数据照常返回。
 
+`refresh=1` 做的收取和界面上的收取一样，会更新这个邮箱的收取记录：确认登录凭据失效时（IMAP 邮箱登录被拒或没存密码，微软邮箱的刷新令牌被确认失效）把邮箱标为需要重新授权，收取成功时恢复为可用；网络、代理、服务器出错这类失败只记原因，不改状态。邮箱清单里的 `lastReceiveOkAt` 随之更新，清单不返回失败原因。
+
 ### 验证码与验证链接
 
 FreeMail 在收信时自动从主题和正文里认出验证码和验证链接，不需要配置规则。邮件列表、最新一封、指定的一封里，每封邮件都带 `code` 和 `link` 两项。只想要验证码时，用专门的接口更省事：
@@ -305,6 +307,8 @@ curl 'http://127.0.0.1:18765/api/code?email=user@example.com&since=1796523590000
 
 同一个邮箱最多同时有 4 个请求在等，超出的返回 429。客户端的超时时间要比 `wait` 长一些。
 
+等待期间的每一次收取同样会更新这个邮箱的收取记录，规则和「先收取再返回」一样：确认凭据失效时标为需要重新授权，成功时恢复为可用，其他失败只记原因、不改状态。
+
 ### 别名、加号地址与域名邮箱
 
 `email` 不一定是登录账号本身。FreeMail 按下面的顺序找收信邮箱，找到第一条就停：
@@ -345,7 +349,8 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
       "status": "ok",
       "note": "主力号",
       "autoReceive": true,
-      "unread": 3
+      "unread": 3,
+      "lastReceiveOkAt": 1796523590000
     },
     {
       "email": "backup@example.net",
@@ -355,7 +360,8 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
       "status": "auth_required",
       "note": null,
       "autoReceive": false,
-      "unread": 0
+      "unread": 0,
+      "lastReceiveOkAt": null
     }
   ]
 }
@@ -369,10 +375,11 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
 | `aliases` | 归这个邮箱的别名地址 |
 | `aliasDetails` | 别名地址另外带上类型（`apple` 苹果隐藏地址、`plus` 加号别名、`domain` 整个域名、`other` 其他）和备注 |
 | `group` | 所在分组的名字；未分组是 `null` |
-| `status` | 邮箱状态，和界面上的对应：`new` 未检测，`ok` 可用，`auth_required` 需要重新授权，`error` 出错。界面上显示「正在检测通道」时，这里仍是检测前的状态 |
+| `status` | 邮箱状态，和界面上的对应：`new` 未检测，`ok` 可用，`auth_required` 需要重新授权，`error` 出错。界面上显示「正在检测通道」时，这里仍是检测前的状态。收取时确认登录凭据失效（IMAP 邮箱登录被拒或没存密码，微软邮箱的刷新令牌失效）也会变成 `auth_required`；收取成功时改回 `ok`，原来是 `error` 或 `new` 的也一样 |
 | `note` | 账号备注，没写是 `null`。持有访问密钥的脚本都能读到，不要把密码这类内容写进备注 |
 | `autoReceive` | 有没有开着后台自动收取 |
 | `unread` | 收件箱加垃圾箱里还没读的邮件数，不含已发送。和侧栏上的数字不是一回事：侧栏只算上次点开这个邮箱以后才收到的 |
+| `lastReceiveOkAt` | 上次成功收取这个邮箱的时间（Unix 毫秒），没成功过是 `null`。界面上的手动收取、自动收取、等验证码和接口的 `refresh=1` 都会更新它 |
 
 可以按分组和状态筛选，几个条件要同时满足：
 

@@ -300,6 +300,10 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
       state: "ok",
       probing: false,
       lastError: null,
+      lastProbeAt: null,
+      lastReceiveAt: null,
+      lastReceiveOkAt: null,
+      lastReceiveError: null,
       groupId: group?.id ?? null,
       note: random() < 0.15 ? pick(NOTES) : null,
       loginName: !isMs && random() < 0.15 ? email.split("@")[0] : null,
@@ -377,6 +381,8 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
     }
     // 初次进入演示时还没有本地缓存邮件。
     account.unread = 0;
+    // 检测过的（状态不是未检测）给一个过去的检测时刻。按序号算，不再取随机数：多取一次会打乱固定种子的序列，别的验收脚本依赖的示例数据就变了
+    if (account.state !== "new") account.lastProbeAt = Math.max(account.createdAt, now - ((index % 48) + 1) * 3_600_000);
     return account;
   });
 }
@@ -453,6 +459,10 @@ function newAccount(fields: Partial<MockAccount> & Pick<MockAccount, "email" | "
     state: "new",
     probing: false,
     lastError: null,
+    lastProbeAt: null,
+    lastReceiveAt: null,
+    lastReceiveOkAt: null,
+    lastReceiveError: null,
     groupId: null,
     note: null,
     loginName: null,
@@ -500,6 +510,7 @@ function decideProbe(account: MockAccount): ProbeOutcome {
 
 function applyProbe(account: MockAccount, outcome: ProbeOutcome): void {
   account.probing = false;
+  account.lastProbeAt = Date.now();
   if (outcome.ok) {
     account.state = "ok";
     account.channel = outcome.channel;
@@ -1066,12 +1077,15 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
     account.channel = channel;
     account.lastError = null;
     account.probing = false;
+    // 和后端一样：登录完成后探测一次通道
+    account.lastProbeAt = Date.now();
   } else {
     account = newAccount({
       email: loginHint?.trim() || `user${Math.floor(between(1000, 9999))}@outlook.example.com`,
       provider: "microsoft",
       channel,
       state: "ok",
+      lastProbeAt: Date.now(),
       refreshToken: fakeRefreshToken(Math.random),
     });
     accounts.push(account);

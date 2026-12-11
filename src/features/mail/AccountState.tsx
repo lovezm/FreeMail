@@ -1,35 +1,20 @@
 import { useMemo } from "react";
-import {
-  CircleDashed,
-  KeyRound,
-  Layers,
-  LogIn,
-  MailCheck,
-  RefreshCw,
-  Trash2,
-  TriangleAlert,
-  Waypoints,
-} from "lucide-react";
+import { CircleDashed, KeyRound, Layers, MailCheck, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { reloginAccount, reprobeAccounts, switchAccountToGraph } from "@/features/accounts/actions";
-import { securityLabel } from "@/features/accounts/describe";
+import { AccountActions } from "@/features/accounts/AccountActions";
+import { reprobeAccounts } from "@/features/accounts/actions";
+import { securityLabel, stampText } from "@/features/accounts/describe";
 import type { AccountDto } from "@/ipc";
-import { canRelogin, canSwitchToGraph, groupOf, statusOf } from "@/lib/account";
+import { groupOf, statusOf } from "@/lib/account";
 import { useUi } from "@/stores/ui";
 import { EmptyState } from "./EmptyState";
 
 export function AccountState({ account }: { account: AccountDto }) {
   const { t } = useTranslation();
   const kind = statusOf(account);
-
-  const reprobe = (label: string) => (
-    <Button variant="outline" size="sm" onClick={() => void reprobeAccounts([account.id])}>
-      <RefreshCw data-icon="inline-start" />
-      {label}
-    </Button>
-  );
   const info = <AccountFacts account={account} />;
+  const actions = <AccountActions account={account} />;
 
   switch (kind) {
     case "ok":
@@ -52,16 +37,7 @@ export function AccountState({ account }: { account: AccountDto }) {
           description={
             <span className="select-text">{account.lastError ?? t("list.auth.description")}</span>
           }
-          actions={
-            canRelogin(account) ? (
-              <Button size="sm" onClick={() => reloginAccount(account)}>
-                <LogIn data-icon="inline-start" />
-                {t("accounts.menu.relogin")}
-              </Button>
-            ) : (
-              reprobe(t("accounts.menu.reprobe"))
-            )
-          }
+          actions={actions}
         >
           {account.provider === "imap" && (
             <p className="mb-3 text-[11.5px] leading-relaxed text-faint">{t("list.auth.customHint")}</p>
@@ -78,17 +54,7 @@ export function AccountState({ account }: { account: AccountDto }) {
           description={
             <span className="select-text">{account.lastError ?? t("list.error.description")}</span>
           }
-          actions={
-            <>
-              {reprobe(t("accounts.menu.reprobe"))}
-              {canSwitchToGraph(account) && (
-                <Button variant="outline" size="sm" onClick={() => switchAccountToGraph(account)}>
-                  <Waypoints data-icon="inline-start" />
-                  {t("accounts.menu.switchToGraph")}
-                </Button>
-              )}
-            </>
-          }
+          actions={actions}
         >
           {info}
         </EmptyState>
@@ -99,7 +65,7 @@ export function AccountState({ account }: { account: AccountDto }) {
           icon={<CircleDashed />}
           title={t("list.new.title")}
           description={t("list.new.description")}
-          actions={reprobe(t("list.new.action"))}
+          actions={actions}
         >
           {info}
         </EmptyState>
@@ -120,7 +86,7 @@ export function AccountState({ account }: { account: AccountDto }) {
   }
 }
 
-/** 账号的几项基本信息：类型、通道或服务器、备注、添加时间。 */
+/** 账号的几项基本信息：类型、通道或服务器、备注、添加时间、上次成功收取和上次检测。 */
 function AccountFacts({ account }: { account: AccountDto }) {
   const { t } = useTranslation();
   const added = useMemo(
@@ -156,6 +122,8 @@ function AccountFacts({ account }: { account: AccountDto }) {
   if (account.note) rows.push({ label: t("notes.label"), value: account.note });
   if (account.displayName) rows.push({ label: t("list.facts.name"), value: account.displayName });
   rows.push({ label: t("list.facts.added"), value: added });
+  rows.push({ label: t("list.facts.lastReceiveOk"), value: stampText(t, account.lastReceiveOkAt) });
+  rows.push({ label: t("list.facts.lastProbe"), value: stampText(t, account.lastProbeAt) });
 
   return (
     <dl className="divide-y rounded-lg border bg-background/60 text-left text-[12px]">

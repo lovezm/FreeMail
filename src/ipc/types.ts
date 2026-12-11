@@ -91,6 +91,14 @@ export interface AccountDto {
   /** 正在探测通道（进行中的后台任务），此时 state 还是旧值 */
   probing: boolean;
   lastError: string | null;
+  /** 上次通道检测结束的时刻，毫秒时间戳；没检测过为 null */
+  lastProbeAt: number | null;
+  /** 上次收取结束的时刻，不论成败；手动、自动、等验证码、本地 API 的 refresh=1 都算 */
+  lastReceiveAt: number | null;
+  /** 上次收取成功的时刻 */
+  lastReceiveOkAt: number | null;
+  /** 上次收取失败的原因；成功时为 null */
+  lastReceiveError: string | null;
   /** 所属分组；null 表示未分组 */
   groupId: number | null;
   /** 备注 */

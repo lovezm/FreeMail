@@ -31,3 +31,10 @@ export function describeRoute(t: TFunction, account: AccountDto): string {
   const security = securityLabel(t, account.imapSecurity);
   return [endpoint || t("provider.imap"), security].filter(Boolean).join(" · ");
 }
+
+const stampFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+
+/** 上次收取、上次检测这类时刻，写成绝对时间；没有过时写“还没有”。 */
+export function stampText(t: TFunction, at: number | null): string {
+  return at === null ? t("list.facts.never") : stampFormat.format(new Date(at));
+}

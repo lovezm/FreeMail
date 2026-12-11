@@ -1,5 +1,8 @@
 // 浏览器演示里的「等验证码」：规则和后端（crates/core/src/service/watch.rs、src-tauri/src/watch.rs）一致——
 // 参数检查、同一时间只等一个、开始前两分钟内刚到的未读验证码直接算等到、连接失败的邮箱移出、全部移出就停下。
+// 能收的邮箱第 1 秒收一次、之后每 5 秒收一次，结果和真实收取一样记到账号上（见 mockReceive 的 receiveOnce，
+// mockReceiveControl.failWith 指定的失败照样生效：网络错误下次再收，别的错误移出）；收取失败、或者界面看得到的几项
+// （状态灯、检测写的原因、上次收取失败的原因）变了才让界面刷新账号，和外壳一样。本来就连接失败的示例邮箱第一拍直接移出，不记收取结果。
 // 示例验证码邮件什么时候到由 mockWatchControl 决定，不连接任何邮箱。
 //
 // 验收脚本可以 import("/src/ipc/mockWatch.ts") 拿到 mockWatchControl：
@@ -14,10 +17,10 @@
 
 import { recipientMatches } from "@/features/aliases/aliasMatch";
 import type { Api, ApiEvents } from "./api";
-import type { DeliverCode } from "./mockReceive";
-import type { AccountDto, AppError, MailRow, WatchStatus } from "./types";
+import { receiveOnce, type DeliverCode, type ReceiveOwner } from "./mockReceive";
+import type { AppError, MailRow, WatchStatus } from "./types";
 
-type Owner = Pick<AccountDto, "id" | "email" | "state">;
+type Owner = ReceiveOwner;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 
 /** 和后端一致的几个上限 */
@@ -46,6 +49,8 @@ export const mockWatchControl = {
 };
 
 const fail = (code: string, message: string): AppError => ({ code, message });
+/** 界面看得到的几项，和外壳 watch.rs 的 shown 一样：收取的时刻不算 */
+const shownOf = (a: Owner) => JSON.stringify([a.state, a.lastError, a.lastReceiveError]);
 const newest = (a: MailRow, b: MailRow) => b.receivedAt - a.receivedAt || b.id - a.id;
 
 export function createMockWatch({ accounts, deliver, rows, emit }: { accounts: () => Owner[]; deliver: DeliverCode; rows: () => MailRow[]; emit: Emit }):
@@ -111,6 +116,20 @@ export function createMockWatch({ accounts, deliver, rows, emit }: { accounts: (
       // 连接失败的邮箱第一拍就移出，和真实程序授权失败时一样
       const dead = owners.filter((a) => a.state === "error" || a.state === "auth_required");
       const live = owners.filter((a) => !dead.includes(a));
+      const poll = () => {
+        let tell = false;
+        for (const a of [...live]) {
+          const before = shownOf(a);
+          const failed = receiveOnce(a);
+          if (failed || shownOf(a) !== before) tell = true;
+          // 网络错误过一会儿再收；授权、协议之类的错误重试也没用，移出这次等待
+          if (failed && failed.code !== "network") {
+            live.splice(live.indexOf(a), 1);
+            status.dropped = [...status.dropped, { accountId: a.id, email: a.email, message: failed.message }];
+          }
+        }
+        if (tell) emit("accounts://changed", null);
+      };
       // 寄给整个域名时，示例邮件寄给这个域名下的一个地址
       const to = address?.startsWith("*@") ? "signup" + address.slice(1) : address;
       let ticks = 0;
@@ -120,6 +139,7 @@ export function createMockWatch({ accounts, deliver, rows, emit }: { accounts: (
         if (ticks === 1 && dead.length) {
           status.dropped = dead.map((a) => ({ accountId: a.id, email: a.email, message: "示例账号连接失败，请检查登录状态" }));
         }
+        if (ticks % 5 === 1) poll();
         const fresh = rows().filter((r) => matches(r) && !known.has(r.id) && r.receivedAt > started - LOOKBACK_MS).sort(newest)[0];
         if (fresh) { found(fresh, false); return; }
         if (!live.length) {

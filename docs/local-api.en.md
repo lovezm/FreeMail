@@ -228,6 +228,8 @@ The API reads what FreeMail has already fetched. With `refresh=1` it first runs 
 
 In every case the HTTP status is 200 and the mail data is returned as usual.
 
+A fetch made by `refresh=1` updates the mailbox's fetch record just like a fetch from the interface: when the sign-in credential is confirmed invalid (an IMAP mailbox's login is rejected or it has no saved password, or a Microsoft mailbox's refresh token is confirmed revoked), the mailbox is marked as needing to sign in again, and a successful fetch marks it as working again; failures such as network, proxy, or server errors only record the reason and leave the state alone. `lastReceiveOkAt` in the mailbox list follows; the list never returns the failure reason.
+
 ### Verification codes and links
 
 While fetching, FreeMail recognizes verification codes and verification links in the subject and body on its own; there are no rules to configure. Every message in the list, latest, and single-message answers carries `code` and `link`. When the code is all you want, the dedicated endpoint is simpler:
@@ -305,6 +307,8 @@ If a fetch ran during the wait, `refresh` describes how fetching went over that 
 
 One mailbox can have at most 4 requests waiting at once; further ones get 429. Set your client's timeout somewhat longer than `wait`.
 
+Each fetch made while waiting also updates the mailbox's fetch record, by the same rules as "Fetch first, then answer": a confirmed invalid credential marks it as needing to sign in again, a success marks it as working, and other failures only record the reason without changing the state.
+
 ### Aliases, plus addresses, and domain mail
 
 `email` does not have to be a sign-in account. FreeMail looks for the receiving mailbox in this order and stops at the first match:
@@ -345,7 +349,8 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
       "status": "ok",
       "note": "main account",
       "autoReceive": true,
-      "unread": 3
+      "unread": 3,
+      "lastReceiveOkAt": 1796523590000
     },
     {
       "email": "backup@example.net",
@@ -355,7 +360,8 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
       "status": "auth_required",
       "note": null,
       "autoReceive": false,
-      "unread": 0
+      "unread": 0,
+      "lastReceiveOkAt": null
     }
   ]
 }
@@ -369,10 +375,11 @@ Mailboxes are listed in the order they were added.
 | `aliases` | The alias addresses that belong to the mailbox |
 | `aliasDetails` | Each alias address with its kind (`apple` Apple hidden address, `plus` plus alias, `domain` whole domain, `other` other) and note |
 | `group` | The name of the mailbox's group; `null` when it is in no group |
-| `status` | The mailbox state, matching the interface: `new` not checked yet, `ok` working, `auth_required` needs to sign in again, `error` failed. While the interface shows the channel being checked, this is still the state from before the check |
+| `status` | The mailbox state, matching the interface: `new` not checked yet, `ok` working, `auth_required` needs to sign in again, `error` failed. While the interface shows the channel being checked, this is still the state from before the check. A fetch that confirms the sign-in credential is invalid (an IMAP login rejected or no saved password, or a revoked Microsoft refresh token) also turns it to `auth_required`, and a successful fetch turns it back to `ok`, even from `error` or `new` |
 | `note` | The account note, or `null`. Every script holding the access key can read it, so keep passwords and similar secrets out of notes |
 | `autoReceive` | Whether automatic background fetching is on |
 | `unread` | Unread messages in Inbox plus Junk, not counting sent mail. This is not the number in the sidebar, which counts only mail that arrived since the mailbox was last opened |
+| `lastReceiveOkAt` | When this mailbox was last fetched successfully (Unix milliseconds), or `null` if never. Manual fetches, automatic fetches, waiting for a code in the interface, and `refresh=1` in the API all update it |
 
 The list can be filtered by group and status; a mailbox must satisfy every condition given:
 

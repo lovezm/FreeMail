@@ -136,6 +136,8 @@ export function handleWatchEvent(qc: QueryClient, event: WatchEvent) {
     moveFocusOffStrip();
     qc.setQueryData(WATCH_KEY, null);
   }
+  // 等的过程中每次收取都会记到账号上；外壳只在界面看得到的几项变了时通知，这里结束时再取一次账号兜底（等到了的在 openFoundMail 里取）
+  if (event.state !== "found") void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
   switch (event.state) {
     case "found": {
       const { mail, code, copied, earlier } = event;

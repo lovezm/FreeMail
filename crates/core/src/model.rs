@@ -90,6 +90,14 @@ pub struct Account {
     pub oauth_token_endpoint: Option<String>,
     pub state: AccountState,
     pub last_error: Option<String>,
+    /// 上次通道检测结束的时刻（毫秒时间戳），没检测过为空
+    pub last_probe_at: Option<i64>,
+    /// 上次收取结束的时刻，不论成败
+    pub last_receive_at: Option<i64>,
+    /// 上次收取成功的时刻
+    pub last_receive_ok_at: Option<i64>,
+    /// 上次收取失败的原因；上次收取成功时为空
+    pub last_receive_error: Option<String>,
     pub created_at: i64,
     /// 后台自动收取时要不要收这个邮箱
     pub auto_receive: bool,
@@ -294,6 +302,10 @@ mod tests {
             oauth_token_endpoint: None,
             state: AccountState::Ok,
             last_error: None,
+            last_probe_at: None,
+            last_receive_at: None,
+            last_receive_ok_at: None,
+            last_receive_error: None,
             created_at: 0,
             auto_receive: false,
             proxy: Default::default(),

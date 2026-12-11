@@ -298,9 +298,10 @@ impl Core {
             }
         };
 
-        self.store.update_account_with_secrets(id, &update, new_password, new_token)?;
         // 微软账号的密码只是本地存档；仅真正参与认证的变更需要重新验证。
         needs_probe |= new_token.is_some() || (account.provider == Provider::Imap && new_password.is_some());
+        // 需要重新验证的就是换了凭据：一并记下时刻，开始得更早的收取不再改状态
+        self.store.update_account_with_secrets(id, &update, new_password, new_token, needs_probe)?;
         if needs_probe {
             // 旧凭据换出来的访问令牌不能再用
             self.tokens.forget(id);
@@ -1530,6 +1531,26 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn 密码账号收取时登录被拒或没存密码标为需要重新授权() {
+        use crate::receive::{ReceiveFolders, ReceiveMode};
+        let (core, store, _) = core_with(FakeTester::default());
+        let port = imap_server(false).await;
+        let mut input = server_input("本机邮局", "127.0.0.1", &[]);
+        (input.port, input.security) = (port, ImapSecurity::None);
+        let server = store.save_server(&input).unwrap();
+        for (email, secrets) in [("rejected@example.com", vec![(SecretKind::Password, "pw")]), ("nopass@example.com", vec![])] {
+            let id = store.insert_account(&NewAccount::password(email, server.id, AccountState::Ok), &secrets).unwrap();
+            let account = core.get_account(id).unwrap();
+            let result = core.receive_account_with(&account, ReceiveFolders::Incoming, ReceiveMode::Sync, |_| {}).await;
+            assert!(matches!(&result, Err(Error::Auth(_))), "{email}：{result:?}");
+            let after = store.get_account(id).unwrap();
+            assert_eq!(after.state, AccountState::AuthRequired, "{email}");
+            assert!(after.last_error.is_some() && after.last_error == after.last_receive_error, "{email}：{after:?}");
+            assert!(after.last_receive_at.is_some() && after.last_receive_ok_at.is_none(), "{email}");
+        }
     }
 
     #[tokio::test]

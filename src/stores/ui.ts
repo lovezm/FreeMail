@@ -48,6 +48,8 @@ export interface AliasBookOptions {
 
 /** 批量窗口只冻结目标身份，不保留账号的凭据或整条邮件。 */
 export type AccountActionTarget = Pick<AccountDto, "id" | "email" | "provider">;
+/** 打开编辑窗时先把焦点放到哪一项：password 是密码框（「修改密码」按钮用） */
+export type AccountEditorFocus = "password";
 type AccountAction = "export" | "refresh";
 
 interface UiState {
@@ -67,6 +69,8 @@ interface UiState {
   accountAction: { kind: AccountAction; targets: AccountActionTarget[] } | null;
   /** 只保留当前编辑账号的编号，凭据留在弹窗自身。 */
   editingAccountId: number | null;
+  /** 编辑窗打开后先聚焦哪一项；null 表示照常 */
+  editingFocus: AccountEditorFocus | null;
   groupDialog: GroupDialogState | null;
   /** 等待二次确认的待删除分组 */
   removeGroupTarget: GroupDto | null;
@@ -116,7 +120,7 @@ interface UiState {
   openAddDialog(tab?: AddAccountTab): void;
   setAddDialogTab(tab: AddAccountTab): void;
   closeAddDialog(): void;
-  openAccountEditor(id: number): void;
+  openAccountEditor(id: number, focus?: AccountEditorFocus): void;
   closeAccountEditor(): void;
   openAccountAction(kind: AccountAction, targets: readonly AccountActionTarget[]): void;
   closeAccountAction(): void;
@@ -178,6 +182,7 @@ export const useUi = create<UiState>()(
       noteTargets: null,
       accountAction: null,
       editingAccountId: null,
+      editingFocus: null,
       groupDialog: null,
       removeGroupTarget: null,
       localApiOpen: false,
@@ -260,8 +265,8 @@ export const useUi = create<UiState>()(
       openAddDialog: (tab = "imap") => set({ addDialog: { open: true, tab } }),
       setAddDialogTab: (tab) => set((state) => ({ addDialog: { ...state.addDialog, tab } })),
       closeAddDialog: () => set((state) => ({ addDialog: { ...state.addDialog, open: false } })),
-      openAccountEditor: (id) => set({ editingAccountId: id }),
-      closeAccountEditor: () => set({ editingAccountId: null }),
+      openAccountEditor: (id, focus) => set({ editingAccountId: id, editingFocus: focus ?? null }),
+      closeAccountEditor: () => set({ editingAccountId: null, editingFocus: null }),
       openAccountAction: (kind, accounts) => {
         const targets = new Map<number, AccountActionTarget>();
         for (const { id, email, provider } of accounts) {

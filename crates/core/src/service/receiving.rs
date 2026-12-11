@@ -2,6 +2,7 @@
 use super::*;
 use crate::auth::microsoft::Resource;
 use crate::model::{Channel, SmtpEndpoint};
+use crate::store::ReceiveResult;
 use crate::graph::SeenWrite;
 use crate::imap::receive::{SeenRequest, store_seen};
 use crate::receive::{
@@ -330,10 +331,20 @@ impl Core {
         newest_only: bool,
         mut progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
+        // 已经拿到邮箱锁、还没读凭据：这以后的探测和换令牌结论都比这次收取新
+        let started_at = crate::model::now_ms();
         // 转发规则要知道这一轮新到了哪些邮件：记下开始的时刻和库里最大的行号（程序中途退出时留在库里）
         let watch = self.forward_watch(target.id);
-        let proxy = self.proxy_for(target.id)?;
+        // 取代理也算在这次收取里：代理池空了、指定的代理被删了，同样要记到账号上。
+        // 取不到时不联网，进去就报错（不会改走直连）
+        let (proxy, proxy_error) = match self.proxy_for(target.id) {
+            Ok(proxy) => (proxy, None),
+            Err(error) => (None, Some(error)),
+        };
         let outcome = crate::netroute::with_proxy(proxy.as_deref(), async {
+            if let Some(error) = proxy_error {
+                return Err(error);
+            }
             let account = self.get_account(target.id)?;
             if account.email != target.email || account.created_at != target.created_at {
                 return Err(Error::NotFound);
@@ -430,7 +441,32 @@ impl Core {
         if let Some(watch) = watch {
             self.queue_forwards(target.id, watch);
         }
+        self.record_receive(target, started_at, &outcome);
         outcome
+    }
+
+    /// 把这次收取的结果记到账号上。写不进去（比如恢复备份后连接已只读）就算了，不影响收取本身的结果。
+    fn record_receive(&self, target: &Account, started_at: i64, outcome: &Result<()>) {
+        let message;
+        let result = match outcome {
+            Ok(()) => ReceiveResult::Ok,
+            // 账号删掉或换了人、叫停了：不记
+            Err(Error::NotFound | Error::Cancelled) => return,
+            Err(error) => {
+                message = error.to_string();
+                let revoked = matches!(error, Error::Auth(_))
+                    && match target.provider {
+                        // 密码账号收取时的授权错误只有两种：登录被拒、没存密码（见 password_login）
+                        Provider::Imap => true,
+                        // 微软账号只认这次收取开始以后换令牌确认的失效；缺权限、XOAUTH2 被拒、Graph 401/403 都不算
+                        Provider::Microsoft => self.tokens.revoked_since(target.id, started_at),
+                    };
+                if revoked { ReceiveResult::Revoked(&message) } else { ReceiveResult::Failed(&message) }
+            }
+        };
+        let _ = self
+            .store
+            .record_receive_result(target.id, target.created_at, started_at, crate::model::now_ms(), result);
     }
 
     /// 把一个文件夹的服务器清单和本地缓存对账：立即应用"删除"和"已读变化"，返回要下载的新邮件。

@@ -17,6 +17,7 @@
     "test:latest-code": "node --test tests/latest-code.test.mjs",
     "test:mail-time": "node --test tests/mail-time.test.mjs",
     "test:receive-failures": "node --test tests/receive-failures.test.mjs",
+    "test:receive-result": "node --test tests/receive-result.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

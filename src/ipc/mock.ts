@@ -13,6 +13,7 @@
 //   · 自定义 IMAP 的密码为 "wrong"：登录这一步失败
 
 import { createMockReceive } from "./mockReceive";
+import { usedControl } from "./mockControl";
 import { createMockLocalApi } from "./mockLocalApi";
 import { createMockProxy } from "./mockProxy";
 import { createMockForward } from "./mockForward";
@@ -319,6 +320,8 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
       createdAt: now - Math.floor(random() * 60) * 86_400_000 - index * 60_000,
       autoReceive: false,
       proxy: { mode: "inherit" },
+      // 每九个里有一个已用：按序号算，不取随机数，免得打乱固定种子的序列；预览里能直接看到已用标记
+      usedAt: index % 9 === 4 ? now - (index + 1) * 3_600_000 : null,
       password: lostSecrets ? null : `Pw-${randomToken(random, 10)}`,
       refreshToken: isMs && !lostSecrets ? fakeRefreshToken(random) : null,
     };
@@ -477,6 +480,7 @@ function newAccount(fields: Partial<MockAccount> & Pick<MockAccount, "email" | "
     createdAt: Date.now(),
     autoReceive: false,
     proxy: { mode: "inherit" },
+    usedAt: null,
     password: null,
     refreshToken: null,
     ...fields,
@@ -1269,6 +1273,23 @@ export const mockApi: Api = {
     const targets = accounts.filter((a) => selected.has(a.id));
     if (targets.length !== selected.size) throw appError("invalid", "所选账号已发生变化，请重新选择后再设置自动收取");
     targets.forEach((a) => { a.autoReceive = on; });
+    emit("accounts://changed", null);
+    return targets.length;
+  },
+
+  async accountSetUsed(ids, used) {
+    const control = usedControl();
+    await sleep(control.delayMs ?? between(60, 120));
+    const selected = new Set(ids);
+    if (!selected.size) throw appError("invalid", "请先选择要标记的邮箱");
+    const targets = accounts.filter((a) => selected.has(a.id));
+    if (targets.length !== selected.size) throw appError("invalid", "所选邮箱已发生变化，请重新选择后再标记");
+    if (control.failures > 0) {
+      control.failures -= 1;
+      throw appError("db", "模拟写库失败");
+    }
+    const now = Date.now();
+    targets.forEach((a) => { a.usedAt = used ? (a.usedAt ?? now) : null; });
     emit("accounts://changed", null);
     return targets.length;
   },

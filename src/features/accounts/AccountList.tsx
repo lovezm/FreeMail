@@ -3,10 +3,22 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import type { AccountDto, GroupDto } from "@/ipc";
+import { ariaShortcut, keyName, shortcutDef } from "@/features/commands/shortcuts";
+import { isMac } from "@/lib/platform";
 import { groupKey, useUi } from "@/stores/ui";
+import { copyEmails } from "./actions";
 import { AccountMenuItems, GroupMenuItems, ListMenuItems } from "./AccountMenu";
 import { accountRowHeight, AccountRow } from "./AccountRow";
 import { GROUP_ROW_HEIGHT, GroupHeaderRow } from "./GroupHeaderRow";
+import { bucketize } from "./takeNext";
+
+const LIST_KEYS = ["Enter F2", ariaShortcut(shortcutDef("accountCopy"), isMac)].join(" ");
+
+/** 页面上选中的文字落在这个元素里 */
+function textSelectedIn(element: Element): boolean {
+  const selection = window.getSelection();
+  return !!selection && !selection.isCollapsed && element.contains(selection.anchorNode);
+}
 
 interface AccountListProps {
   /** 经过搜索与筛选后要显示的账号 */
@@ -30,7 +42,7 @@ type MenuTarget = { kind: "blank" } | { kind: "accounts" } | { kind: "group"; gr
  * 账号列表：按分组折叠展示。虚拟滚动把组头和账号都当作行，只渲染视口附近的行，
  * 几百上千个账号也保持流畅。
  * 选择方式：单击单选；Cmd/Ctrl 点选；Shift 连选；方向键移动，按住 Shift 扩展；
- * Cmd/Ctrl+A 全选；Esc 收回到单选；Delete（macOS 上为 Cmd+Backspace）删除。
+ * Cmd/Ctrl+A 全选；Cmd/Ctrl+C 按显示顺序复制所选的地址；Esc 收回到单选；Delete（macOS 上为 Cmd+Backspace）删除。
  * 折叠起来的账号不参与这些操作。
  */
 export function AccountList({ accounts, allAccounts, groups, filtering }: AccountListProps) {
@@ -49,29 +61,18 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
   const [menuTarget, setMenuTarget] = useState<MenuTarget>({ kind: "blank" });
 
   const rows = useMemo<ListRow[]>(() => {
-    const known = new Set(groups.map((group) => group.id));
-    const buckets = new Map<number | null, AccountDto[]>();
-    for (const account of accounts) {
-      // 指向已删除分组的账号按未分组处理
-      const id = account.groupId !== null && known.has(account.groupId) ? account.groupId : null;
-      const bucket = buckets.get(id);
-      if (bucket) bucket.push(account);
-      else buckets.set(id, [account]);
-    }
     const collapsed = new Set(collapsedGroups);
     const result: ListRow[] = [];
-    const push = (group: GroupDto | null) => {
-      const members = buckets.get(group?.id ?? null) ?? [];
+    // 分组按分组列表的顺序，未分组排最后（指向已删除分组的账号按未分组处理）；取下一个未用邮箱按同样的顺序挑
+    for (const { group, members } of bucketize(accounts, groups)) {
       // “未分组”没有账号时不占一行；真实分组只在没有搜索和筛选时才显示空的
-      if (members.length === 0 && (group === null || filtering)) return;
+      if (members.length === 0 && (group === null || filtering)) continue;
       const key = groupKey(group?.id ?? null);
       const isCollapsed = collapsed.has(key);
       result.push({ kind: "group", key: `h${key}`, group, count: members.length, collapsed: isCollapsed });
-      if (isCollapsed) return;
+      if (isCollapsed) continue;
       for (const account of members) result.push({ kind: "account", key: `a${account.id}`, account });
-    };
-    for (const group of groups) push(group);
-    push(null);
+    }
     return result;
   }, [accounts, groups, collapsedGroups, filtering]);
 
@@ -183,6 +184,18 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
       selectAll();
       return;
     }
+    // ⌘C（其他平台 Ctrl+C）按显示顺序复制所选、看得见的邮箱地址。只有选中的文字落在这个列表里时才让浏览器照常复制：
+    // 阅读窗格里先前选中的文字在焦点移到列表以后还留着，不能让它顶替所选的地址
+    if (mod && keyName(event.nativeEvent) === "c" && !event.shiftKey && !event.altKey && !event.repeat && !textSelectedIn(event.currentTarget)) {
+      const picked = useUi.getState().selectedIds;
+      const byId = new Map(accounts.map((account) => [account.id, account]));
+      const list = orderedIds.flatMap((id) => (picked.has(id) ? [byId.get(id)!] : []));
+      if (list.length) {
+        event.preventDefault();
+        void copyEmails(list);
+      }
+      return;
+    }
     // 组头保留按钮本身的回车和空格；删除快捷键只针对账号列表。
     if ((event.target as HTMLElement).closest("[data-group-header]") && event.key !== "Escape") return;
     const ui = useUi.getState();
@@ -244,7 +257,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
           role="listbox"
           aria-multiselectable="true"
           aria-label={t("accounts.listLabel")}
-          aria-keyshortcuts="Enter F2"
+          aria-keyshortcuts={LIST_KEYS}
           tabIndex={0}
           onKeyDown={handleKeyDown}
           onContextMenu={(event) => {
@@ -293,7 +306,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
         ) : menuTarget.kind === "group" ? (
           <GroupMenuItems group={menuTarget.group} />
         ) : (
-          <ListMenuItems onSelectAll={selectAll} canSelectAll={orderedIds.length > 0} />
+          <ListMenuItems onSelectAll={selectAll} canSelectAll={orderedIds.length > 0} hasAccounts={allAccounts.length > 0} />
         )}
       </ContextMenuContent>
     </ContextMenu>

@@ -450,8 +450,8 @@ async (p) => {
   const moreButton = p.getByRole("button", { name: "更多", exact: true });
   await moreButton.click();
   const items = await p.getByRole("menuitem").evaluateAll(els => els.map(el => el.getAttribute("aria-label") || el.textContent.replace(/[⌘?]|Ctrl|K$/g, "").trim()));
-  for (const name of ["邮局服务器管理", "别名簿", "本地 API 服务", "转发规则", "代理池", "备份与恢复", "命令面板", "键盘快捷键"]) assert(items.some(item => item.startsWith(name)), "更多菜单里缺少 " + name + "：" + items.join("、"));
-  assert(await p.locator("[data-more-item]").count() === 8, "更多菜单应有八项");
+  for (const name of ["按清单选中账号", "邮局服务器管理", "别名簿", "本地 API 服务", "转发规则", "代理池", "备份与恢复", "命令面板", "键盘快捷键"]) assert(items.some(item => item.startsWith(name)), "更多菜单里缺少 " + name + "：" + items.join("、"));
+  assert(await p.locator("[data-more-item]").count() === 9, "更多菜单应有九项");
   await p.getByRole("menuitem", { name: /^键盘快捷键/ }).click();
   const help = p.locator("[role=dialog][data-shortcut-help]");
   await help.waitFor();

@@ -67,7 +67,7 @@ async (p) => {
   eq(await shown.innerText(), "http://127.0.0.1:18765/api/accounts?token=访问密钥", "密钥隐藏时的地址");
   assert(!(await dialog.innerText()).includes("token=" + KEY), "密钥隐藏时页面上不应出现带密钥的地址");
   const hint = await item.innerText();
-  for (const text of ["只认访问密钥本身", "带着能读全部邮箱的访问密钥", "不要在浏览器里打开", "分组、状态、备注和未读数", "&group=分组名", "&ungrouped=1", "&status=ok", "+ 写成 %2B"]) {
+  for (const text of ["只认访问密钥本身", "带着能读全部邮箱的访问密钥", "不要在浏览器里打开", "分组、状态、备注和未读数", "&group=分组名", "&ungrouped=1", "&status=ok", "&used=0", "以及是否标为已用", "+ 写成 %2B"]) {
     assert(hint.includes(text), "说明里应写着「" + text + "」：" + hint);
   }
   let before = await copiedCount();

@@ -124,6 +124,8 @@ export interface AccountDto {
   autoReceive: boolean;
   /** 这个邮箱联网走哪条路 */
   proxy: ProxyRoute;
+  /** 第一次标为已用的时刻，毫秒；没标过为 null */
+  usedAt: number | null;
 }
 
 /** 只返回公开版本元数据；发布页固定在原生端，网页不传下载地址。 */

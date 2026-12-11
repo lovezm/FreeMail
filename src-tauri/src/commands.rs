@@ -201,6 +201,19 @@ pub async fn account_set_auto_receive(
     Ok(count)
 }
 
+/// 把一批邮箱标为已用或取消已用。
+#[tauri::command]
+pub async fn account_set_used(
+    app: AppHandle,
+    state: Shared<'_>,
+    ids: Vec<i64>,
+    used: bool,
+) -> CommandResult<usize> {
+    let count = state.core.set_accounts_used(&ids, used)?;
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(count)
+}
+
 /// 给一批邮箱设置联网走哪条路。
 #[tauri::command]
 pub async fn account_set_proxy(

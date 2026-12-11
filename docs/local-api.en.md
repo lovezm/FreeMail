@@ -96,7 +96,7 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `/api/code?email=` | The verification code from the newest message that has one |
 | `/api/link?email=` | The verification link from the newest message that has one |
 | `/api/attachment?email=&id=&part=` | Download one attachment of a message; the answer is the file itself. See "Downloading attachments" |
-| `/api/accounts` | The mailbox list, which can be filtered by group and status. Accepts only the access key itself |
+| `/api/accounts` | The mailbox list, which can be filtered by group, status, and used mark. Accepts only the access key itself |
 
 ### Parameters
 
@@ -118,6 +118,7 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `group` | Mailbox list | Only mailboxes in this group. ASCII letters in the group name are case-insensitive and surrounding spaces are ignored; a group that does not exist gives 404. Write a plus sign in the group name as `%2B`, or it is read as a space |
 | `ungrouped` | Mailbox list | `1` keeps only mailboxes in no group; cannot be combined with `group` |
 | `status` | Mailbox list | Only mailboxes in this state: `new`, `ok`, `auth_required`, or `error`; see "Mailbox list" |
+| `used` | Mailbox list | `1` keeps only mailboxes marked as used, `0` only unused ones |
 
 Messages are ordered newest first. Filters can be combined; a message must satisfy all of them.
 
@@ -349,6 +350,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
       "status": "ok",
       "note": "main account",
       "autoReceive": true,
+      "used": true,
       "unread": 3,
       "lastReceiveOkAt": 1796523590000
     },
@@ -360,6 +362,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
       "status": "auth_required",
       "note": null,
       "autoReceive": false,
+      "used": false,
       "unread": 0,
       "lastReceiveOkAt": null
     }
@@ -378,10 +381,11 @@ Mailboxes are listed in the order they were added.
 | `status` | The mailbox state, matching the interface: `new` not checked yet, `ok` working, `auth_required` needs to sign in again, `error` failed. While the interface shows the channel being checked, this is still the state from before the check. A fetch that confirms the sign-in credential is invalid (an IMAP login rejected or no saved password, or a revoked Microsoft refresh token) also turns it to `auth_required`, and a successful fetch turns it back to `ok`, even from `error` or `new` |
 | `note` | The account note, or `null`. Every script holding the access key can read it, so keep passwords and similar secrets out of notes |
 | `autoReceive` | Whether automatic background fetching is on |
+| `used` | Whether the mailbox is marked as used in the interface (from the context menu, or automatically when N takes it). The API is read-only and does not give the time of the mark |
 | `unread` | Unread messages in Inbox plus Junk, not counting sent mail. This is not the number in the sidebar, which counts only mail that arrived since the mailbox was last opened |
 | `lastReceiveOkAt` | When this mailbox was last fetched successfully (Unix milliseconds), or `null` if never. Manual fetches, automatic fetches, waiting for a code in the interface, and `refresh=1` in the API all update it |
 
-The list can be filtered by group and status; a mailbox must satisfy every condition given:
+The list can be filtered by group, status, and used mark; a mailbox must satisfy every condition given:
 
 ```bash
 curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=Signups' -d status=ok -d token=ACCESS_KEY
@@ -391,6 +395,7 @@ curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=Signups' -
 - To see only mailboxes in no group, use `ungrouped=1`; it cannot be combined with `group` (`ungrouped=0` is the same as leaving it out).
 - An empty value is the same as leaving the parameter out: `group=` does not mean "no group" and still returns every mailbox.
 - `status` must be lowercase; anything else gives 400.
+- `used=1` (or `true`) keeps only used mailboxes and `used=0` (or `false`) only unused ones; any other value gives 400, and an empty value is the same as leaving it out.
 
 ## Errors
 

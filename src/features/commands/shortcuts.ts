@@ -18,7 +18,7 @@ export type ShortcutGroup = "general" | "mail" | "accounts" | "palette";
 export type ShortcutId =
   | "palette" | "help" | "focusSearch" | "accountSearch" | "receive" | "mailWatch"
   | "mailNext" | "mailPrev" | "mailOpen" | "mailToggleSeen" | "mailCopyCode" | "mailCopyLatestCode" | "mailDelete" | "mailSelectPage" | "mailMenu"
-  | "accountMove" | "accountExtend" | "accountSelectAll" | "accountEdit" | "accountRemove" | "accountCollapse"
+  | "accountTakeNext" | "accountMove" | "accountExtend" | "accountSelectAll" | "accountCopy" | "accountEdit" | "accountRemove" | "accountCollapse"
   | "paletteMove" | "paletteRun" | "paletteClose";
 
 export interface ShortcutDef {
@@ -86,9 +86,13 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "mailSelectPage", group: "mail", combos: [{ key: "a", mod: true, areas: MAIL_LIST }], dispatch: false },
   { id: "mailMenu", group: "mail", combos: [{ key: "F10", shift: true, areas: MAIL_LIST }, { key: "ContextMenu", areas: MAIL_LIST }], dispatch: false },
 
+  // 取下一个未用邮箱：复制地址并标为已用。和 R 一样不限区域，侧栏里、中栏里、页面上都能按
+  { id: "accountTakeNext", group: "accounts", combos: [{ key: "n" }], dispatch: true },
   { id: "accountMove", group: "accounts", combos: [{ key: "ArrowUp", areas: SIDEBAR }, { key: "ArrowDown", areas: SIDEBAR }], dispatch: false },
   { id: "accountExtend", group: "accounts", combos: [{ key: "ArrowUp", shift: true, areas: SIDEBAR }, { key: "ArrowDown", shift: true, areas: SIDEBAR }], dispatch: false },
   { id: "accountSelectAll", group: "accounts", combos: [{ key: "a", mod: true, areas: SIDEBAR }], dispatch: false },
+  // 账号列表自己处理：选中的文字落在列表里时才让浏览器照常复制，列表外面留着的选区不算
+  { id: "accountCopy", group: "accounts", combos: [{ key: "c", mod: true, areas: SIDEBAR }], dispatch: false },
   { id: "accountEdit", group: "accounts", combos: [{ key: "Enter", areas: SIDEBAR }, { key: "F2", areas: SIDEBAR }], dispatch: false },
   { id: "accountRemove", group: "accounts", combos: [{ key: "Delete", areas: SIDEBAR }, { key: "Backspace", mod: true, areas: SIDEBAR }], dispatch: false },
   { id: "accountCollapse", group: "accounts", combos: [{ key: "Escape", areas: SIDEBAR }], dispatch: false },

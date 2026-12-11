@@ -44,6 +44,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0018_mail_aliases.sql")),
     Migration::Schema(include_str!("../migrations/0019_mail_attachments.sql")),
     Migration::Schema(include_str!("../migrations/0020_receive_result.sql")),
+    Migration::Schema(include_str!("../migrations/0021_account_used.sql")),
 ];
 
 enum Migration {
@@ -61,7 +62,7 @@ const PROVIDERS_JSON: &str = include_str!("../../../shared/mail-providers.json")
 const ACCOUNT_COLUMNS: &str = "id, email, display_name, provider, channel, auth_kind, login_name, \
      server_id, group_id, note, oauth_client_id, oauth_token_endpoint, state, last_error, \
      created_at, auto_receive, proxy_mode, proxy_id, last_probe_at, last_receive_at, last_receive_ok_at, \
-     last_receive_error";
+     last_receive_error, used_at";
 
 const GROUP_COLUMNS: &str = "id, name, proxy_mode, proxy_id";
 
@@ -465,6 +466,31 @@ impl Store {
             for &id in ids {
                 if processed.insert(id) && update.execute(params![id, on, now])? != 1 {
                     return Err(Error::Invalid("所选账号已发生变化，请重新选择后再设置自动收取".into()));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(processed.len())
+    }
+
+    /// 把一批邮箱标为已用或取消已用。标为已用时保留第一次的时刻，取消时清空。
+    /// 返回去重后处理的账号数；选择中有已删除账号时整批回滚。
+    pub fn set_accounts_used(&self, ids: &[i64], used: bool) -> Result<usize> {
+        if ids.is_empty() {
+            return Err(Error::Invalid("请先选择要标记的邮箱".into()));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let mut processed = HashSet::with_capacity(ids.len());
+        {
+            let mut update = tx.prepare_cached(
+                "UPDATE accounts SET used_at = CASE WHEN ?2 THEN coalesce(used_at, ?3) ELSE NULL END, \
+                 updated_at = ?3 WHERE id = ?1",
+            )?;
+            for &id in ids {
+                if processed.insert(id) && update.execute(params![id, used, now])? != 1 {
+                    return Err(Error::Invalid("所选邮箱已发生变化，请重新选择后再标记".into()));
                 }
             }
         }
@@ -1277,6 +1303,7 @@ fn account_from_row(row: &Row<'_>) -> rusqlite::Result<Account> {
         last_receive_at: row.get(19)?,
         last_receive_ok_at: row.get(20)?,
         last_receive_error: row.get(21)?,
+        used_at: row.get(22)?,
     })
 }
 
@@ -2316,6 +2343,95 @@ pub(crate) mod tests {
             (AccountState::AuthRequired, Some("令牌失效"), Some(1234))
         );
         assert_eq!(receive_columns(&account), (None, None, None));
+    }
+
+    #[test]
+    fn 已用标记保留第一次的时刻且可以取消() {
+        let store = memory_store();
+        let (a, _) = password_account(&store, "a@example.com");
+        let (b, _) = password_account(&store, "b@example.com");
+        let (c, _) = password_account(&store, "c@example.com");
+        store.execute_for_test(&format!("UPDATE accounts SET used_at = 123 WHERE id = {a}")).unwrap();
+        let used = |id| store.get_account(id).unwrap().used_at;
+        // 重复的编号只算一次；已经标过的不覆盖第一次的时刻
+        assert_eq!(store.set_accounts_used(&[a, b, a], true).unwrap(), 2);
+        assert_eq!(used(a), Some(123));
+        let stamped = used(b).expect("新标的要有时刻");
+        assert!(stamped > 123);
+        assert_eq!(used(c), None, "没选的不动");
+        // 再标一次也不改时刻
+        assert_eq!(store.set_accounts_used(&[b], true).unwrap(), 1);
+        assert_eq!(used(b), Some(stamped));
+        // 取消只清所选的
+        assert_eq!(store.set_accounts_used(&[a], false).unwrap(), 1);
+        assert_eq!((used(a), used(b)), (None, Some(stamped)));
+        // 取消没标过的也算处理了
+        assert_eq!(store.set_accounts_used(&[c], false).unwrap(), 1);
+        assert_eq!(used(c), None);
+        // 列表里也读得出来
+        let listed: Vec<_> = store.list_accounts().unwrap().iter().map(|x| (x.id, x.used_at)).collect();
+        assert_eq!(listed, [(a, None), (b, Some(stamped)), (c, None)]);
+    }
+
+    #[test]
+    fn 已用标记空列表报错且有不存在的编号整批回滚() {
+        let store = memory_store();
+        let (a, _) = password_account(&store, "a@example.com");
+        assert!(matches!(store.set_accounts_used(&[], true), Err(Error::Invalid(_))));
+        let error = store.set_accounts_used(&[a, 999_999], true).unwrap_err();
+        let Error::Invalid(message) = error else { panic!("应当是输入错误：{error:?}") };
+        // 报错里不带编号
+        assert!(!message.contains("999999") && !message.contains(&a.to_string()), "{message}");
+        assert_eq!(store.get_account(a).unwrap().used_at, None, "整批回滚");
+        // 取消时同样整批回滚
+        store.set_accounts_used(&[a], true).unwrap();
+        assert!(store.set_accounts_used(&[a, 999_999], false).is_err());
+        assert!(store.get_account(a).unwrap().used_at.is_some());
+    }
+
+    #[test]
+    fn 批量导入更新已有账号不动已用标记() {
+        let store = memory_store();
+        let (a, _) = password_account(&store, "a@example.com");
+        store.execute_for_test(&format!("UPDATE accounts SET used_at = 456 WHERE id = {a}")).unwrap();
+        let update = CredentialUpdate {
+            id: a,
+            email: "a@example.com",
+            provider: Provider::Imap,
+            password: Some("pw2"),
+            refresh_token: None,
+            client_id: None,
+            reauth: true,
+        };
+        store.apply_import(&[], &[update]).unwrap();
+        let account = store.get_account(a).unwrap();
+        assert_eq!(account.state, AccountState::New, "换凭据照常生效");
+        assert_eq!(account.used_at, Some(456));
+        // 编辑账号也不动
+        let server = account.server_id;
+        store.update_account(a, &AccountUpdate { server_id: server, note: Some("备注".into()), ..Default::default() }).unwrap();
+        assert_eq!(store.get_account(a).unwrap().used_at, Some(456));
+    }
+
+    #[test]
+    fn 从第二十版升级后已用列为空且只认正的时刻() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..20]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, provider, channel, auth_kind, state, created_at, updated_at)
+               VALUES (5, 'old@example.com', 'microsoft', 'graph', 'oauth2', 'ok', 10, 10);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        for bad in [0, -1] {
+            let result = conn.execute(&format!("UPDATE accounts SET used_at = {bad} WHERE id = 5"), []);
+            assert!(result.is_err(), "used_at = {bad} 应当被拒绝");
+        }
+        let store = Store { conn: Mutex::new(conn), cipher: Cipher::load_or_create(&MemoryKeyStore::default()).unwrap() };
+        assert_eq!(store.get_account(5).unwrap().used_at, None);
+        store.set_accounts_used(&[5], true).unwrap();
+        assert!(store.get_account(5).unwrap().used_at.is_some_and(|t| t > 0));
     }
 
     #[test]

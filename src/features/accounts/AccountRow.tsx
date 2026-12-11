@@ -1,5 +1,5 @@
 import { memo, type MouseEvent } from "react";
-import { Clock, Network, TriangleAlert } from "lucide-react";
+import { Clock, Network, TicketCheck, TriangleAlert } from "lucide-react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
@@ -36,6 +36,7 @@ export const AccountRow = memo(function AccountRow({
   const kind = statusOf(account);
   const [local, domain] = splitEmail(account.email);
   const dimmed = kind === "new" || kind === "probing";
+  const used = account.usedAt !== null;
 
   return (
     <div
@@ -65,7 +66,9 @@ export const AccountRow = memo(function AccountRow({
             <StatusDot kind={kind} />
             <span className="min-w-0 flex-1">
               {account.note && <span className="block truncate text-[12.5px] leading-4 font-medium">{account.note}</span>}
-              <span className={cn("block truncate font-mono tracking-[-0.01em]", account.note ? "text-[10.5px] leading-4 text-muted-foreground" : "text-[12px]")}>
+              {/* 已用的划掉地址；和待检测的变淡区分开，两者可以叠加 */}
+              <span className={cn("block truncate font-mono tracking-[-0.01em]", account.note ? "text-[10.5px] leading-4 text-muted-foreground" : "text-[12px]",
+                used && "line-through decoration-foreground/40")}>
                 <span className={dimmed ? "opacity-70" : undefined}>{local}</span>
                 {domain && <span className={account.note ? undefined : "text-faint"}>@{domain}</span>}
               </span>
@@ -86,6 +89,7 @@ export const AccountRow = memo(function AccountRow({
             {receiveBadge(account) && (
               <TriangleAlert data-receive-failed role="img" aria-label={t("accounts.receiveFailed.badge")} className="size-3 shrink-0 text-warn" />
             )}
+            {used && <TicketCheck data-used role="img" aria-label={t("accounts.used.badge")} className="size-3 shrink-0 text-muted-foreground" />}
             <ChannelTag account={account} />
           </div>
         </TooltipPrimitive.Trigger>
@@ -126,6 +130,9 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
         </div>
         <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
         {account.autoReceive && <div className="mt-1 text-[12px] text-muted-foreground">{t("mail.auto.badge")}</div>}
+        {account.usedAt !== null && (
+          <div data-used-note className="mt-1 text-[12px] text-muted-foreground">{t("accounts.used.tooltip", { time: stampText(t, account.usedAt) })}</div>
+        )}
         {routeNote(t, account.proxy) && <div data-proxy-note className="mt-1 text-[12px] text-muted-foreground">{routeNote(t, account.proxy)}</div>}
         <div data-receive-facts className="mt-1 text-[12px] text-muted-foreground">
           <div>{t("list.facts.lastReceiveOkLine", { time: stampText(t, account.lastReceiveOkAt) })}</div>

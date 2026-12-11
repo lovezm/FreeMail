@@ -212,6 +212,8 @@ export interface Api {
   accountSetNote(ids: number[], note: string | null): Promise<number>;
   /** 给一批邮箱打开或关掉后台自动收取；任一账号不存在时整批不变。 */
   accountSetAutoReceive(ids: number[], on: boolean): Promise<number>;
+  /** 把一批邮箱标为已用或取消已用。标为已用时保留第一次的时刻；任一账号不存在时整批不变。 */
+  accountSetUsed(ids: number[], used: boolean): Promise<number>;
   /** 给一批邮箱设置联网走哪条路；任一账号不存在时整批不变。 */
   accountSetProxy(ids: number[], route: ProxyRoute): Promise<number>;
   /** 导出账号文本，用于复制到剪贴板。ids 为 null 表示全部账号 */

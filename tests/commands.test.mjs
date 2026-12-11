@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
-import { allowShortcut, ariaShortcut, comboText, formatCombo, isTypingTarget, matchShortcut, MAIL_AREAS, shortcutDef, SHORTCUTS } from "../src/features/commands/shortcuts.ts";
+import { allowShortcut, ariaShortcut, comboText, formatCombo, isTypingTarget, keyName, matchShortcut, MAIL_AREAS, shortcutDef, SHORTCUTS } from "../src/features/commands/shortcuts.ts";
 import { ALIAS_LIMIT, arrangeResults, buildJumpIndex, matchScore, normalizeText, splitQuery, topMatches } from "../src/features/commands/commandSearch.ts";
 
 const key = (k, extra = {}) => ({ key: k, code: "", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...extra });
@@ -66,6 +66,47 @@ test("Shift+C 复制最新验证码、Shift+R 等验证码，和不按 Shift 的
   assert.equal(comboText(shortcutDef("mailCopyLatestCode").combos[0], true), "⇧C");
   assert.equal(comboText(shortcutDef("mailCopyLatestCode").combos[0], false), "Shift+C");
   assert.equal(comboText(shortcutDef("mailWatch").combos[0], false), "Shift+R");
+});
+
+test("N 取下一个未用邮箱、侧栏 ⌘C 复制地址：不冲突，输入框里、开着窗口、按住重复、组字时都不触发", () => {
+  const everywhere = ["mailList", "list", "reader", "sidebar", "none", "other"];
+  for (const area of everywhere) {
+    assert.equal(idOf(key("n"), false, area), "accountTakeNext", "N 在 " + area);
+    assert.ok(allowed(key("n"), { area }), "N 在 " + area + " 交给分发器");
+  }
+  assert.equal(idOf(key("N"), true), "accountTakeNext", "CapsLock 开着也认");
+  assert.equal(idOf(key("т", { code: "KeyN" }), false), "accountTakeNext", "俄文布局按 N 的键位认");
+  assert.equal(idOf(key("n", { shiftKey: true }), false), null, "Shift+N 不触发");
+  assert.equal(idOf(key("N", { shiftKey: true }), true), null);
+  assert.equal(idOf(key("n", { metaKey: true }), true), null, "⌘N 不触发");
+  assert.equal(idOf(key("n", { ctrlKey: true }), false), null, "Ctrl+N 不触发");
+  assert.equal(idOf(key("n", { altKey: true }), false), null);
+  assert.ok(!allowed(key("n"), { typing: true }), "输入框里是打字");
+  assert.ok(!allowed(key("n"), { typing: true, area: "sidebar" }), "侧栏搜索框里也是打字");
+  assert.ok(!allowed(key("n"), { overlay: true }), "开着窗口时不触发");
+  assert.ok(!allowed(key("n"), { repeat: true }), "按住不放不连续取号");
+  assert.ok(!allowed(key("n"), { composing: true }), "组字时不触发");
+  // ⌘C 只在侧栏匹配到复制地址，由账号列表自己处理，不交给分发器
+  assert.equal(idOf(key("c", { metaKey: true }), true, "sidebar"), "accountCopy");
+  assert.equal(idOf(key("c", { ctrlKey: true }), false, "sidebar"), "accountCopy");
+  assert.equal(idOf(key("C", { ctrlKey: true }), false, "sidebar"), "accountCopy", "CapsLock 开着也认");
+  assert.equal(keyName({ key: "с", code: "KeyC" }), "c", "俄文布局下 C 的键位");
+  assert.ok(!allowed(key("c", { ctrlKey: true }), { area: "sidebar" }), "不交给分发器");
+  for (const area of ["mailList", "list", "reader", "none", "other"]) assert.equal(idOf(key("c", { ctrlKey: true }), false, area), null, "⌘C 在 " + area + " 是浏览器原生复制");
+  assert.equal(idOf(key("c", { ctrlKey: true, shiftKey: true }), false, "sidebar"), null, "Ctrl+Shift+C 不算");
+  assert.equal(idOf(key("c"), false, "mailList"), "mailCopyCode", "邮件列表里不带修饰键的 C 仍是复制验证码");
+  assert.equal(idOf(key("c", { shiftKey: true }), false, "sidebar"), "mailCopyLatestCode", "Shift+C 仍是复制最新验证码");
+  // 按键显示和读屏写法
+  const take = shortcutDef("accountTakeNext"), copy = shortcutDef("accountCopy");
+  assert.equal(comboText(take.combos[0], true), "N");
+  assert.equal(comboText(take.combos[0], false), "N");
+  assert.equal(ariaShortcut(take, true), "N");
+  assert.equal(comboText(copy.combos[0], true), "⌘C");
+  assert.equal(comboText(copy.combos[0], false), "Ctrl+C");
+  assert.equal(ariaShortcut(copy, true), "Meta+C");
+  assert.equal(ariaShortcut(copy, false), "Control+C");
+  assert.equal(take.group, "accounts");
+  assert.ok(take.dispatch && !take.typing && !take.repeat && !copy.dispatch);
 });
 
 test("组字、开着窗口、输入框里、按住重复、区域不对时都不交给分发器", () => {
@@ -161,9 +202,10 @@ test("每个快捷键和命令的文案都写了", () => {
     assert.ok(zh.shortcuts.items[def.id], "缺少快捷键说明：" + def.id);
     assert.ok(zh.shortcuts.groups[def.group], "缺少分组名：" + def.group);
   }
-  const commands = ["receiveCurrent", "receiveAll", "stopReceive", "readAll", "copyLatestCode", "watchCode", "watchCancel", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
+  const commands = ["receiveCurrent", "receiveAll", "stopReceive", "readAll", "copyLatestCode", "watchCode", "watchCancel", "takeNextUnused", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
     "filterUnread", "filterToday", "filterLast15m", "filterLast1h", "filterLast7d", "filterVerification", "filterAttachments", "filterClear", "focusMailSearch", "focusAccountSearch",
-    "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
+    "addAccount", "addMicrosoft", "importAccounts", "createGroup", "selectByList", "markUsed", "unmarkUsed",
+    "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
   for (const id of commands) {
     assert.ok(zh.commands.items[id]?.title, "缺少命令标题：" + id);
     assert.ok(zh.commands.items[id]?.keywords, "缺少检索词：" + id);
@@ -174,6 +216,7 @@ test("每个快捷键和命令的文案都写了", () => {
   assert.ok(zh.shortcuts.noMailCode.includes("{{key}}"), "按平台填入按键");
   assert.notEqual(zh.shortcuts.noMail, zh.shortcuts.noMailCode, "U 键和 Delete 键的提示不变");
   assert.ok(zh.commands.disabled.watching && zh.commands.disabled.tooManyForWatch.includes("{{count}}"));
+  assert.ok(zh.commands.disabled.noSelection, "标为已用没有选中时的原因");
   assert.ok(zh.mail.deleteModes.local.confirmCurrent && zh.mail.deleteModes.purge.confirmCurrent);
   assert.ok(zh.reading.shortcutHint.includes("{{palette}}"));
   // 说明窗口点名的「输入框里也能用的」就是表里标了 typing 的那两个
@@ -209,6 +252,9 @@ test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对�
     // 时间下拉按钮上写的「时间」能找到全部四条时段命令
     [zh.mail.search.period.label, ["filterToday", "filterLast15m", "filterLast1h", "filterLast7d"]], ["时段", ["filterToday", "filterLast15m", "filterLast1h", "filterLast7d"]],
     ["筛选 时间", ["filterToday", "filterLast15m", "filterLast1h", "filterLast7d"]], ["时间 今天", ["filterToday"]], ["当天", ["filterToday"]],
+    ["取号", ["takeNextUnused"]], ["下一个未用", ["takeNextUnused"]], [zh.shortcuts.items.accountTakeNext, ["takeNextUnused"]],
+    ["按清单", ["selectByList"]], ["批量选中", ["selectByList"]], [zh.accounts.selectByList.title, ["selectByList"]],
+    ["标为已用", ["markUsed", "takeNextUnused"]], [zh.accounts.used.mark, ["markUsed"]], [zh.accounts.used.unmark, ["unmarkUsed"]],
   ];
   for (const [q, ids] of cases) {
     const ids2 = found(q);

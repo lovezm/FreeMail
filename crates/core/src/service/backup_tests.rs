@@ -72,7 +72,7 @@ fn leftovers(dir: &Path, prefixes: &[&str]) -> Vec<String> {
 }
 
 /// 在 `populate` 之上再加服务层的几类数据：分组和它的代理、邮箱的代理和代理池分配、别名和忽略记录、
-/// 按邮箱和按分组的转发规则、收发设置里的自动收取。
+/// 按邮箱和按分组的转发规则、收发设置里的自动收取、已用标记。
 fn populate_core(core: &Core) -> (Sample, i64) {
     let sample = populate(&core.store);
     let group = core.create_group("分组甲").unwrap();
@@ -98,6 +98,7 @@ fn populate_core(core: &Core) -> (Sample, i64) {
     settings.auto_interval_minutes = 15;
     core.save_receive_settings(settings).unwrap();
     core.set_accounts_auto_receive(&[sample.imap], true).unwrap();
+    core.set_accounts_used(&[sample.imap], true).unwrap();
     (sample, group.id)
 }
 
@@ -164,6 +165,8 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     let target = open(target_dir.path(), &target_keys);
 
     assert_eq!(target.list_accounts().unwrap(), source.list_accounts().unwrap());
+    assert!(target.store.get_account(s.imap).unwrap().used_at.is_some(), "已用标记随备份恢复");
+    assert_eq!(target.store.get_account(s.ms).unwrap().used_at, None);
     assert_eq!(target.store.get_secret(s.ms, SecretKind::RefreshToken).unwrap().as_deref(), Some(TOKEN_PLAIN));
     assert_eq!(target.store.get_secret(s.ms, SecretKind::Password).unwrap().as_deref(), Some(MS_PASSWORD_PLAIN));
     assert_eq!(target.store.get_secret(s.imap, SecretKind::Password).unwrap().as_deref(), Some(PASSWORD_PLAIN));
@@ -446,7 +449,7 @@ fn 第十九版备份恢复后补上收取记录列() {
     let dir = tempfile::tempdir().unwrap();
     let core = open(dir.path(), &MemoryKeyStore::default());
     restore_at(&core, &file, PASSWORD, created).unwrap();
-    assert_eq!(user_version(&core), 20, "恢复后升级到第二十版");
+    assert_eq!(user_version(&core), crate::store::schema_version() as i64, "恢复后升级到最新版");
     // 读得出来说明新列都在；恢复后的连接是只读的，这里不写库
     let account = core.store.get_account(7).unwrap();
     assert_eq!(
@@ -454,6 +457,7 @@ fn 第十九版备份恢复后补上收取记录列() {
         (crate::model::AccountState::AuthRequired, Some("令牌失效"), Some(123))
     );
     assert_eq!((account.last_receive_at, account.last_receive_ok_at, account.last_receive_error), (None, None, None));
+    assert_eq!(account.used_at, None);
 }
 
 #[test]

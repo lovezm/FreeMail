@@ -603,11 +603,11 @@ async fn 健康检查不需要令牌而邮箱清单只认访问密钥() {
         json!([
             {
                 "email": "owner@example.test", "aliases": [ALIAS], "aliasDetails": [{ "address": ALIAS, "kind": "apple", "note": null }],
-                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 3, "lastReceiveOkAt": null,
+                "group": null, "status": "ok", "note": null, "autoReceive": false, "used": false, "unread": 3, "lastReceiveOkAt": null,
             },
             {
                 "email": "other@example.test", "aliases": [], "aliasDetails": [],
-                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 1, "lastReceiveOkAt": null,
+                "group": null, "status": "ok", "note": null, "autoReceive": false, "used": false, "unread": 1, "lastReceiveOkAt": null,
             },
         ])
     );
@@ -658,6 +658,8 @@ async fn 邮箱清单带分组状态备注自动收取和未读数() {
     f.store
         .record_receive_result(f.other.id, f.other.created_at, 1_767_226_300_000, 1_767_226_302_000, ReceiveResult::Failed("服务器原话 SECRET-RECEIVE"))
         .unwrap();
+    // owner 标为已用：清单里只给是不是已用，不给标记时刻
+    f.core.set_accounts_used(&[f.owner.id], true).unwrap();
 
     let response = f.get(&format!("/api/accounts?token={KEY}")).await;
     assert_eq!(emails(&response), ["owner@example.test", "other@example.test", "third@example.test"]);
@@ -672,11 +674,13 @@ async fn 邮箱清单带分组状态备注自动收取和未读数() {
     assert_eq!(list[2]["aliases"], json!([]));
     let ok_at: Vec<&Value> = list.iter().map(|item| &item["lastReceiveOkAt"]).collect();
     assert_eq!(ok_at, [&json!(1_767_226_301_000i64), &Value::Null, &Value::Null], "只有成功收取过的才有时刻");
+    let used: Vec<&Value> = list.iter().map(|item| &item["used"]).collect();
+    assert_eq!(used, [&json!(true), &json!(false), &json!(false)]);
     // 出错原文、收取失败的原文、凭据、代理、登录名这类内容不出现在清单里
     let text = response.body.to_string();
     assert!(!text.contains("SECRET-ERROR") && !text.contains("SECRET-RECEIVE") && !text.contains("refresh"), "{text}");
     for item in list {
-        for field in ["lastError", "lastReceiveError", "lastReceiveAt", "lastProbeAt", "proxy", "loginName", "clientId", "displayName", "channel"] {
+        for field in ["lastError", "lastReceiveError", "lastReceiveAt", "lastProbeAt", "proxy", "loginName", "clientId", "displayName", "channel", "usedAt"] {
             assert!(item.get(field).is_none(), "清单里不应有 {field}");
         }
     }
@@ -724,6 +728,36 @@ async fn 邮箱清单按分组和状态筛选() {
 }
 
 #[tokio::test]
+async fn 邮箱清单按是否已用筛选() {
+    let (f, _) = with_groups();
+    f.core.set_accounts_used(&[f.owner.id], true).unwrap();
+    let list = |query: &str| {
+        let target = format!("/api/accounts?{query}&token={KEY}");
+        let fixture = &f;
+        async move { fixture.get(&target).await }
+    };
+    let (owner, other, third) = ("owner@example.test", "other@example.test", "third@example.test");
+    for query in ["used=1", "used=true", "used=%201%20"] {
+        assert_eq!(emails(&list(query).await), [owner], "{query}");
+    }
+    for query in ["used=0", "used=false"] {
+        assert_eq!(emails(&list(query).await), [other, third], "{query}");
+    }
+    // 空值等于没写
+    for query in ["used=", "used=%20"] {
+        assert_eq!(emails(&list(query).await), [owner, other, third], "{query}");
+    }
+    // 和分组、状态条件叠加
+    assert_eq!(emails(&list("group=Signup&used=1").await), [owner]);
+    assert!(emails(&list("group=Signup&used=0").await).is_empty());
+    assert_eq!(emails(&list("ungrouped=1&used=0&status=new").await), [third]);
+    // 取消以后回到未用
+    f.core.set_accounts_used(&[f.owner.id], false).unwrap();
+    assert!(emails(&list("used=1").await).is_empty());
+    assert_eq!(emails(&list("used=0").await), [owner, other, third]);
+}
+
+#[tokio::test]
 async fn 邮箱清单参数不对时说明哪里不对且先验令牌() {
     let (mut f, _) = with_groups();
     let call = |query: &str, token: &str| {
@@ -732,7 +766,17 @@ async fn 邮箱清单参数不对时说明哪里不对且先验令牌() {
         async move { fixture.get(&target).await }
     };
     let key = format!("&token={KEY}");
-    for query in ["group=Signup&ungrouped=1", "group=Signup&ungrouped=true", "status=OK", "status=probing", "status=SECRET-VALUE", "ungrouped=maybe"] {
+    for query in [
+        "group=Signup&ungrouped=1",
+        "group=Signup&ungrouped=true",
+        "status=OK",
+        "status=probing",
+        "status=SECRET-VALUE",
+        "ungrouped=maybe",
+        "used=2",
+        "used=yes",
+        "used=SECRET-VALUE",
+    ] {
         let response = call(query, &key).await;
         assert_eq!((response.status, error_code(&response)), (400, "bad_request"), "{query}");
         // 报错不回显请求里的值
@@ -743,7 +787,7 @@ async fn 邮箱清单参数不对时说明哪里不对且先验令牌() {
     assert!(missing.body["error"]["message"].as_str().unwrap().contains("分组"));
     assert!(!missing.body.to_string().contains("nobody"));
     // 写法不对优先于分组不存在
-    for query in ["group=nobody&status=bogus", "group=nobody&ungrouped=maybe", "group=nobody&ungrouped=1"] {
+    for query in ["group=nobody&status=bogus", "group=nobody&ungrouped=maybe", "group=nobody&ungrouped=1", "group=nobody&used=maybe"] {
         assert_eq!(call(query, &key).await.status, 400, "{query}");
     }
 

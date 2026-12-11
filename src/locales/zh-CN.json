@@ -645,7 +645,9 @@
       "all": "全部",
       "ok": "可用",
       "problem": "异常",
-      "pending": "待检测"
+      "pending": "待检测",
+      "unused": "未用",
+      "unusedHint": "只看没标为已用的邮箱（{{count}} 个）；当前选中的照样显示；按 N 取下一个未用邮箱"
     },
     "menu": {
       "edit": "编辑账号与凭据",
@@ -660,7 +662,8 @@
       "remove": "删除账号…",
       "removeMany": "删除 {{count}} 个账号…",
       "add": "添加账号…",
-      "selectAll": "全选"
+      "selectAll": "全选",
+      "selectByList": "按清单选中账号…"
     },
     "empty": {
       "title": "还没有账号",
@@ -688,6 +691,72 @@
       "more": "……以及另外 {{count}} 个",
       "confirmOne": "删除",
       "confirmMany": "删除 {{count}} 个账号"
+    },
+    "selectByList": {
+      "menu": "按清单选中账号…",
+      "title": "按清单选中账号",
+      "description": "粘贴或拖入一份邮箱清单，对上的邮箱会在侧栏里一并选中，之后可以用右键菜单批量操作。「邮箱----密码」、制表符这类分栏的行，以及拖入的 .csv 文件，每行只取第一个地址；每行一个、带显示名或用逗号、空格隔开的，每个地址都算，确认前请看一眼框里的地址。别名、加号地址和整域登记会换算到收信的邮箱。原文只在这个窗口里用，不保存。",
+      "input": "邮箱清单",
+      "placeholder": "a@example.com\nb@example.com----密码\n张三 <c@example.com>",
+      "summary": "找到 {{count}} 个邮箱（由 {{matched}} 个地址对上，其中 {{alias}} 个经别名换算）；没找到 {{missing}} 个",
+      "empty": "粘贴一份邮箱清单，或者把 .txt、.csv、.tsv 文件拖进来",
+      "noneFound": "没认出邮箱地址",
+      "checking": "正在对照…",
+      "aliasLoading": "正在读取别名簿…",
+      "aliasFailed": "别名簿没读出来，这次只按邮箱本身对照",
+      "tooMany": "一次最多对照 {{limit}} 个地址，现在认出了 {{count}} 个，请分几次选",
+      "viaAliasTitle": "经别名换算（{{count}} 个）",
+      "missingTitle": "没找到（{{count}} 个）",
+      "via": {
+        "alias": "别名",
+        "plus": "加号地址",
+        "domain": "整域登记"
+      },
+      "more": "还有 {{count}} 个，复制时一并带上",
+      "copy": "复制",
+      "copiedAlias": "已复制 {{count}} 行：地址和所属邮箱",
+      "copiedMissing": "已复制 {{count}} 个没找到的地址",
+      "confirm": "选中这 {{count}} 个",
+      "dropHere": "松开即可读入这份清单",
+      "noAddress": "文件里没认出邮箱地址",
+      "fileTooLarge": "文件超过 20 MB，请拆分后再读入",
+      "fileTooMany": "文件里认出了 {{count}} 个地址，一次最多 {{limit}} 个，请分开选",
+      "fileMultiple": "只读入了第一个文件：{{name}}"
+    },
+    "used": {
+      "badge": "已用",
+      "tooltip": "已用 · {{time}}",
+      "mark": "标为已用",
+      "unmark": "取消已用",
+      "marked": "已把 {{count}} 个邮箱标为已用",
+      "unmarked": "已取消 {{count}} 个邮箱的已用标记",
+      "failed": "没能修改已用标记"
+    },
+    "take": {
+      "taken": "已取 {{email}}",
+      "copied": "地址已复制，并标为已用",
+      "copyFailed": "地址没复制上，邮箱已标为已用",
+      "copy": "复制",
+      "undo": "撤销",
+      "undone": "已撤销，{{email}} 恢复为未用",
+      "undoneHint": "剪贴板里仍是这个地址",
+      "undoFailed": "没能撤销",
+      "markFailed": "没能把 {{email}} 标为已用",
+      "noAccounts": "还没有邮箱",
+      "empty": "{{range}}没有邮箱",
+      "allUsed": "{{range}}全部 {{count}} 个邮箱都已用过",
+      "notReady": "{{range}}没有能直接用的未用邮箱",
+      "parts": {
+        "pending": "待检测 {{count}} 个",
+        "probing": "正在检测 {{count}} 个",
+        "problem": "异常 {{count}} 个",
+        "receiveFailed": "最近一次收取失败 {{count}} 个"
+      },
+      "filtering": "只看了侧栏列出来的邮箱",
+      "probe": "检测这些邮箱（{{count}} 个）",
+      "takeAll": "在全部邮箱里取",
+      "rangeGroup": "分组「{{name}}」里",
+      "rangeUngrouped": "未分组里"
     }
   },
   "groups": {
@@ -1141,7 +1210,7 @@
     "exampleRefresh": "先收取，再返回最新一封",
     "exampleList": "邮件列表",
     "exampleAccounts": "全部邮箱清单",
-    "exampleAccountsHint": "只认访问密钥本身，单独令牌不行，所以这条地址带着能读全部邮箱的访问密钥：只交给自己信得过的脚本，不要在浏览器里打开，也不要发给别人。列出每个邮箱的分组、状态、备注和未读数；可以加 &group=分组名 或 &ungrouped=1，还可以再加 &status=ok。分组名里的 + & # 要先转义（+ 写成 %2B）。",
+    "exampleAccountsHint": "只认访问密钥本身，单独令牌不行，所以这条地址带着能读全部邮箱的访问密钥：只交给自己信得过的脚本，不要在浏览器里打开，也不要发给别人。列出每个邮箱的分组、状态、备注和未读数，以及是否标为已用；可以加 &group=分组名 或 &ungrouped=1，还可以再加 &status=ok 或 &used=0。分组名里的 + & # 要先转义（+ 写成 %2B）。",
     "keyPlaceholder": "访问密钥",
     "copyUrl": "复制「{{name}}」的地址",
     "usageHint": "地址里的 127.0.0.1 只能在本机访问；别的设备要换成这台电脑的局域网 IP。令牌也可以放在请求头 Authorization: Bearer 里。",
@@ -1382,7 +1451,8 @@
       "watching": "正在等验证码",
       "tooManyForWatch": "当前范围有 {{count}} 个邮箱，一次最多等 10 个",
       "sentFolder": "已发送里的邮件不用标为已读",
-      "filtering": "有搜索或筛选条件时不能用，先清除筛选"
+      "filtering": "有搜索或筛选条件时不能用，先清除筛选",
+      "noSelection": "先在侧栏选中邮箱"
     },
     "accountGone": "这个邮箱已经不在了",
     "viewMailTo": "查看寄给 {{address}} 的邮件",
@@ -1414,6 +1484,10 @@
       "watchCancel": {
         "title": "取消等验证码",
         "keywords": "取消等待 停止等待 取消 停止 等验证码 cancel stop wait"
+      },
+      "takeNextUnused": {
+        "title": "取下一个未用邮箱",
+        "keywords": "取下一个未用邮箱：复制地址并标为已用 取号 下一个 未用 复制地址 标为已用 拿一个新邮箱 next unused"
       },
       "allInboxes": {
         "title": "查看全部收件箱",
@@ -1491,6 +1565,18 @@
         "title": "新建分组",
         "keywords": "分组 新建 group create"
       },
+      "selectByList": {
+        "title": "按清单选中账号",
+        "keywords": "按清单 批量选中 粘贴清单 对照清单 选中邮箱 select by list"
+      },
+      "markUsed": {
+        "title": "把所选邮箱标为已用",
+        "keywords": "标为已用 已用 用过 注册过 mark used"
+      },
+      "unmarkUsed": {
+        "title": "取消所选邮箱的已用标记",
+        "keywords": "取消已用 未用 恢复未用 unmark used"
+      },
       "openServers": {
         "title": "邮局服务器管理",
         "keywords": "邮局 服务器 端口 imap smtp server"
@@ -1550,9 +1636,11 @@
       "mailDelete": "仅从本机删除（先确认）",
       "mailSelectPage": "勾选本页全部邮件",
       "mailMenu": "打开这封邮件的右键菜单",
+      "accountTakeNext": "取下一个未用邮箱：复制地址并标为已用",
       "accountMove": "上下移动",
       "accountExtend": "扩大或缩小选择",
       "accountSelectAll": "全选",
+      "accountCopy": "复制所选邮箱的地址",
       "accountEdit": "编辑选中的邮箱",
       "accountRemove": "删除选中的邮箱（先确认）",
       "accountCollapse": "多选收回到一个",

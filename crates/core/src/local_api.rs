@@ -243,6 +243,16 @@ impl Query {
             Some(_) => Err(bad(format!("{name} 只能是 1 或 0"))),
         }
     }
+
+    /// 三态开关：没写或空值是 `None`（不限），写法和 `flag` 认的一致，写错时报错不回显请求里的值。
+    fn choice(&self, name: &str) -> std::result::Result<Option<bool>, ApiResponse> {
+        match self.get(name) {
+            None => Ok(None),
+            Some("1" | "true") => Ok(Some(true)),
+            Some("0" | "false") => Ok(Some(false)),
+            Some(_) => Err(bad(format!("{name} 只能是 1 或 0"))),
+        }
+    }
 }
 
 /// `Authorization: Bearer 令牌` 里的令牌。
@@ -540,10 +550,10 @@ fn mailbox_of(core: &Core, settings: &LocalApiSettings, gate: &Gate) -> std::res
     Ok((mailbox, email))
 }
 
-/// `/api/accounts`：邮箱清单，可按分组和状态筛选。调用前已经核对过访问密钥本身。
+/// `/api/accounts`：邮箱清单，可按分组、状态和是否已用筛选。调用前已经核对过访问密钥本身。
 ///
 /// 先查参数的写法（400），再查分组在不在（404）；报错都不回显请求里的值。
-/// 不输出代理、登录名、最近一次出错和收取失败的原文这类内容。
+/// 不输出代理、登录名、最近一次出错和收取失败的原文这类内容；已用只给是不是，不给标记时刻。
 fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, Reply> {
     let status = match query.get("status") {
         None => None,
@@ -552,6 +562,8 @@ fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, 
         }
     };
     let ungrouped = query.flag("ungrouped")?;
+    // 1 只要已用的，0 只要未用的，没写不限
+    let used = query.choice("used")?;
     let groups = core.list_groups()?;
     // 分组条件：None 不限，Some(None) 只要未分组的，Some(Some(编号)) 只要这个分组。
     // 分组名在库里是 COLLATE NOCASE UNIQUE（只折叠英文字母），这里用同样的比对，保证最多对上一个
@@ -572,6 +584,7 @@ fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, 
         .iter()
         .filter(|account| wanted.is_none_or(|group| account.group_id == group))
         .filter(|account| status.is_none_or(|state| account.state == state))
+        .filter(|account| used.is_none_or(|want| account.used_at.is_some() == want))
         .map(|account| {
             let owned: Vec<_> = aliases.iter().filter(|a| a.account_id == account.id).collect();
             json!({
@@ -586,6 +599,8 @@ fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, 
                 "status": account.state.as_str(),
                 "note": account.note,
                 "autoReceive": account.auto_receive,
+                // 有没有在界面上标为已用
+                "used": account.used_at.is_some(),
                 // 收件箱加垃圾箱里没读的，不含已发送
                 "unread": unread.get(&account.id).copied().unwrap_or(0),
                 // 上次成功收取的时刻（毫秒时间戳），没成功过是 null

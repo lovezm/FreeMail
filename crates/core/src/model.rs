@@ -103,6 +103,8 @@ pub struct Account {
     pub auto_receive: bool,
     /// 这个邮箱联网走哪条路
     pub proxy: crate::proxy::ProxyRoute,
+    /// 第一次标为已用的时刻（毫秒），没标过为空
+    pub used_at: Option<i64>,
 }
 
 impl Account {
@@ -309,6 +311,7 @@ mod tests {
             created_at: 0,
             auto_receive: false,
             proxy: Default::default(),
+            used_at: None,
         };
         assert_eq!(account.imap_user(), "a@example.com");
         account.login_name = Some("alice".into());

@@ -1,7 +1,9 @@
 // 对账号的操作。右键菜单、键盘快捷键和中栏的按钮都从这里调用，保证行为一致。
 
+import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import i18n from "@/i18n";
+import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { api } from "@/ipc";
 import type { AccountDto } from "@/ipc";
 import { showError } from "@/lib/errors";
@@ -62,6 +64,25 @@ export async function setAutoReceive(ids: number[], on: boolean): Promise<void> 
     toast.success(i18n.t("mail.auto.turnedOn", { count }), { description: i18n.t(paused ? "mail.auto.turnedOnPaused" : "mail.auto.turnedOnHint") });
   } catch (error) {
     showError(error, i18n.t("mail.auto.failed"));
+  }
+}
+
+/**
+ * 把一批邮箱标为已用或取消已用。标为已用时保留第一次的时刻。
+ * 先在缓存里改掉再写库：刚标为已用、清单还没拉回来就按 N，也不会把它们再取出来；写库失败时重拉清单撤回
+ */
+export async function setUsed(cache: QueryClient, ids: number[], used: boolean): Promise<void> {
+  if (ids.length === 0) return;
+  const picked = new Set(ids);
+  const now = Date.now();
+  cache.setQueryData<AccountDto[]>(ACCOUNTS_KEY, (list) => list?.map((account) =>
+    picked.has(account.id) ? { ...account, usedAt: used ? account.usedAt ?? now : null } : account));
+  try {
+    const count = await api.accountSetUsed(ids, used);
+    toast.success(i18n.t(used ? "accounts.used.marked" : "accounts.used.unmarked", { count }));
+  } catch (error) {
+    void cache.refetchQueries({ queryKey: ACCOUNTS_KEY });
+    showError(error, i18n.t("accounts.used.failed"));
   }
 }
 

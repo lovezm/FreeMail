@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import relay from "../shared/apple-private-mail.json" with { type: "json" };
-import { aliasCoverage, aliasVia, guessKind, normalizeAlias, plusBase, plusBases, plusOwner, recipientMatches, recipientOptions, resolveAddress, splitAddress, wildcardDomain } from "../src/features/aliases/aliasMatch.ts";
+import { addressResolver, aliasCoverage, aliasVia, guessKind, matchAccountList, normalizeAlias, plusBase, plusBases, plusOwner, recipientMatches, recipientOptions, resolveAddress, splitAddress, wildcardDomain } from "../src/features/aliases/aliasMatch.ts";
+import { parseAddresses } from "../src/features/mail/mailSearch.ts";
 
 const APPLE = relay.domains;
 const alias = (address, accountId, kind, note = null) => ({ address, accountId, kind, note, createdAt: 0 });
@@ -120,4 +121,94 @@ test("收件地址下拉框的选项", () => {
   assert.deepEqual(recipientOptions(aliases, 2, "Owner+News@example.test", label).map((o) => o.value), ["owner+news@example.test", "x@example.org"]);
   assert.deepEqual(recipientOptions(aliases, 3, null, label), []);
   assert.deepEqual(recipientOptions([], 3, "*@gone.example", label), [{ value: "*@gone.example", label: "*@gone.example（整个域名）" }]);
+});
+
+// 逐个 find 的参考实现：改成查找表以前的 resolveAddress 原样照抄，用来核对查找表的结果一条不差
+function referenceResolve(address, accounts, aliases) {
+  const text = address.trim().toLowerCase();
+  if (!text) return null;
+  const account = (email) => accounts.find((a) => a.email.toLowerCase() === email);
+  const alias = (key) => aliases.find((a) => a.address.toLowerCase() === key);
+  const own = account(text);
+  if (own) return { accountId: own.id, recipient: null, via: "account" };
+  const listed = alias(text);
+  if (listed) return { accountId: listed.accountId, recipient: text, via: listed.kind === "domain" ? "domain" : "alias" };
+  if (wildcardDomain(text) !== null) return null;
+  let owner = null;
+  for (const base of plusBases(text)) {
+    const id = accounts.find((a) => a.email.toLowerCase() === base)?.id
+      ?? aliases.find((a) => a.kind !== "domain" && a.address.toLowerCase() === base)?.accountId;
+    if (id !== undefined) { owner = { base, accountId: id }; break; }
+  }
+  if (owner) return { accountId: owner.accountId, recipient: text, via: "plus" };
+  const parts = splitAddress(text);
+  const whole = parts ? alias(`*@${parts[1]}`) : undefined;
+  return whole ? { accountId: whole.accountId, recipient: text, via: "domain" } : null;
+}
+
+test("批量查地址的查找表和逐个查的结果逐条一致", () => {
+  // 大写、重复登记（先到先得）、嵌套加号、各类别名、整域登记、整域写法本身、空串和空白
+  const accounts = [{ id: 1, email: "Owner@Example.test" }, { id: 2, email: "other@example.test" }, { id: 3, email: "colleague@catchall.example" },
+    { id: 4, email: "n@y.example" }, { id: 5, email: "OWNER@example.test" }];
+  const aliases = [alias("*@catchall.example", 1, "domain"), alias("VIP@catchall.example", 2, "other"), alias("vip@catchall.example", 4, "other"),
+    alias("list@lists.example.org", 2, "other"), alias("a+b@x.example", 1, "plus"), alias("n+m@y.example", 4, "plus"),
+    alias("sample-alias9x@relay.example", 3, "apple"), alias("*@X.example", 2, "domain"), alias("*@catchall.example", 4, "domain")];
+  const resolve = addressResolver(accounts, aliases);
+  const inputs = ["owner@example.test", " OWNER@EXAMPLE.TEST ", "other@example.test", "colleague@catchall.example", "vip@catchall.example", "VIP+x@catchall.example",
+    "*@catchall.example", "*@x.example", "*@nowhere.example", "shop@catchall.example", "shop@sub.catchall.example", "owner+news@example.test",
+    "owner+a+b@example.test", "list+digest@lists.example.org", "A+b+C@x.example", "a+c@x.example", "q@x.example", "n+m+k@y.example", "n+z@y.example",
+    "sample-alias9x@relay.example", "sample-alias9x+t@relay.example", "nobody@example.test", "+tag@example.test", "@example.test", "plain", "", "   "];
+  for (const input of inputs) {
+    assert.deepEqual(resolve(input), referenceResolve(input, accounts, aliases), JSON.stringify(input));
+    assert.deepEqual(resolveAddress(input, accounts, aliases), referenceResolve(input, accounts, aliases), JSON.stringify(input));
+  }
+  // 重复登记时先到先得：大写的那条在前
+  assert.deepEqual(resolve("vip@catchall.example"), { accountId: 2, recipient: "vip@catchall.example", via: "alias" });
+  assert.deepEqual(resolve("owner@example.test"), { accountId: 1, recipient: null, via: "account" });
+});
+
+test("按清单对照邮箱", () => {
+  const accounts = [{ id: 1, email: "Owner@example.test" }, { id: 2, email: "other@example.test" }, { id: 3, email: "third@example.test" }];
+  const aliases = [alias("team@forward.example.net", 2, "other"), alias("*@catch.example", 3, "domain"), alias("gone@forward.example.net", 9, "other"),
+    alias("*@lost.example", 9, "domain")];
+  const lines = [
+    "OWNER@example.test----Secret-Pass@1----refresh----client",
+    "other@example.test",
+    "Other@Example.test",
+    "张三 <team@forward.example.net>",
+    "owner+shop@example.test",
+    "bank@catch.example",
+    "gone@forward.example.net",
+    "x@lost.example",
+    "nobody@example.test Abc@123.example",
+  ].join("\n");
+  const found = parseAddresses(lines);
+  const result = matchAccountList(found, accounts, aliases);
+  assert.deepEqual(result.ids, [1, 2, 3], "去重，按第一次对上的先后");
+  assert.deepEqual(result.direct, ["owner@example.test", "other@example.test"]);
+  assert.deepEqual(result.viaAlias, [
+    { address: "team@forward.example.net", accountId: 2, email: "other@example.test", via: "alias" },
+    { address: "owner+shop@example.test", accountId: 1, email: "Owner@example.test", via: "plus" },
+    { address: "bank@catch.example", accountId: 3, email: "third@example.test", via: "domain" },
+  ], "同一个邮箱直接和经别名各对上一次，两个地址各记一条");
+  // 别名指向已删的邮箱算没找到；空格隔开的那一行分不出密码，第二个地址也列在没找到里，看得见
+  assert.deepEqual(result.missing, ["gone@forward.example.net", "x@lost.example", "nobody@example.test", "abc@123.example"]);
+  assert.ok(!JSON.stringify(result).includes("Secret") && !JSON.stringify(result).includes("refresh"), "四段式里的密码不出现在结果里");
+  // 输入自己去空白、转小写、去重、跳过空串
+  const raw = matchAccountList([" OTHER@example.test ", "other@example.test", "", "  ", "Nobody@Example.test", "nobody@example.test"], accounts, aliases);
+  assert.deepEqual(raw, { ids: [2], direct: ["other@example.test"], viaAlias: [], missing: ["nobody@example.test"] });
+  assert.deepEqual(matchAccountList([], accounts, aliases), { ids: [], direct: [], viaAlias: [], missing: [] });
+});
+
+test("五千个地址对三千个邮箱两百毫秒内对完", () => {
+  const accounts = Array.from({ length: 3000 }, (_, i) => ({ id: i + 1, email: `user${i}@example.test` }));
+  const aliases = [...Array.from({ length: 500 }, (_, i) => alias(`alias${i}@forward.example.net`, i + 1, "other")), alias("*@catch.example", 7, "domain")];
+  const addresses = Array.from({ length: 5000 }, (_, i) => i % 5 === 0 ? `alias${i % 600}@forward.example.net` : i % 7 === 0 ? `x${i}@catch.example`
+    : i % 11 === 0 ? `user${i % 3000}+tag@example.test` : `USER${i}@example.test`);
+  matchAccountList(addresses, accounts, aliases);
+  const start = performance.now();
+  const result = matchAccountList(addresses, accounts, aliases);
+  const spent = performance.now() - start;
+  assert.ok(spent < 200, `用了 ${spent.toFixed(1)} 毫秒`);
+  assert.equal(result.direct.length + result.viaAlias.length + result.missing.length, new Set(addresses.map((a) => a.toLowerCase())).size);
 });

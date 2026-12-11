@@ -152,6 +152,7 @@ pub fn run() {
             commands::account_set_group,
             commands::account_set_note,
             commands::account_set_auto_receive,
+            commands::account_set_used,
             commands::account_set_proxy,
             commands::account_export,
             commands::account_export_save,

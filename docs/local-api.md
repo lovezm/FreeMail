@@ -96,7 +96,7 @@ curl 'http://127.0.0.1:18765/api/mails/latest?email=user@example.com'
 | `/api/code?email=` | 最新一封带验证码的邮件里的验证码 |
 | `/api/link?email=` | 最新一封带验证链接的邮件里的链接 |
 | `/api/attachment?email=&id=&part=` | 下载一封邮件里的一个附件，应答是文件本身，见「下载附件」 |
-| `/api/accounts` | 邮箱清单，可按分组和状态筛选。只认访问密钥本身 |
+| `/api/accounts` | 邮箱清单，可按分组、状态和是否已用筛选。只认访问密钥本身 |
 
 ### 参数
 
@@ -118,6 +118,7 @@ curl 'http://127.0.0.1:18765/api/mails/latest?email=user@example.com'
 | `group` | 邮箱清单 | 只要这个分组里的邮箱。分组名不分英文大小写，首尾空白不算；没有这个分组时返回 404。分组名里的加号要写成 `%2B`，不然会被当成空格 |
 | `ungrouped` | 邮箱清单 | `1` 只要未分组的邮箱，不能和 `group` 一起用 |
 | `status` | 邮箱清单 | 只要这个状态的邮箱：`new`、`ok`、`auth_required` 或 `error`，见「邮箱清单」 |
+| `used` | 邮箱清单 | `1` 只要标为已用的邮箱，`0` 只要未用的 |
 
 邮件按时间从新到旧排列。几个筛选条件可以一起用，要同时满足。
 
@@ -349,6 +350,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
       "status": "ok",
       "note": "主力号",
       "autoReceive": true,
+      "used": true,
       "unread": 3,
       "lastReceiveOkAt": 1796523590000
     },
@@ -360,6 +362,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
       "status": "auth_required",
       "note": null,
       "autoReceive": false,
+      "used": false,
       "unread": 0,
       "lastReceiveOkAt": null
     }
@@ -378,10 +381,11 @@ curl 'http://127.0.0.1:18765/api/accounts?token=访问密钥'
 | `status` | 邮箱状态，和界面上的对应：`new` 未检测，`ok` 可用，`auth_required` 需要重新授权，`error` 出错。界面上显示「正在检测通道」时，这里仍是检测前的状态。收取时确认登录凭据失效（IMAP 邮箱登录被拒或没存密码，微软邮箱的刷新令牌失效）也会变成 `auth_required`；收取成功时改回 `ok`，原来是 `error` 或 `new` 的也一样 |
 | `note` | 账号备注，没写是 `null`。持有访问密钥的脚本都能读到，不要把密码这类内容写进备注 |
 | `autoReceive` | 有没有开着后台自动收取 |
+| `used` | 有没有在界面上标为已用（右键标为已用，或者按 N 取号时自动标上）。接口只读，不给标记的时间 |
 | `unread` | 收件箱加垃圾箱里还没读的邮件数，不含已发送。和侧栏上的数字不是一回事：侧栏只算上次点开这个邮箱以后才收到的 |
 | `lastReceiveOkAt` | 上次成功收取这个邮箱的时间（Unix 毫秒），没成功过是 `null`。界面上的手动收取、自动收取、等验证码和接口的 `refresh=1` 都会更新它 |
 
-可以按分组和状态筛选，几个条件要同时满足：
+可以按分组、状态和是否已用筛选，几个条件要同时满足：
 
 ```bash
 curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=注册用' -d status=ok -d token=访问密钥
@@ -391,6 +395,7 @@ curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=注册用'
 - 只看未分组的邮箱用 `ungrouped=1`，它和 `group` 不能一起用（`ungrouped=0` 等于没写）。
 - 参数的值为空等于没写：`group=` 不是「只看未分组」，返回的仍是全部邮箱。
 - `status` 要写小写，写错了返回 400。
+- `used=1`（或 `true`）只看已用的，`used=0`（或 `false`）只看未用的，写成别的值返回 400；空值等于没写。
 
 ## 错误
 

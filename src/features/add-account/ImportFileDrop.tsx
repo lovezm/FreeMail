@@ -17,11 +17,25 @@ function foreignField(target: EventTarget | null): boolean {
   return editable(target) && !(target as HTMLElement).closest("[data-import-drop-zone]");
 }
 
+/** 落在自己读文件的地方（按清单选中账号的窗口）：交给它处理，这里既不拦默认行为也不显示遮罩 */
+function listZone(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[data-list-drop-zone]") !== null;
+}
+
+/**
+ * 按清单选中账号的窗口开着，文件却落在窗口外面（多半是窗口四周的遮罩）：不是要导入账号。
+ * 只拦下默认行为（不然网页视图会被导航到那个文件），光标显示不能放，不出导入遮罩、不打开添加账号
+ */
+function outsideList(target: EventTarget | null): boolean {
+  return useUi.getState().selectByListOpen && !listZone(target);
+}
+
 /**
  * 把文件拖进窗口都能导入账号；导入页以外的输入框和邮件正文上不接（光标显示不能放）。
  * 程序启动时就挂上：桌面程序关掉了 Tauri 自带的拖放（dragDropEnabled 为假），拖进来的文件交给网页处理，
  * 这里必须拦下默认行为，否则网页视图会被导航到那个文件。拖进来的链接落在非输入框的地方时也拦下，理由相同。
- * 不是 .txt、.csv、.tsv 的文件只提示，不打开添加账号对话框。
+ * 不是 .txt、.csv、.tsv 的文件只提示，不打开添加账号对话框。按清单选中账号的窗口自己接文件，落在它上面时这里不管；
+ * 它开着时落在它外面的文件一律不接。
  */
 export function ImportFileDrop() {
   const { t } = useTranslation();
@@ -39,12 +53,13 @@ export function ImportFileDrop() {
       if (!hasFiles(event)) return;
       event.preventDefault();
       depth += 1;
-      setActive(!foreignField(event.target));
+      setActive(!foreignField(event.target) && !listZone(event.target) && !outsideList(event.target));
     };
     const over = (event: DragEvent) => {
+      if (hasFiles(event) && listZone(event.target)) { setActive(false); return; }
       if (blockLink(event) || !hasFiles(event)) return;
       event.preventDefault();
-      const refuse = foreignField(event.target);
+      const refuse = foreignField(event.target) || outsideList(event.target);
       if (event.dataTransfer) event.dataTransfer.dropEffect = refuse ? "none" : "copy";
       setActive(!refuse);
     };
@@ -55,13 +70,14 @@ export function ImportFileDrop() {
       if (depth === 0) setActive(false);
     };
     const drop = (event: DragEvent) => {
+      if (hasFiles(event) && listZone(event.target)) { depth = 0; setActive(false); return; }
       if (blockLink(event) || !hasFiles(event)) return;
       event.preventDefault();
       depth = 0;
       setActive(false);
       const files = Array.from(event.dataTransfer?.files ?? []);
       const file = files[0];
-      if (!file || foreignField(event.target)) return;
+      if (!file || foreignField(event.target) || outsideList(event.target)) return;
       const problem = importFileProblem(file);
       if (problem) {
         toast.error(problem);

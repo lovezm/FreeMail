@@ -46,6 +46,9 @@ export interface AliasBookOptions {
   search?: string;
 }
 
+/** 侧栏的选中状态，撤销取号时用来恢复 */
+export type SelectionSnapshot = { scope: Scope; groupMailbox: { id: number | null } | null; selectedIds: ReadonlySet<number>; anchorId: number | null };
+
 /** 批量窗口只冻结目标身份，不保留账号的凭据或整条邮件。 */
 export type AccountActionTarget = Pick<AccountDto, "id" | "email" | "provider">;
 /** 打开编辑窗时先把焦点放到哪一项：password 是密码框（「修改密码」按钮用） */
@@ -90,6 +93,8 @@ interface UiState {
   receiveSettingsOpen: boolean;
   /** 备份与恢复窗口；侧栏的「更多」菜单和命令面板都能打开它 */
   backupOpen: boolean;
+  /** 按清单选中账号的窗口。粘贴带进来的地址留在侧栏自己的状态里，不进这里 */
+  selectByListOpen: boolean;
   /** 命令面板 */
   paletteOpen: boolean;
   /** 键盘快捷键说明窗口 */
@@ -116,6 +121,8 @@ interface UiState {
    */
   revealAccounts(ids: readonly number[]): void;
   clearReveal(): void;
+  /** 恢复到之前记下的选中状态 */
+  restoreSelection(snapshot: SelectionSnapshot): void;
 
   openAddDialog(tab?: AddAccountTab): void;
   setAddDialogTab(tab: AddAccountTab): void;
@@ -150,6 +157,8 @@ interface UiState {
   closeReceiveSettings(): void;
   openBackup(): void;
   closeBackup(): void;
+  openSelectByList(): void;
+  closeSelectByList(): void;
   openPalette(): void;
   closePalette(): void;
   openShortcutHelp(): void;
@@ -193,6 +202,7 @@ export const useUi = create<UiState>()(
       aliasBook: null,
       receiveSettingsOpen: false,
       backupOpen: false,
+      selectByListOpen: false,
       paletteOpen: false,
       shortcutHelpOpen: false,
       collapsedGroups: [],
@@ -261,6 +271,7 @@ export const useUi = create<UiState>()(
         set({ selectedIds: next, anchorId: unique[0], groupMailbox: null, scope: scopeAfter(next, get().scope), revealIds: unique });
       },
       clearReveal: () => set({ revealIds: null }),
+      restoreSelection: ({ scope, groupMailbox, selectedIds, anchorId }) => set({ scope, groupMailbox, selectedIds, anchorId, revealIds: null }),
 
       openAddDialog: (tab = "imap") => set({ addDialog: { open: true, tab } }),
       setAddDialogTab: (tab) => set((state) => ({ addDialog: { ...state.addDialog, tab } })),
@@ -308,6 +319,8 @@ export const useUi = create<UiState>()(
       closeReceiveSettings: () => set({ receiveSettingsOpen: false }),
       openBackup: () => set({ backupOpen: true }),
       closeBackup: () => set({ backupOpen: false }),
+      openSelectByList: () => set({ selectByListOpen: true }),
+      closeSelectByList: () => set({ selectByListOpen: false }),
       openPalette: () => set({ paletteOpen: true }),
       closePalette: () => set({ paletteOpen: false }),
       openShortcutHelp: () => set({ shortcutHelpOpen: true }),

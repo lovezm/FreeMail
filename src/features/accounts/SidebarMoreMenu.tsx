@@ -1,6 +1,6 @@
 import { useId, useRef, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AtSign, Command, DatabaseBackup, Ellipsis, Keyboard, Network, Plug, Send, Server } from "lucide-react";
+import { AtSign, Command, DatabaseBackup, Ellipsis, Keyboard, ListTodo, Network, Plug, Send, Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -8,6 +8,7 @@ import { Keys } from "@/features/commands/Keys";
 import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
 import { hasFailure, useForwardRules } from "@/features/forward/forward";
 import { LOCAL_API_KEY } from "@/features/local-api/localApi";
+import { useAccounts } from "@/hooks/useAccounts";
 import { api } from "@/ipc";
 import { isMac } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -17,7 +18,7 @@ const PALETTE = shortcutDef("palette");
 const HELP = shortcutDef("help");
 
 /**
- * 侧栏顶部的「更多」：邮局服务器管理、别名簿、本地 API 服务、转发规则、代理池、备份与恢复，以及命令面板和快捷键说明。
+ * 侧栏顶部的「更多」：按清单选中账号、邮局服务器管理、别名簿、本地 API 服务、转发规则、代理池、备份与恢复，以及命令面板和快捷键说明。
  * 本地 API 的运行记号和转发失败的红点合到按钮上一个圆点里，不打开菜单也看得到；本地 API 没运行的原因写在菜单项下面，
  * 转发那一项下面只提示有规则没发成，具体原因在转发规则窗口里每条规则的结果上。
  */
@@ -27,6 +28,7 @@ export function SidebarMoreMenu({ triggerRef }: { triggerRef: RefObject<HTMLButt
   const localApi = useQuery({ queryKey: LOCAL_API_KEY, queryFn: () => api.localApiState() }).data?.status;
   // 有规则最近一次没发成时标红点
   const forwardFailed = hasFailure(useForwardRules().data);
+  const hasAccounts = !!useAccounts().data?.length;
   // 选中的菜单项等菜单把焦点交还给按钮以后再执行：打开的窗口关掉时，焦点就回到这个按钮上
   const pending = useRef<(() => void) | null>(null);
   const later = (action: () => void) => () => { pending.current = action; };
@@ -60,6 +62,10 @@ export function SidebarMoreMenu({ triggerRef }: { triggerRef: RefObject<HTMLButt
       triggerRef.current?.focus();
       action();
     }}>
+      <DropdownMenuItem data-more-item="selectByList" disabled={!hasAccounts} onSelect={later(() => useUi.getState().openSelectByList())}>
+        <ListTodo />{t("accounts.selectByList.menu")}
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
       <DropdownMenuItem data-more-item="servers" onSelect={later(() => useUi.getState().openServerManager())}>
         <Server />{t("serverManager.title")}
       </DropdownMenuItem>

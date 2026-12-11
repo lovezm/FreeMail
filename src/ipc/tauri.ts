@@ -83,6 +83,7 @@ export const tauriApi: Api = {
   accountTokenRefresh: (id) => invoke("account_token_refresh", { id }),
   accountSetNote: (ids, note) => invoke("account_set_note", { ids, note }),
   accountSetAutoReceive: (ids, on) => invoke("account_set_auto_receive", { ids, on }),
+  accountSetUsed: (ids, used) => invoke("account_set_used", { ids, used }),
   accountSetGroup: (ids, groupId) => invoke("account_set_group", { ids, groupId }),
   accountSetProxy: (ids, route) => invoke("account_set_proxy", { ids, route }),
   accountExport: (ids) => invoke("account_export", { ids }),

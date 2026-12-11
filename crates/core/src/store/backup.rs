@@ -31,7 +31,7 @@ pub(crate) const MAIL_CACHE_TABLES: [&str; 5] =
 /// 换钥清单最后一次复核时的数据库版本。以后加了升级脚本，测试会失败，提醒先复核
 /// `REKEYED_COLUMNS` 和 `rekey`（新表里有没有新的密文列、摘要列），再改这个数。
 #[cfg(test)]
-const REKEY_REVIEWED_AT: usize = 20;
+const REKEY_REVIEWED_AT: usize = 21;
 
 /// `rekey` 会重新加密或重新计算的列（表, 列）。`settings.value` 里"随机数.密文"写法的那些行另算。
 /// 测试拿它和数据库结构核对，改了 `rekey` 要同步改这里。
@@ -1211,12 +1211,12 @@ pub(crate) mod tests {
     }
 
     /// 结构核对比的是建立语句的文本，而备份可能是别的版本的 FreeMail 做的（见 `schema_shape`）。
-    /// 第 1 到 19 版建出来的结构文本永远不该变：升级脚本只能追加，不改已有的。
+    /// 第 1 到 20 版建出来的结构文本永远不该变：升级脚本只能追加，不改已有的。
     #[test]
     fn 各版本建出来的结构文本固定不变() {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        for version in 1..=19 {
+        for version in 1..=20 {
             let mut conn = Connection::open_in_memory().unwrap();
             migrate(&mut conn, &MIGRATIONS[..version]).unwrap();
             for line in schema_shape(&conn).unwrap() {
@@ -1226,7 +1226,7 @@ pub(crate) mod tests {
         }
         let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            digest, "32c38bb1c55ffc4e9132bfdfe5e188eb80cefa3a4d87757d92f6fe6ebf79a1ad",
+            digest, "fca531dfa3876a2b5f253714aab33f176b929c46bae4e8a56a7a61f4c552b315",
             "结构文本变了：要么改了已有的升级脚本（不允许），要么换了 SQLite 版本以后 ALTER 改写语句文本的做法变了，\
              那样旧版本做的备份会过不了结构核对，要先改 schema_shape 的比法"
         );

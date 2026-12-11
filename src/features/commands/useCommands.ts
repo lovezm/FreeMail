@@ -11,15 +11,16 @@ import { searching, type MailSearch } from "@/features/mail/mailSearch";
 import { stopReceive, useMarkAllRead, useReader, useReceiveCurrent, useStartReceive } from "@/features/mail/useMailbox";
 import { watchBlock } from "@/features/mail/codeWatch";
 import { cancelWatch, useWatchStatus } from "@/features/mail/useCodeWatch";
+import { setUsed } from "@/features/accounts/actions";
 import type { ShortcutId } from "./shortcuts";
 import { triggerShortcut } from "./useShortcut";
 
 export type CommandId =
-  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel"
+  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel" | "takeNextUnused"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
   | "filterUnread" | "filterToday" | "filterLast15m" | "filterLast1h" | "filterLast7d" | "filterVerification" | "filterAttachments" | "filterClear"
   | "focusMailSearch" | "focusAccountSearch"
-  | "addAccount" | "addMicrosoft" | "importAccounts" | "createGroup"
+  | "addAccount" | "addMicrosoft" | "importAccounts" | "createGroup" | "selectByList" | "markUsed" | "unmarkUsed"
   | "openServers" | "openAliases" | "openLocalApi" | "openForward" | "openProxyPool" | "openReceiveSettings" | "openBackup"
   | "showShortcuts";
 
@@ -65,6 +66,7 @@ export function useCommands(): Command[] {
   const recipient = useReader((s) => s.recipient);
   const qc = useQueryClient();
   const watching = useWatchStatus((s) => s !== null).data ?? false;
+  const selectedIds = useUi((s) => s.selectedIds);
 
   return useMemo(() => {
     const ui = useUi.getState();
@@ -115,6 +117,12 @@ export function useCommands(): Command[] {
       run: () => { triggerShortcut("mailWatch"); },
     });
     if (watching) list.push({ ...item("watchCancel"), section: "mail", run: () => cancelWatch(qc) });
+    // 接在等验证码后面：取号、等验证码、复制验证码是一条流程。面板拿不到侧栏的筛选，不预判能不能取，交给侧栏登记的处理函数说明原因
+    const noAccounts = !accounts?.length ? t("commands.disabled.noAccounts") : null;
+    list.push({
+      ...item("takeNextUnused"), section: "mail", shortcut: "accountTakeNext", immediate: true, disabled: noAccounts,
+      run: () => { triggerShortcut("accountTakeNext"); },
+    });
 
     list.push({ ...item("allInboxes"), section: "view", run: () => ui.showAllInboxes() });
     for (const [id, value] of FOLDERS) list.push({ ...item(id), section: "view", current: folder === value, run: () => reader.setFolder(value) });
@@ -133,6 +141,18 @@ export function useCommands(): Command[] {
       { ...item("addMicrosoft"), section: "manage", run: () => ui.openAddDialog("microsoft") },
       { ...item("importAccounts"), section: "manage", run: () => ui.openAddDialog("import") },
       { ...item("createGroup"), section: "manage", run: () => ui.openGroupCreate() },
+      { ...item("selectByList"), section: "manage", disabled: noAccounts, run: () => ui.openSelectByList() },
+    );
+    // 作用于侧栏选中的邮箱：都已用时只列取消，否则只列标为已用
+    const picked = (accounts ?? []).filter((account) => selectedIds.has(account.id));
+    const pickedIds = picked.map((account) => account.id);
+    const allUsed = picked.length > 0 && picked.every((account) => account.usedAt !== null);
+    list.push({
+      ...item(allUsed ? "unmarkUsed" : "markUsed"), section: "manage",
+      disabled: !picked.length ? t("commands.disabled.noSelection") : null,
+      run: () => void setUsed(qc, pickedIds, !allUsed),
+    });
+    list.push(
       { ...item("openServers"), section: "manage", run: () => ui.openServerManager() },
       { ...item("openAliases"), section: "manage", run: () => ui.openAliasBook() },
       { ...item("openLocalApi"), section: "manage", run: () => ui.openLocalApi() },
@@ -143,5 +163,5 @@ export function useCommands(): Command[] {
       { ...item("showShortcuts"), section: "manage", shortcut: "help", run: () => ui.openShortcutHelp() },
     );
     return list;
-  }, [t, scope, folder, folders, members, running, job, start, markAllRead, accounts, groups, search, recipient, qc, watching]);
+  }, [t, scope, folder, folders, members, running, job, start, markAllRead, accounts, groups, search, recipient, qc, watching, selectedIds]);
 }

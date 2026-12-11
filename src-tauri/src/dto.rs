@@ -79,6 +79,8 @@ pub struct AccountDto {
     pub auto_receive: bool,
     /// 这个邮箱联网走哪条路
     pub proxy: ProxyRoute,
+    /// 第一次标为已用的时刻（毫秒），没标过为空
+    pub used_at: Option<i64>,
 }
 
 impl AccountDto {
@@ -112,6 +114,7 @@ impl AccountDto {
             created_at: account.created_at,
             auto_receive: account.auto_receive,
             proxy: account.proxy,
+            used_at: account.used_at,
         }
     }
 }
@@ -797,6 +800,7 @@ mod tests {
             created_at: 1700000000000,
             auto_receive: true,
             proxy: ProxyRoute::Fixed { proxy_id: 4 },
+            used_at: Some(1700000400000),
         };
         let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 5, 2)).unwrap();
         assert_eq!(
@@ -828,6 +832,7 @@ mod tests {
                 "createdAt": 1700000000000i64,
                 "autoReceive": true,
                 "proxy": { "mode": "fixed", "proxyId": 4 },
+                "usedAt": 1700000400000i64,
             })
         );
     }
@@ -856,6 +861,7 @@ mod tests {
             created_at: 1,
             auto_receive: false,
             proxy: ProxyRoute::default(),
+            used_at: None,
         };
         let servers = HashMap::from([(3, server())]);
         let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0, 0)).unwrap();
@@ -865,6 +871,7 @@ mod tests {
         assert_eq!(json["imapPort"], 993);
         assert_eq!(json["imapSecurity"], "tls");
         assert_eq!(json["loginName"], "me");
+        assert_eq!(json["usedAt"], serde_json::Value::Null);
     }
 
     #[test]

@@ -43,10 +43,26 @@ test("带显示名、括号、引号和标签的写法", () => {
 });
 
 test("用空格或逗号分栏时分不出密码：像邮箱的都会被认出来，由界面列给用户看", () => {
-  assert.deepEqual(parseAddresses("one@example.test Abc@123.com"), ["one@example.test", "abc@123.com"]);
-  assert.deepEqual(parseAddresses("13800000000----Qwe@456.net"), ["qwe@456.net"]);
+  assert.deepEqual(parseAddresses("one@example.test Abc@123.example"), ["one@example.test", "abc@123.example"]);
+  assert.deepEqual(parseAddresses("13800000000----Qwe@456.example"), ["qwe@456.example"]);
   // 不像邮箱的密码不会被认出来
   assert.deepEqual(parseAddresses("one@example.test Abc@123 P@ssw0rd! x@y"), ["one@example.test"]);
+});
+
+test("按逗号分栏的 .csv 文件每行只取第一个地址，辅助邮箱不算", () => {
+  const csv = [
+    "邮箱,密码,辅助邮箱",
+    "a1@example.test,Secret@pass.example,rec1@example.org",
+    "\"张三 <A2@Example.test>\",\"pw\",\"rec2@example.org\"",
+    "a3@example.test rec3@example.org",
+    "",
+    "a1@example.test,again,rec4@example.org",
+    // 第一栏不是地址时取这一行里的第一个地址
+    "李四,a4@example.test,pw,rec5@example.org",
+  ].join("\r\n");
+  assert.deepEqual(parseAddresses(csv, true), ["a1@example.test", "a2@example.test", "a3@example.test", "a4@example.test"]);
+  // 不按 .csv 读时逗号和空格不算分栏，辅助邮箱也会被认出来
+  assert.ok(parseAddresses(csv).includes("rec1@example.org") && parseAddresses(csv).includes("rec3@example.org"));
 });
 
 test("不是邮箱地址的东西不算", () => {

@@ -42,14 +42,24 @@ export function plusBases(address: string): string[] {
 
 type Owner = { id: number; email: string };
 
-/** 加号地址的本体归哪个邮箱：逐级去掉加号，先查到登录账号或登记过的完整地址的那一级算数；都没有时为 null */
-export function plusOwner(address: string, accounts: readonly Owner[], aliases: readonly MailAlias[]): { base: string; accountId: number } | null {
+/**
+ * 加号规则只写这一份：逐级去掉加号，先查到登录账号或登记过的完整地址（不含整域登记）的那一级算数。
+ * 两个查找函数由调用方给出，可以逐个 find，也可以查事先建好的表
+ */
+function plusOwnerBy(address: string, accountOf: (email: string) => number | undefined,
+  exactAliasOf: (address: string) => number | undefined): { base: string; accountId: number } | null {
   for (const base of plusBases(address)) {
-    const id = accounts.find((a) => a.email.toLowerCase() === base)?.id
-      ?? aliases.find((a) => a.kind !== "domain" && a.address.toLowerCase() === base)?.accountId;
+    const id = accountOf(base) ?? exactAliasOf(base);
     if (id !== undefined) return { base, accountId: id };
   }
   return null;
+}
+
+/** 加号地址的本体归哪个邮箱：逐级去掉加号，先查到登录账号或登记过的完整地址的那一级算数；都没有时为 null */
+export function plusOwner(address: string, accounts: readonly Owner[], aliases: readonly MailAlias[]): { base: string; accountId: number } | null {
+  return plusOwnerBy(address,
+    (email) => accounts.find((a) => a.email.toLowerCase() === email)?.id,
+    (key) => aliases.find((a) => a.kind !== "domain" && a.address.toLowerCase() === key)?.accountId);
 }
 
 /** *@x 得到 x */
@@ -149,26 +159,94 @@ export function aliasVia(row: Pick<MailRow, "recipients">, accountEmail: string,
 
 export type AddressVia = "account" | "alias" | "plus" | "domain";
 
+/** 一个地址归哪个邮箱、经什么规则对上。recipient 为 null 表示这个邮箱的邮件都算 */
+export type Resolved = { accountId: number; recipient: string | null; via: AddressVia };
+
+/**
+ * 一次建好查找表，返回逐个查地址的函数，查很多个地址时用。规则和 resolveAddress 完全一样：
+ * 同一个地址登记了多次时先到先得，和 find 取第一个一致
+ */
+export function addressResolver(accounts: readonly Owner[], aliases: readonly MailAlias[]): (address: string) => Resolved | null {
+  const byEmail = new Map<string, Owner>();
+  for (const account of accounts) {
+    const key = account.email.toLowerCase();
+    if (!byEmail.has(key)) byEmail.set(key, account);
+  }
+  // 整域登记的键就是 *@域名
+  const byAlias = new Map<string, MailAlias>();
+  for (const alias of aliases) {
+    const key = alias.address.toLowerCase();
+    if (!byAlias.has(key)) byAlias.set(key, alias);
+  }
+  const exactAlias = (key: string) => {
+    const alias = byAlias.get(key);
+    return alias && alias.kind !== "domain" ? alias.accountId : undefined;
+  };
+  return (address) => {
+    const text = address.trim().toLowerCase();
+    if (!text) return null;
+    const own = byEmail.get(text);
+    if (own) return { accountId: own.id, recipient: null, via: "account" };
+    const listed = byAlias.get(text);
+    if (listed) return { accountId: listed.accountId, recipient: text, via: listed.kind === "domain" ? "domain" : "alias" };
+    if (wildcardDomain(text) !== null) return null;
+    const owner = plusOwnerBy(text, (email) => byEmail.get(email)?.id, exactAlias);
+    if (owner) return { accountId: owner.accountId, recipient: text, via: "plus" };
+    const parts = splitAddress(text);
+    const whole = parts ? byAlias.get(`*@${parts[1]}`) : undefined;
+    return whole ? { accountId: whole.accountId, recipient: text, via: "domain" } : null;
+  };
+}
+
 /**
  * 这个地址的邮件在哪个邮箱里收，和后端的优先级一样：登录账号本身、登记的地址（含 *@域名 本身）、
  * 加号地址（逐级去掉加号，最近的本体是账号或登记过的完整地址）、整域登记。recipient 为 null 表示这个邮箱的邮件都算。
  */
-export function resolveAddress(address: string, accounts: readonly Owner[], aliases: readonly MailAlias[]):
-  { accountId: number; recipient: string | null; via: AddressVia } | null {
-  const text = address.trim().toLowerCase();
-  if (!text) return null;
-  const account = (email: string) => accounts.find((a) => a.email.toLowerCase() === email);
-  const alias = (key: string) => aliases.find((a) => a.address.toLowerCase() === key);
-  const own = account(text);
-  if (own) return { accountId: own.id, recipient: null, via: "account" };
-  const listed = alias(text);
-  if (listed) return { accountId: listed.accountId, recipient: text, via: listed.kind === "domain" ? "domain" : "alias" };
-  if (wildcardDomain(text) !== null) return null;
-  const owner = plusOwner(text, accounts, aliases);
-  if (owner) return { accountId: owner.accountId, recipient: text, via: "plus" };
-  const parts = splitAddress(text);
-  const whole = parts ? alias(`*@${parts[1]}`) : undefined;
-  return whole ? { accountId: whole.accountId, recipient: text, via: "domain" } : null;
+export function resolveAddress(address: string, accounts: readonly Owner[], aliases: readonly MailAlias[]): Resolved | null {
+  return addressResolver(accounts, aliases)(address);
+}
+
+/** 按清单对照邮箱的结果 */
+export type ListMatch = {
+  /** 对上的邮箱编号，去重，按第一次对上的地址在清单里的先后 */
+  ids: number[];
+  /** 账号本身直接对上的地址 */
+  direct: string[];
+  /** 经别名、加号或整域登记换算到某个邮箱的地址 */
+  viaAlias: { address: string; accountId: number; email: string; via: Exclude<AddressVia, "account"> }[];
+  /** 没找到的地址，保持清单顺序 */
+  missing: string[];
+};
+
+/**
+ * 拿一份地址清单对照邮箱：地址先去掉首尾空白、转小写、去重，跳过空串；规则和 resolveAddress 一样。
+ * 别名或加号指向的邮箱已不在 accounts 里时算没找到。同一个邮箱既被直接对上、又经别名对上时，
+ * ids 里只出现一次，两个地址各记一条
+ */
+export function matchAccountList(addresses: readonly string[], accounts: readonly Owner[], aliases: readonly MailAlias[]): ListMatch {
+  const resolve = addressResolver(accounts, aliases);
+  const emailOf = new Map(accounts.map((a) => [a.id, a.email] as const));
+  const seenAddress = new Set<string>();
+  const seenId = new Set<number>();
+  const out: ListMatch = { ids: [], direct: [], viaAlias: [], missing: [] };
+  for (const raw of addresses) {
+    const address = raw.trim().toLowerCase();
+    if (!address || seenAddress.has(address)) continue;
+    seenAddress.add(address);
+    const hit = resolve(address);
+    const email = hit ? emailOf.get(hit.accountId) : undefined;
+    if (!hit || email === undefined) {
+      out.missing.push(address);
+      continue;
+    }
+    if (!seenId.has(hit.accountId)) {
+      seenId.add(hit.accountId);
+      out.ids.push(hit.accountId);
+    }
+    if (hit.via === "account") out.direct.push(address);
+    else out.viaAlias.push({ address, accountId: hit.accountId, email, via: hit.via });
+  }
+  return out;
 }
 
 /**

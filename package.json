@@ -18,6 +18,7 @@
     "test:mail-time": "node --test tests/mail-time.test.mjs",
     "test:receive-failures": "node --test tests/receive-failures.test.mjs",
     "test:receive-result": "node --test tests/receive-result.test.mjs",
+    "test:account-used": "node --test tests/account-used.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

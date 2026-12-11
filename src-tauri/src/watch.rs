@@ -411,6 +411,7 @@ mod tests {
             created_at: 0,
             auto_receive: true,
             proxy: Default::default(),
+            used_at: None,
         }
     }
 

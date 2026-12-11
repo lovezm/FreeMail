@@ -223,6 +223,11 @@ impl Core {
         self.store.set_accounts_auto_receive(ids, on)
     }
 
+    /// 把一批邮箱标为已用或取消已用。
+    pub fn set_accounts_used(&self, ids: &[i64], used: bool) -> Result<usize> {
+        self.store.set_accounts_used(ids, used)
+    }
+
     pub fn remove_accounts(&self, ids: &[i64]) -> Result<usize> {
         let removed = self.store.delete_accounts(ids)?;
         for id in ids {

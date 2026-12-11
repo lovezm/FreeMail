@@ -58,8 +58,9 @@ const COLUMN = /^(?:\t|[^\S\t]*[-|｜:：/\\#=_~—–])/;
  * 从粘贴的文字里取出邮箱地址，结果是小写、不重复的，保持出现的先后。
  * 每行一个、用逗号或空格隔开的清单、带显示名的写法都可以。「邮箱----密码」这类分栏的清单，
  * 一行里取到第一个地址为止。用空格或逗号分栏时分不出哪个是密码，所以界面在筛选前会把认出的地址列出来。
+ * firstPerLine 为真时每行都只取第一个地址：用在明知是按逗号分栏的 .csv 文件上，后面几栏的密码、辅助邮箱不要。
  */
-export function parseAddresses(text: string): string[] {
+export function parseAddresses(text: string, firstPerLine = false): string[] {
   const found = new Set<string>();
   for (const line of text.split(/\r\n|[\r\n]/)) {
     let from = 0;
@@ -75,7 +76,7 @@ export function parseAddresses(text: string): string[] {
       if (line.slice(line.slice(0, at).search(/\S*$/), at).includes("://")) continue;
       const end = at + 1 + domain[0].length;
       found.add(line.slice(start, end).toLowerCase());
-      if (COLUMN.test(line.slice(end, end + 16))) break;
+      if (firstPerLine || COLUMN.test(line.slice(end, end + 16))) break;
       from = end;
     }
   }

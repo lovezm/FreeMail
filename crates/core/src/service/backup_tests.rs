@@ -195,6 +195,9 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     assert_eq!(target.mail_content(s.mail).unwrap().text, BODY_PLAIN);
     let row = target.store.mail_row_for(s.imap, None, s.mail).unwrap().unwrap();
     assert_eq!(row.code.as_deref(), Some("482913"));
+    assert_eq!(row.attachment_count, Some(1));
+    let attachments = target.cached_attachments(s.mail).unwrap().expect("附件清单随邮件恢复");
+    assert_eq!(attachments.items[0].name, crate::store::backup::tests::ATTACHMENT_PLAIN, "换了主密钥后附件清单照样能读");
     assert_eq!(target.store.pending_seen(s.imap).unwrap().len(), 1, "待写回服务器的已读保留");
     let delivered: String = target
         .store
@@ -251,6 +254,7 @@ fn big_mail(core: &Core, account: i64) {
         html: None,
         complete: true,
         inline_images: vec![],
+        attachments: None,
     };
     core.store.save_mail_page(&account, "r2", "fixture-source", &[message]).unwrap();
 }
@@ -711,6 +715,7 @@ fn arrive(core: &Core, account: i64, uid: &str) -> i64 {
         html: None,
         complete: true,
         inline_images: vec![],
+        attachments: None,
     };
     core.store.save_mail_page(&account, "r-new", "fixture-source", &[message]).unwrap();
     core.store.last_mail_id().unwrap()

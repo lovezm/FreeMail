@@ -1,5 +1,6 @@
 //! FreeMail 桌面外壳。这里只做三件事：启动、把核心库的操作注册成命令、把进度推给界面。
 
+mod attachments;
 mod auto_receive;
 mod backup;
 mod commands;
@@ -94,6 +95,12 @@ pub fn run() {
             translation::mail_translate,
             translation::mail_translation_settings,
             receive::mail_image,
+            attachments::mail_attachments,
+            attachments::attachment_save,
+            attachments::attachment_save_all,
+            attachments::attachment_cancel,
+            attachments::attachment_reveal,
+            attachments::mail_inline_images,
             receive::mail_translate_local,
             receive::mail_send,
             local_api::local_api_state,

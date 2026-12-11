@@ -242,12 +242,16 @@ fn 大邮件有限截取且识别中文编码与附件() {
     );
 
     let mixed = b"Content-Type: multipart/mixed; boundary=edge\r\n\r\n--edge\r\nContent-Type: text/plain\r\n\r\nletter\r\n--edge\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=test.txt\r\n\r\nprivate attachment\r\n--edge--\r\n";
-    assert_eq!(
-        parse_message(mixed, false, None, false, "", FolderKind::Inbox, "".into())
-            .body
-            .trim(),
-        "letter"
-    );
+    let parsed = parse_message(mixed, false, None, false, "", FolderKind::Inbox, "".into());
+    assert_eq!(parsed.body.trim(), "letter");
+    // 整封都在手里：附件清单随之算出，部件号对得上
+    let manifest = parsed.attachments.expect("小邮件应有清单");
+    let items: Vec<(&str, &str, u64)> = manifest.items.iter().map(|i| (i.part.as_str(), i.name.as_str(), i.size)).collect();
+    assert_eq!(items, [("2", "test.txt", 18)]);
+    assert!(manifest.small && !manifest.items[0].approx);
+    // 只解析了邮件头的大邮件不知道附件
+    assert!(p.attachments.is_none());
+    assert!(m.attachments.is_some(), "正文被截断但原文完整的邮件照样有清单");
 }
 
 #[test]
@@ -326,7 +330,7 @@ async fn 大邮件跨过旧前缀从嵌套部件读取两个版本而不下载�
                 prefix.push_str(&"A".repeat(RAW_LIMIT-prefix.len()));
                 format!("* 5 FETCH (UID 42 RFC822.SIZE 50000000 BODY[]<0> {{{RAW_LIMIT}}}\r\n{prefix})\r\nOK")
             }
-            "UID FETCH 42 (UID BODYSTRUCTURE)" => format!("* 5 FETCH (UID 42 BODYSTRUCTURE ((\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 48000000)((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"GBK\") NIL NIL \"BASE64\" 8 1)(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} 3) \"ALTERNATIVE\")(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 1000 1 NIL (\"ATTACHMENT\" NIL))(\"IMAGE\" \"PNG\" NIL \"<logo@test>\" NIL \"BASE64\" {} NIL (\"INLINE\" NIL))(\"IMAGE\" \"PNG\" NIL \"<unreferenced>\" NIL \"BASE64\" 100)(\"IMAGE\" \"PNG\" NIL \"<huge>\" NIL \"BASE64\" 20000000)(\"IMAGE\" \"PNG\" NIL \"<att>\" NIL \"BASE64\" 100 NIL (\"ATTACHMENT\" NIL))(\"IMAGE\" \"SVG+XML\" NIL \"<svg>\" NIL \"8BIT\" 100) \"MIXED\"))\r\nOK", html.len(), PNG.len()),
+            "UID FETCH 42 (UID BODYSTRUCTURE)" => format!("* 5 FETCH (UID 42 BODYSTRUCTURE ((\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 48000000)((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"GBK\") NIL NIL \"BASE64\" 8 1)(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} 3) \"ALTERNATIVE\")(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 1000 1 NIL (\"ATTACHMENT\" NIL))(\"IMAGE\" \"PNG\" NIL \"<logo@test>\" NIL \"BASE64\" {} NIL (\"INLINE\" NIL))(\"IMAGE\" \"PNG\" NIL \"<unreferenced>\" NIL \"BASE64\" 100)(\"IMAGE\" \"PNG\" NIL \"<huge>\" NIL \"BASE64\" 20000000)(\"IMAGE\" \"PNG\" NIL \"<att>\" NIL \"BASE64\" 100 NIL (\"ATTACHMENT\" NIL))(\"IMAGE\" \"SVG+XML\" NIL \"<svg>\" NIL \"8BIT\" 100)(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 100 NIL (\"ATTACHMENT\" (\"FILENAME*0*\" \"gb18030''%B1%A8\" \"FILENAME*1*\" \"%B8%E6.pdf\"))) \"MIXED\"))\r\nOK", html.len(), PNG.len()),
             s if s == format!("UID FETCH 42 (UID BODY.PEEK[4]<0.{}>)", PNG.len()) => format!("* 5 FETCH (UID 42 BODY[4]<0> {{{}}}\r\n{PNG})\r\nOK", PNG.len()),
             "UID FETCH 42 (UID BODY.PEEK[2.1]<0.8>)" => "* 5 FETCH (UID 42 BODY[2.1]<0> {8}\r\nxOO6ww==)\r\nOK".into(),
             s if s == format!("UID FETCH 42 (UID BODY.PEEK[2.2]<0.{}>)", html.len()) => format!("* 5 FETCH (UID 42 BODY[2.2]<0> {{{}}}\r\n{html})\r\nOK", html.len()),
@@ -353,6 +357,29 @@ async fn 大邮件跨过旧前缀从嵌套部件读取两个版本而不下载�
         result[0].inline_images[0].data_url,
         format!("data:image/png;base64,{PNG}")
     );
+    // 附件清单按结构算出，大附件一个字节也没下载
+    let manifest = result[0].attachments.as_ref().expect("大邮件按结构算出清单");
+    let items: Vec<(&str, &str, &str, bool, bool)> = manifest
+        .items
+        .iter()
+        .map(|i| (i.part.as_str(), i.name.as_str(), i.mime.as_str(), i.inline, i.approx))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("1", "", "application/octet-stream", false, true),
+            ("3", "", "text/html", false, false),
+            ("4", "", "image/png", true, true),
+            ("5", "", "image/png", false, true),
+            ("6", "", "image/png", true, true),
+            ("7", "", "image/png", false, true),
+            ("8", "", "image/svg+xml", true, false),
+            ("9", "报告.pdf", "application/pdf", false, true),
+        ],
+        "处置为 attachment 的 HTML 和被引用却标成附件的图片都算附件；被引用的 logo 算内嵌"
+    );
+    assert_eq!((manifest.count, manifest.small), (5, false));
+    assert!(manifest.items[0].size > 30_000_000 && manifest.items[0].size < 48_000_000, "base64 按编码长度估算");
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -448,12 +475,23 @@ fn 小邮件仅恢复正文引用的同封位图且不改原文() {
     assert_eq!(mail.html.as_deref(), Some(html));
     assert_eq!(mail.inline_images.len(), 1);
     assert_eq!(mail.inline_images[0].cid, "Logo@test");
+    // 清单：被正文引用、又不是 attachment 处置的算内嵌；Content-ID 大小写不同的不算被引用
+    let manifest = mail.attachments.as_ref().unwrap();
+    let inline: Vec<(&str, bool)> = manifest.items.iter().map(|i| (i.cid.as_deref().unwrap(), i.inline)).collect();
+    assert_eq!(
+        inline,
+        [("Logo@test", true), ("logo@test", false), ("unrelated", false), ("att", false), ("dup", true), ("dup", true), ("svg", true), ("wrong", true)]
+    );
+    assert_eq!(manifest.count, 3);
+    assert!(manifest.items.iter().all(|i| i.name == "logo.png"));
     assert_eq!(
         mail.inline_images[0].data_url,
         format!("data:image/png;base64,{PNG}")
     );
 }
 
+#[path = "attachment_tests.rs"]
+mod attachment_tests;
 #[path = "permanent_tests.rs"]
 mod permanent_tests;
 #[path = "seen_tests.rs"]

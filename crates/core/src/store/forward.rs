@@ -696,6 +696,7 @@ pub(crate) mod tests {
             html: None,
             complete: true,
             inline_images: vec![],
+            attachments: None,
         };
         store.save_mail_page(&account, "r", "fixture", &[message]).unwrap();
         store.last_mail_id().unwrap()

@@ -2,6 +2,9 @@
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
 mod alias;
+mod attachments;
+#[cfg(test)]
+mod attachment_tests;
 mod backup;
 #[cfg(test)]
 mod backup_tests;
@@ -20,6 +23,7 @@ pub use importing::{
     DomainCount, ImportChoice, ImportInserted, ImportOptions, ImportPick, ImportPreview, PreviewRow, RowKind,
     RowStatus, ServerCount,
 };
+pub use attachments::{AttachmentList, AttachmentView, FailedItem, ListState, SaveAllReport, SavedFile, SavedItem, TempAttachment};
 pub use backup::{BackupInspect, BackupOptions, BackupReport, RestoreReport};
 pub use receiving::SeenOutcome;
 pub use token_status::TokenStatus;
@@ -121,6 +125,12 @@ pub struct Core {
     forwarding: tokio::sync::Mutex<()>,
     /// 发往每个聊天机器人的下一条最早什么时候能发（键是目标地址的哈希），见 `pace`
     forward_pace: Mutex<HashMap<u64, tokio::time::Instant>>,
+    /// 每个邮箱同时下载附件的名额（各 2 个），见 `attachments.rs`
+    attachment_slots: Mutex<HashMap<i64, Weak<tokio::sync::Semaphore>>>,
+    /// 全局同时下载附件的名额
+    attachment_permits: Arc<tokio::sync::Semaphore>,
+    /// 每个邮箱给旧缓存补附件清单的名额（各 1 个），和下载分开
+    listing_slots: Mutex<HashMap<i64, Weak<tokio::sync::Semaphore>>>,
 }
 
 impl Core {
@@ -152,6 +162,9 @@ impl Core {
             forward_updates: Arc::new(tokio::sync::Notify::new()),
             forwarding: tokio::sync::Mutex::new(()),
             forward_pace: Mutex::new(HashMap::new()),
+            attachment_slots: Mutex::new(HashMap::new()),
+            attachment_permits: Arc::new(tokio::sync::Semaphore::new(attachments::GLOBAL_DOWNLOADS)),
+            listing_slots: Mutex::new(HashMap::new()),
         }
     }
 

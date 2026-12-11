@@ -7,21 +7,23 @@ export interface MailSearch {
   unread: boolean;
   today: boolean;
   verification: boolean;
+  /** 只看有附件的 */
+  attachments: boolean;
   /** 批量筛选的收件地址，小写、不重复 */
   addresses: string[];
 }
-export const NO_SEARCH: MailSearch = { text: "", unread: false, today: false, verification: false, addresses: [] };
+export const NO_SEARCH: MailSearch = { text: "", unread: false, today: false, verification: false, attachments: false, addresses: [] };
 /** 一次最多按这么多个收件地址筛选，和后端的上限一致 */
 export const ADDRESS_LIMIT = 5000;
 
 export function searching(search: MailSearch): boolean {
-  return !!search.text.trim() || search.unread || search.today || search.verification || search.addresses.length > 0;
+  return !!search.text.trim() || search.unread || search.today || search.verification || search.attachments || search.addresses.length > 0;
 }
 
 /** 换成列表命令的参数；没有任何条件时是 null。`midnight` 是今天零点的毫秒时间戳。 */
 export function toMailQuery(search: MailSearch, midnight: number): MailQuery | null {
   if (!searching(search)) return null;
-  return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.today ? midnight : null, verification: search.verification };
+  return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.today ? midnight : null, verification: search.verification, attachments: search.attachments };
 }
 
 const LOCAL = /[a-z0-9._%+-]/i;

@@ -135,7 +135,7 @@ test("每个快捷键和命令的文案都写了", () => {
     assert.ok(zh.shortcuts.groups[def.group], "缺少分组名：" + def.group);
   }
   const commands = ["receiveCurrent", "receiveAll", "readAll", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
-    "filterUnread", "filterToday", "filterVerification", "filterClear", "focusMailSearch", "focusAccountSearch",
+    "filterUnread", "filterToday", "filterVerification", "filterAttachments", "filterClear", "focusMailSearch", "focusAccountSearch",
     "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
   for (const id of commands) {
     assert.ok(zh.commands.items[id]?.title, "缺少命令标题：" + id);
@@ -170,6 +170,7 @@ test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对�
     [zh.aliases.title, ["openAliases"]], ["隐藏地址", ["openAliases"]], ["hide my email", ["openAliases"]], ["加号", ["openAliases"]],
     [zh.shortcuts.items.receive, ["receiveCurrent"]], [zh.shortcuts.items.help, ["showShortcuts"]], [zh.shortcuts.items.focusSearch, ["focusMailSearch"]],
     [zh.shortcuts.items.accountSearch, ["focusAccountSearch"]],
+    [zh.mail.search.attachments, ["filterAttachments"]], ["附件", ["filterAttachments"]],
   ];
   for (const [q, ids] of cases) {
     const ids2 = found(q);

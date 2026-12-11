@@ -31,6 +31,11 @@ const RAW_TEXT: &[&str] = &[
 
 /// 正文里用 `cid:` 引用的图片编号。模板里的、脚本和样式里写着的不算。
 pub(crate) fn references(html: &str) -> BTreeSet<String> {
+    references_upto(html, MAX_IMAGES)
+}
+
+/// 和 `references` 一样，最多收 `limit` 个。附件清单判断哪些是内嵌资源时要看得更全。
+pub(crate) fn references_upto(html: &str, limit: usize) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     if html.len() > 4 * 1024 * 1024 {
         return ids;
@@ -41,7 +46,7 @@ pub(crate) fn references(html: &str) -> BTreeSet<String> {
         match (tag.name, tag.closing) {
             ("template", false) => template += 1,
             ("template", true) => template = template.saturating_sub(1),
-            ("img", false) if template == 0 && ids.len() < MAX_IMAGES => {
+            ("img", false) if template == 0 && ids.len() < limit => {
                 if let Some(src) = tag.attr("src") {
                     let src = src.trim();
                     if let Some(rest) = src.get(4..)
@@ -112,7 +117,7 @@ pub(crate) fn raster(cid: &str, mime: &str, bytes: &[u8]) -> Option<InlineImage>
 }
 
 #[cfg(test)]
-pub(super) const PNG: &str =
+pub(crate) const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQSpkAAAHaAR/7nIohAAAAAElFTkSuQmCC";
 
 #[cfg(test)]

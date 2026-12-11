@@ -13,6 +13,7 @@ import { api, type MailRecipient, type MailRow } from "@/ipc";
 import { PlainLetter } from "./MailLinks";
 import { MailTranslation } from "./MailTranslation";
 import { VerificationPanel } from "./MailVerification";
+import { MailAttachments } from "./MailAttachments";
 import { ComposeDialog } from "./ComposeDialog";
 import { useJobStatus, useMailScope, useMarkSeen, useReader, useReceiveSettings, useStartReceive } from "./useMailbox";
 
@@ -91,6 +92,7 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
         <dt className="text-faint">{t("mail.owner")}</dt><dd className="break-all">{row.email}</dd>
       </dl>
       <VerificationPanel row={row} />
+      <MailAttachments row={row} />
     </header>
     <div role="group" aria-label={t("mail.readMode")} className="flex shrink-0 items-center gap-1 border-y bg-muted/25 px-4 py-1.5 md:px-6">
       {(["html", "text", "source"] as const).map((m) => <button type="button" key={m} aria-pressed={!!data && m === mode}

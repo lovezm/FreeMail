@@ -35,6 +35,8 @@ pub const EVENT_MAIL_OPEN: &str = "mail://open";
 pub const EVENT_FORWARD_CHANGED: &str = "forward://changed";
 /// 备份、校验或恢复的进度
 pub const EVENT_BACKUP_PROGRESS: &str = "backup://progress";
+/// 保存附件的进度
+pub const EVENT_ATTACHMENT_PROGRESS: &str = "attachment://progress";
 
 pub struct AppState {
     pub core: Core,
@@ -45,6 +47,8 @@ pub struct AppState {
     pub(crate) auto: crate::auto_receive::AutoReceive,
     /// 整库备份与恢复：正在跑的任务、选中的文件、恢复期间挡住后台任务的开关
     pub(crate) backup: crate::backup::BackupState,
+    /// 正在保存的附件和保存结果（"在访达中显示"按编号找路径）
+    pub(crate) attachments: crate::attachments::AttachmentJobs,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
@@ -60,6 +64,7 @@ impl AppState {
             local_api: Default::default(),
             auto: Default::default(),
             backup: Default::default(),
+            attachments: Default::default(),
             probing: Mutex::new(HashSet::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),

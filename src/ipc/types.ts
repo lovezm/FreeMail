@@ -674,8 +674,55 @@ export interface MailRow {
   code: string | null;
   /** 从正文里认出的验证链接 */
   link: string | null;
+  /** 附件个数（不含内嵌图片）；null 表示还不知道（升级前收下来的邮件），打开一次或全量收取后补上 */
+  attachmentCount: number | null;
 }
 export interface InlineMailImage { cid: string; dataUrl: string }
+
+// ---------- 附件 ----------
+
+/** file 普通文件；message 被转发的整封邮件（存成 .eml）；link 云端链接附件，不能下载 */
+export type AttachmentKind = "file" | "message" | "link";
+export interface MailAttachment {
+  /** 部件号或附件编号，保存时原样传回去 */
+  part: string;
+  /** 显示用的名字，可以为空 */
+  name: string;
+  /** 保存时用的文件名（清洗过） */
+  fileName: string;
+  mime: string;
+  size: number;
+  /** 大小是估算的 */
+  approx: boolean;
+  /** 被正文引用的内嵌图片 */
+  inline: boolean;
+  kind: AttachmentKind;
+  /** 打开时能执行代码的文件 */
+  risky: boolean;
+}
+export interface AttachmentList {
+  /** legacy：很早版本的缓存，重新收取后才能看附件 */
+  state: "known" | "legacy";
+  items: MailAttachment[];
+  /** 附件总数（不含内嵌图片），清单截断时比列出来的多 */
+  count: number;
+  truncated: boolean;
+  /** 这次是联网补上的 */
+  filled: boolean;
+}
+export interface AttachmentSaveResult { saved: boolean; fileName: string | null; bytes: number; revealId: string | null }
+export interface AttachmentSaveAllResult {
+  saved: { part: string; fileName: string }[];
+  /** `name` 和清单里显示的一样：没有名字的附件是生成的"附件-N.ext" */
+  failed: { part: string; name: string; message: string }[];
+  revealId: string | null;
+  cancelled: boolean;
+  /** 选了文件夹；在对话框里取消时为 false */
+  picked: boolean;
+}
+/** queued 在等下载名额（同一邮箱已有别的附件在下载）；connecting 正在连接邮箱服务器；receiving 正在接收内容 */
+export type AttachmentStage = "queued" | "connecting" | "receiving";
+export interface AttachmentProgress { jobId: string; index: number; count: number; done: number; total: number; stage: AttachmentStage }
 export interface MailContent { inlineImages?: InlineMailImage[]; text: string; html: string | null; complete: boolean; legacy: boolean }
 export interface MailPage { items: MailRow[]; total: number }
 /** 邮件列表的搜索与筛选条件，几项同时生效。 */
@@ -689,6 +736,8 @@ export interface MailQuery {
   since: number | null;
   /** 只看认出了验证码或验证链接的 */
   verification: boolean;
+  /** 只看有附件的（不含只有内嵌图片的） */
+  attachments: boolean;
 }
 
 // ---------- 整库备份与恢复 ----------

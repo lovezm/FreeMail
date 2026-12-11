@@ -63,6 +63,7 @@ fn fetched(folder: &str, kind: FolderKind, uid: &str, received_at: i64) -> Fetch
         html: None,
         complete: true,
         inline_images: vec![],
+        attachments: None,
     }
 }
 

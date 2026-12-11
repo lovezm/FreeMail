@@ -14,7 +14,7 @@ import { triggerShortcut } from "./useShortcut";
 export type CommandId =
   | "receiveCurrent" | "receiveAll" | "readAll"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
-  | "filterUnread" | "filterToday" | "filterVerification" | "filterClear" | "focusMailSearch" | "focusAccountSearch"
+  | "filterUnread" | "filterToday" | "filterVerification" | "filterAttachments" | "filterClear" | "focusMailSearch" | "focusAccountSearch"
   | "addAccount" | "addMicrosoft" | "importAccounts" | "createGroup"
   | "openServers" | "openAliases" | "openLocalApi" | "openForward" | "openProxyPool" | "openReceiveSettings" | "openBackup"
   | "showShortcuts";
@@ -41,7 +41,7 @@ export interface Command {
 }
 
 const FOLDERS = [["folderAll", "all"], ["folderInbox", "inbox"], ["folderJunk", "junk"], ["folderSent", "sent"]] as const;
-const FILTERS = [["filterUnread", "unread"], ["filterToday", "today"], ["filterVerification", "verification"]] as const;
+const FILTERS = [["filterUnread", "unread"], ["filterToday", "today"], ["filterVerification", "verification"], ["filterAttachments", "attachments"]] as const;
 
 export function useCommands(): Command[] {
   const { t } = useTranslation();

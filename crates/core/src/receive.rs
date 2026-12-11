@@ -258,6 +258,8 @@ pub struct FetchedMail {
     pub html: Option<String>,
     pub complete: bool,
     pub inline_images: Vec<InlineImage>,
+    /// 附件清单；没取到时为空（列附件失败、只解析了邮件头），打开时再补
+    pub attachments: Option<crate::attachment::Manifest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +307,8 @@ pub struct MailRow {
     pub code: Option<String>,
     /// 从这封邮件里认出的验证链接。
     pub link: Option<String>,
+    /// 附件个数（不含内嵌图片）；空值表示还不知道（升级前的旧缓存），打开或全量收取时补上。
+    pub attachment_count: Option<u32>,
 }
 
 /// 只要认出了哪一样的邮件。
@@ -338,6 +342,8 @@ pub struct MailFilter<'a> {
     pub addresses: &'a [String],
     /// 只要未读的
     pub unseen: bool,
+    /// 只要有附件的（不含只有内嵌图片的；还不知道附件的旧缓存选不中）
+    pub attachments: bool,
 }
 
 /// 界面上的搜索与筛选条件，随邮件列表命令传进来；都不填就是不筛选。
@@ -351,6 +357,8 @@ pub struct MailQuery {
     pub since: Option<i64>,
     /// 只要认出了验证码或验证链接的
     pub verification: bool,
+    /// 只要有附件的
+    pub attachments: bool,
 }
 
 impl MailQuery {
@@ -364,6 +372,7 @@ impl MailQuery {
             // 查询条件是"晚于"，零点整收到的邮件也算今天的
             after: self.since.map(|since| since.saturating_sub(1)),
             has: self.verification.then_some(Wanted::Any),
+            attachments: self.attachments,
             ..MailFilter::default()
         }
     }

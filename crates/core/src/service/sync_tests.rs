@@ -28,6 +28,13 @@ pub(crate) struct Server {
     pub(crate) hook_replies: std::collections::VecDeque<(u16, String)>,
     /// 垃圾箱的请求一律报 500：收件箱收完、垃圾箱失败，模拟收取中途出错
     pub(crate) fail_junk: bool,
+    /// 附件：邮件标识 → 列附件时给出的各项（Graph 的写法）。有这一项的邮件 hasAttachments 为真
+    pub(crate) attachments: BTreeMap<String, Vec<serde_json::Value>>,
+    /// 附件内容：附件编号 → 内容；没有的回答 404。不是 UTF-8 的内容按值下载时回答 400，
+    /// 让程序退回用 contentBytes 取（假的 HTTP 应答正文只能是文本）
+    pub(crate) contents: BTreeMap<String, Vec<u8>>,
+    /// 接下来这么多次按值下载附件一律回答 401（令牌中途过期）
+    pub(crate) attachment_denials: usize,
 }
 
 pub(crate) type Shared = Arc<Mutex<Server>>;
@@ -36,12 +43,41 @@ fn message(server: &Server, id: &str, read: bool) -> serde_json::Value {
     // 刚收到的：新邮件按邮件时间排除补收的老邮件，写死日期过一阵就成了"老邮件"
     let now = chrono::DateTime::from_timestamp_millis(crate::model::now_ms()).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let body = server.bodies.get(id).cloned().unwrap_or_else(|| format!("正文 {id}"));
-    serde_json::json!({
+    let mut message = serde_json::json!({
         "id": id, "subject": format!("主题 {id}"), "isRead": read,
         "from": {"emailAddress": {"name": "发件人", "address": "sender@example.com"}},
         "receivedDateTime": server.stamps.get(id).cloned().unwrap_or(now),
         "body": {"contentType": "text", "content": body},
-    })
+    });
+    if server.attachments.contains_key(id) {
+        message["hasAttachments"] = serde_json::json!(true);
+    }
+    message
+}
+
+/// `…/me/messages/{邮件}/attachments…`：列附件、按值下载、取 contentBytes。
+fn attachment_answer(server: &mut Server, rest: &str) -> crate::Result<HttpResponse> {
+    let (mail, tail) = rest.split_once("/attachments").expect("只认附件接口");
+    let Some(listed) = server.attachments.get(mail) else { return json(404, "") };
+    if tail.starts_with('?') {
+        return json(200, &serde_json::json!({ "value": listed }).to_string());
+    }
+    if tail.ends_with("/$value") && server.attachment_denials > 0 {
+        server.attachment_denials -= 1;
+        return json(401, "");
+    }
+    let id = tail.trim_start_matches('/').split(['/', '?']).next().unwrap();
+    match server.contents.get(id) {
+        Some(content) if tail.ends_with("/$value") => match std::str::from_utf8(content) {
+            Ok(text) => json(200, text),
+            Err(_) => json(400, ""),
+        },
+        Some(content) => {
+            use base64::Engine;
+            json(200, &serde_json::json!({ "contentBytes": base64::engine::general_purpose::STANDARD.encode(content) }).to_string())
+        }
+        None => json(404, ""),
+    }
 }
 
 fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
@@ -58,6 +94,9 @@ fn answer(server: &Shared, call: &Call) -> crate::Result<HttpResponse> {
             1 => Err(crate::Error::Protocol("请求已发出，对方没有及时应答".into())),
             _ => json(status, &body),
         };
+    }
+    if let Some(rest) = url.split("/me/messages/").nth(1) {
+        return attachment_answer(&mut server, rest);
     }
     if url.contains("/junkemail/") {
         return if server.fail_junk { json(500, "") } else { json(200, r#"{"value":[]}"#) };
@@ -127,6 +166,9 @@ impl Fixture {
             bodies: Default::default(),
             hook_replies: Default::default(),
             fail_junk: false,
+            attachments: Default::default(),
+            contents: Default::default(),
+            attachment_denials: 0,
         }));
         let handler = server.clone();
         let http = Arc::new(FakeHttp::new(move |call| answer(&handler, call)));

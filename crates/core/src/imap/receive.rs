@@ -1,4 +1,5 @@
 //! 按 UID 分页同步，分别保存 MIME 的 HTML 原文和纯文本；大邮件按正文部件读取。
+pub(crate) mod attachment;
 mod cid;
 mod sections;
 mod seen;
@@ -163,6 +164,43 @@ fn has_extension(caps: &async_imap::types::Capabilities, name: &str) -> bool {
     caps.iter().any(
         |c| matches!(c, async_imap::types::Capability::Atom(v) if v.eq_ignore_ascii_case(name)),
     )
+}
+
+/// LIST 里的这一项是不是缓存里记的那个来源文件夹，是的话给出发回服务器用的原名。
+/// `decode`：缓存里记的是 UTF-7 解码后的名字（只读打开收下来的都是）。
+pub(super) fn source_of(info: &MailboxListData<'_>, folder: &str, kind: FolderKind, decode: bool) -> Option<String> {
+    let shown = if decode { utf7::decode(&info.name) } else { info.name.to_string() };
+    let same_inbox = kind == FolderKind::Inbox && folder == "INBOX" && info.name.eq_ignore_ascii_case("INBOX");
+    let (actual, _) = classify(info)?;
+    (actual == kind && (shown == folder || same_inbox)).then(|| {
+        if kind == FolderKind::Inbox { "INBOX".to_owned() } else { info.name.to_string() }
+    })
+}
+
+/// 把缓存里的文件夹名换回服务器上的原名，结果必须唯一。RFC 的 INBOX 可以不出现在 LIST 中。
+pub(super) async fn locate_folder(
+    session: &mut ImapSession,
+    caps: &async_imap::types::Capabilities,
+    folder: &str,
+    kind: FolderKind,
+) -> Result<String> {
+    let mut sources = BTreeSet::new();
+    command(session, list_command(caps), "核对邮件文件夹", |r| {
+        if let Response::MailboxData(MailboxDatum::List(info)) = r
+            && let Some(source) = source_of(info, folder, kind, true)
+        {
+            sources.insert(source);
+        }
+        Ok(())
+    })
+    .await?;
+    if kind == FolderKind::Inbox && folder == "INBOX" {
+        sources.insert("INBOX".into());
+    }
+    match (sources.len(), sources.pop_first()) {
+        (1, Some(source)) => Ok(source),
+        _ => Err(Error::Protocol("原邮件文件夹已变化，请重新收取".into())),
+    }
 }
 
 fn list_command(caps: &async_imap::types::Capabilities) -> &'static str {
@@ -541,17 +579,19 @@ async fn walk(
     Ok(present)
 }
 
+/// `raw_clipped`：原文只取到了前 512 KiB，只解析邮件头。
 fn parse_message(
     raw: &[u8],
-    mut clipped: bool,
+    raw_clipped: bool,
     date_ms: Option<i64>,
     seen: bool,
     folder: &str,
     kind: FolderKind,
     remote_id: String,
 ) -> FetchedMail {
+    let mut clipped = raw_clipped;
     let parser = MessageParser::default();
-    let parsed = if clipped {
+    let parsed = if raw_clipped {
         parser.parse_headers(raw)
     } else {
         parser.parse(raw)
@@ -601,6 +641,11 @@ fn parse_message(
         .zip(html.as_deref())
         .map(|(m, h)| cid::from_message(m, h))
         .unwrap_or_default();
+    // 整封都在手里时顺手算出附件清单；只解析了邮件头的大邮件由 `sections::fetch` 按结构算
+    let attachments = parsed.as_ref().filter(|_| !raw_clipped).map(|m| {
+        let refs = html.as_deref().map(|h| crate::imap::inline::references_upto(h, crate::attachment::MAX_ITEMS)).unwrap_or_default();
+        crate::attachment::classify(crate::attachment::outline_message(m), &refs, true)
+    });
     FetchedMail {
         folder: folder.into(),
         kind,
@@ -619,6 +664,7 @@ fn parse_message(
         body,
         html,
         inline_images,
+        attachments,
         complete: !clipped,
     }
 }

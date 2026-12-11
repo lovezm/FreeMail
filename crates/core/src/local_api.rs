@@ -24,14 +24,14 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::alias::Via;
 use crate::model::{Account, now_ms};
 use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted};
 use crate::secrets::{hex, unhex};
-use crate::service::Core;
+use crate::service::{Core, ListState};
 use crate::{Error, Result};
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
@@ -58,6 +58,16 @@ const WAIT_LOOKBACK_MS: i64 = 5 * 60 * 1000;
 const WAIT_POLL: Duration = Duration::from_secs(5);
 /// 等新邮件期间，每隔这么久看一眼本机有没有（别处触发的收取也可能把它收下来）。
 const WAIT_TICK: Duration = Duration::from_secs(1);
+/// 附件清单还不知道时，联网补清单最多等这么久。
+const ATTACHMENT_WAIT: Duration = Duration::from_secs(20);
+/// 补清单失败以后这么久之内不再联网补，直接给出上次的原因。
+/// 脚本不带 wait 轮询一封升级前的旧邮件时，不会每一轮都去登录一次（反复登录还可能让服务器把账号锁住）。
+const FILL_BACKOFF: Duration = Duration::from_secs(120);
+/// 本地 API 能下载的单个附件上限。
+pub const API_ATTACHMENT_LIMIT: u64 = 100 * 1024 * 1024;
+/// 同时下载的附件数上限：从取回到发完都占着一个名额。
+const API_DOWNLOADS: usize = 4;
+const LEGACY_ATTACHMENTS: &str = "这封邮件来自旧版缓存，重新收取这个邮箱后才能看附件";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -313,6 +323,8 @@ fn mail_json(row: &MailRow) -> Value {
         // 从主题和正文里认出的验证码、验证链接；没认出是 null
         "code": row.code,
         "link": row.link,
+        // 附件个数（不含内嵌图片）；null 表示还不知道（升级前收下来的邮件，打开一次或全量收取后补上）
+        "attachmentCount": row.attachment_count,
     })
 }
 
@@ -322,15 +334,106 @@ fn since_ms(text: &str) -> Option<i64> {
     Some(if stamp < 100_000_000_000 { stamp * 1000 } else { stamp })
 }
 
-/// 一封邮件连同正文。
-fn full_mail_json(core: &Core, row: &MailRow) -> Result<Value> {
-    let content = core.mail_content(row.id)?;
-    let mut mail = mail_json(row);
-    mail["text"] = json!(content.text);
-    mail["html"] = json!(content.html);
-    // 很大的邮件只缓存了开头一部分
-    mail["complete"] = json!(content.complete);
-    Ok(mail)
+/// 附件清单的 JSON；补不上是 null 并说明原因。
+fn attachments_json(list: Result<crate::service::AttachmentList>, id: i64, email: &str) -> (Value, Option<String>) {
+    match list {
+        Ok(list) if list.state == ListState::Legacy => (Value::Null, Some(LEGACY_ATTACHMENTS.into())),
+        Ok(list) => {
+            let items = list
+                .items
+                .iter()
+                .map(|item| {
+                    let url = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("email", email)
+                        .append_pair("id", &id.to_string())
+                        .append_pair("part", &item.part)
+                        .finish();
+                    json!({
+                        "part": item.part,
+                        "name": item.name,
+                        "fileName": item.file_name,
+                        "type": item.mime,
+                        "size": item.size,
+                        "approxSize": item.approx,
+                        "inline": item.inline,
+                        "kind": item.kind,
+                        "url": format!("/api/attachment?{url}"),
+                    })
+                })
+                .collect();
+            (items, None)
+        }
+        Err(error) => (Value::Null, Some(error.to_string())),
+    }
+}
+
+/// 附件应答的 `Content-Disposition`：一律按附件下载。`filename` 是只含字母、数字和 `._-()` 的 ASCII 备用名，
+/// `filename*` 是 UTF-8 百分号编码的原名。主名里一个字母数字都不剩时备用名改成 `attachment` 加扩展名。
+pub fn content_disposition(file_name: &str) -> String {
+    const ATTR: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'!')
+        .remove(b'#')
+        .remove(b'$')
+        .remove(b'&')
+        .remove(b'+')
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'^')
+        .remove(b'_')
+        .remove(b'`')
+        .remove(b'|')
+        .remove(b'~');
+    let ascii: String = file_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "._-()".contains(c) { c } else { '_' })
+        .collect();
+    let (stem, ext) = match ascii.rfind('.') {
+        Some(at) if at > 0 => ascii.split_at(at),
+        _ => (ascii.as_str(), ""),
+    };
+    let fallback = if stem.chars().any(|c| c.is_ascii_alphanumeric()) { ascii.clone() } else { format!("attachment{ext}") };
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encoding::utf8_percent_encode(file_name, ATTR)
+    )
+}
+
+/// 附件应答的 `Content-Type`：类型名不合规时一律 application/octet-stream。
+pub fn content_type(mime: &str) -> String {
+    let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    match mime.split_once('/') {
+        Some((ty, subtype)) if token(ty) && token(subtype) => mime.to_ascii_lowercase(),
+        _ => "application/octet-stream".into(),
+    }
+}
+
+/// `/api/attachment` 取到的文件：外壳把它当应答体发出去，`path` 丢掉时临时文件随之删除。
+/// `permit` 是同时下载的名额，要跟着应答体走到发完或连接断开，不然不读应答的客户端能堆起大量临时文件。
+#[derive(Debug)]
+pub struct ApiFile {
+    pub content_type: String,
+    pub content_disposition: String,
+    pub len: u64,
+    pub path: tempfile::TempPath,
+    pub permit: OwnedSemaphorePermit,
+}
+
+/// 补清单最近一次失败：邮件编号 → 时间和原因；登录不上按账号记，这个邮箱的旧邮件都先不去补。
+#[derive(Default)]
+struct FillFailures {
+    mails: HashMap<i64, (Instant, Error)>,
+    accounts: HashMap<i64, (Instant, Error)>,
+}
+
+/// 把记下的错误再给一次（错误本身不能复制）。
+fn replay(error: &Error) -> Error {
+    match error {
+        Error::Auth(message) => Error::Auth(message.clone()),
+        Error::Invalid(message) => Error::Invalid(message.clone()),
+        Error::Network(message) => Error::Network(message.clone()),
+        Error::NotFound => Error::NotFound,
+        other => Error::Protocol(other.to_string()),
+    }
 }
 
 /// 由外壳提供：对一个账号做一次增量收取。
@@ -351,6 +454,10 @@ pub struct LocalApi {
     /// 键是账号编号加"是不是已发送"
     slots: Arc<Mutex<HashMap<(i64, bool), Slot>>>,
     permits: Arc<Semaphore>,
+    /// 同时下载附件的名额
+    downloads: Arc<Semaphore>,
+    /// 补附件清单最近的失败，见 `FILL_BACKOFF`
+    fill_failures: Mutex<FillFailures>,
     /// 每个账号有几个请求正在等新邮件
     waiting: Arc<Mutex<HashMap<i64, usize>>>,
     /// 现在的毫秒时间戳。测试里换成固定的时间
@@ -362,6 +469,8 @@ impl Default for LocalApi {
         Self {
             slots: Arc::default(),
             permits: Arc::new(Semaphore::new(REFRESH_PARALLEL)),
+            downloads: Arc::new(Semaphore::new(API_DOWNLOADS)),
+            fill_failures: Mutex::default(),
             waiting: Arc::default(),
             now: now_ms,
         }
@@ -384,6 +493,57 @@ impl Drop for Waiting {
             }
         }
     }
+}
+
+/// 过了请求方法、来源和主机检查之后拿到的东西。令牌在这里只是取出来，还没核对。
+struct Gate {
+    open: bool,
+    query: Query,
+    token: Option<String>,
+    email: Option<String>,
+}
+
+/// 所有接口共用的几项检查：请求方法、Origin、Sec-Fetch-Site、不验证时的 Host。
+fn gate(settings: &LocalApiSettings, request: &ApiRequest) -> std::result::Result<Gate, ApiResponse> {
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return Err(fail(405, "method_not_allowed", "只支持 GET 请求"));
+    }
+    // 浏览器里的网页脚本跨站请求时会带 Origin；这个接口是给脚本和命令行用的
+    if request.origin.is_some() {
+        return Err(fail(403, "forbidden", "不接受网页脚本发来的请求"));
+    }
+    // 网页里的图片、链接这类跨站请求不带 Origin，但浏览器会注明来自别的站点。
+    // 不拦的话，不验证令牌时任意网页都能悄悄触发一次收取。直接在地址栏里打开不受影响
+    if request.fetch_site.as_deref().is_some_and(|site| !matches!(site.trim(), "none" | "same-origin")) {
+        return Err(fail(403, "forbidden", "不接受从别的网页发起的请求"));
+    }
+    let open = settings.auth == LocalApiAuth::None;
+    if open && !host_is_literal(request.host.as_deref()) {
+        return Err(fail(403, "forbidden", "不验证令牌时只能用 IP 地址或 localhost 访问"));
+    }
+    let query = Query::parse(request.query.as_deref());
+    let token = bearer(request.authorization.as_deref()).or_else(|| query.get("token")).map(str::to_owned);
+    // 查询串里的加号按惯例是空格；邮箱地址里不会有空格，所以没转义的 user+tag@ 也认
+    let email = query.get("email").map(|email| normalize(&email.replace(' ', "+")));
+    Ok(Gate { open, query, token, email })
+}
+
+fn denied() -> ApiResponse {
+    fail(401, "unauthorized", "缺少令牌，或令牌不对")
+}
+
+/// 核对令牌、找到请求里的邮箱。先验令牌，再看邮箱在不在：没有令牌的人探不出本机有哪些邮箱。
+fn mailbox_of(core: &Core, settings: &LocalApiSettings, gate: &Gate) -> std::result::Result<(Mailbox, String), Reply> {
+    if !gate.open && check_token(&settings.key, gate.token.as_deref(), gate.email.as_deref()).is_none() {
+        return Err(denied().into());
+    }
+    let Some(email) = gate.email.clone().filter(|e| e.contains('@') && e.len() <= 254) else {
+        return Err(bad("请用 email 参数给出完整的邮箱地址").into());
+    };
+    let Some(mailbox) = find_mailbox(core, &email)? else {
+        return Err(fail(404, "not_found", "FreeMail 里没有这个邮箱。如果它是别名，请先在别名簿里登记").into());
+    };
+    Ok((mailbox, email))
 }
 
 impl LocalApi {
@@ -410,27 +570,8 @@ impl LocalApi {
         request: &ApiRequest,
         refresher: &dyn MailRefresher,
     ) -> std::result::Result<ApiResponse, Reply> {
-        if !request.method.eq_ignore_ascii_case("GET") {
-            return Ok(fail(405, "method_not_allowed", "只支持 GET 请求"));
-        }
-        // 浏览器里的网页脚本跨站请求时会带 Origin；这个接口是给脚本和命令行用的
-        if request.origin.is_some() {
-            return Ok(fail(403, "forbidden", "不接受网页脚本发来的请求"));
-        }
-        // 网页里的图片、链接这类跨站请求不带 Origin，但浏览器会注明来自别的站点。
-        // 不拦的话，不验证令牌时任意网页都能悄悄触发一次收取。直接在地址栏里打开不受影响
-        if request.fetch_site.as_deref().is_some_and(|site| !matches!(site.trim(), "none" | "same-origin")) {
-            return Ok(fail(403, "forbidden", "不接受从别的网页发起的请求"));
-        }
-        let open = settings.auth == LocalApiAuth::None;
-        if open && !host_is_literal(request.host.as_deref()) {
-            return Ok(fail(403, "forbidden", "不验证令牌时只能用 IP 地址或 localhost 访问"));
-        }
-        let query = Query::parse(request.query.as_deref());
-        let token = bearer(request.authorization.as_deref()).or_else(|| query.get("token"));
-        // 查询串里的加号按惯例是空格；邮箱地址里不会有空格，所以没转义的 user+tag@ 也认
-        let email = query.get("email").map(|email| normalize(&email.replace(' ', "+")));
-        let denied = || fail(401, "unauthorized", "缺少令牌，或令牌不对");
+        let gate = gate(settings, request)?;
+        let (open, query, token) = (gate.open, &gate.query, gate.token.as_deref());
 
         match request.path.as_str() {
             "/" | "/api" | "/api/health" => Ok(done(json!({
@@ -464,20 +605,7 @@ impl LocalApi {
                 Ok(done(json!({ "accounts": accounts })))
             }
             path @ ("/api/mails" | "/api/mails/latest" | "/api/mail" | "/api/code" | "/api/link") => {
-                // 先验令牌，再看邮箱在不在：没有令牌的人探不出本机有哪些邮箱
-                if !open && check_token(&settings.key, token, email.as_deref()).is_none() {
-                    return Ok(denied());
-                }
-                let Some(email) = email.filter(|e| e.contains('@') && e.len() <= 254) else {
-                    return Ok(bad("请用 email 参数给出完整的邮箱地址"));
-                };
-                let Some(mailbox) = find_mailbox(core, &email)? else {
-                    return Ok(fail(
-                        404,
-                        "not_found",
-                        "FreeMail 里没有这个邮箱。如果它是别名，请先在别名簿里登记",
-                    ));
-                };
+                let (mailbox, email) = mailbox_of(core, settings, &gate)?;
                 let (view, folders) = match query.get("folder").unwrap_or("all") {
                     "all" => (FolderView::All, ReceiveFolders::Incoming),
                     "inbox" => (FolderView::Inbox, ReceiveFolders::Incoming),
@@ -502,7 +630,7 @@ impl LocalApi {
                     let Some(row) = core.mail_row_for(mailbox.account.id, alias, id)? else {
                         return Ok(fail(404, "not_found", "这个邮箱里没有这封邮件"));
                     };
-                    body["mail"] = full_mail_json(core, &row)?;
+                    body["mail"] = self.full_mail_json(core, &row, &email).await?;
                     return Ok(done(body));
                 }
 
@@ -604,7 +732,7 @@ impl LocalApi {
                 }
                 if path == "/api/mails/latest" {
                     body["mail"] = match newest {
-                        Some(row) => full_mail_json(core, &row)?,
+                        Some(row) => self.full_mail_json(core, &row, &email).await?,
                         None => Value::Null,
                     };
                 } else {
@@ -616,6 +744,120 @@ impl LocalApi {
             }
             _ => Ok(fail(404, "not_found", "没有这个接口，可用的接口见 docs/local-api.md")),
         }
+    }
+
+    /// 下载附件（`/api/attachment?email=&id=&part=`）。令牌隔离和 `/api/mail` 完全一致；
+    /// 内容按需经邮箱的代理取回、写进系统临时目录，外壳发完即删。出错时给出 JSON 应答。
+    pub async fn attachment(
+        &self,
+        core: &Core,
+        settings: &LocalApiSettings,
+        request: &ApiRequest,
+    ) -> std::result::Result<ApiFile, ApiResponse> {
+        match self.attachment_file(core, settings, request).await {
+            Ok(file) => Ok(file),
+            Err(Reply::Early(response)) => Err(response),
+            Err(Reply::Failed(error)) => Err(attachment_failure(error)),
+        }
+    }
+
+    /// 一封邮件连同正文和附件清单。`email` 是请求里写的地址，附件的下载地址里用它。
+    async fn full_mail_json(&self, core: &Core, row: &MailRow, email: &str) -> Result<Value> {
+        let content = core.mail_content(row.id)?;
+        let mut mail = mail_json(row);
+        mail["text"] = json!(content.text);
+        mail["html"] = json!(content.html);
+        // 很大的邮件只缓存了开头一部分
+        mail["complete"] = json!(content.complete);
+        let list = self.attachment_list(core, row.account_id, row.id).await;
+        let (attachments, error) = attachments_json(list, row.id, email);
+        mail["attachments"] = attachments;
+        if let Some(error) = error {
+            mail["attachmentsError"] = json!(error);
+        }
+        Ok(mail)
+    }
+
+    /// 附件清单；还不知道时在 20 秒内联网补一次。补不上时记下原因，两分钟内再问直接给这个原因，不再联网。
+    async fn attachment_list(&self, core: &Core, account: i64, id: i64) -> Result<crate::service::AttachmentList> {
+        if let Some(list) = core.cached_attachments(id)? {
+            return Ok(list);
+        }
+        if let Some(error) = self.recent_fill_failure(account, id) {
+            return Err(error);
+        }
+        let result = match tokio::time::timeout(ATTACHMENT_WAIT, core.mail_attachments(id)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::Network("取附件清单超时，请稍后再试".into())),
+        };
+        let mut failures = self.fill_failures.lock().unwrap_or_else(|e| e.into_inner());
+        match &result {
+            Ok(_) => {
+                failures.mails.remove(&id);
+                failures.accounts.remove(&account);
+            }
+            Err(error) => {
+                let now = Instant::now();
+                failures.mails.retain(|_, (at, _)| at.elapsed() < FILL_BACKOFF);
+                failures.accounts.retain(|_, (at, _)| at.elapsed() < FILL_BACKOFF);
+                match error {
+                    Error::Auth(_) => failures.accounts.insert(account, (now, replay(error))),
+                    _ => failures.mails.insert(id, (now, replay(error))),
+                };
+            }
+        }
+        result
+    }
+
+    fn recent_fill_failure(&self, account: i64, id: i64) -> Option<Error> {
+        let failures = self.fill_failures.lock().unwrap_or_else(|e| e.into_inner());
+        let recent = |entry: Option<&(Instant, Error)>| entry.filter(|(at, _)| at.elapsed() < FILL_BACKOFF).map(|(_, error)| replay(error));
+        recent(failures.accounts.get(&account)).or_else(|| recent(failures.mails.get(&id)))
+    }
+
+    async fn attachment_file(
+        &self,
+        core: &Core,
+        settings: &LocalApiSettings,
+        request: &ApiRequest,
+    ) -> std::result::Result<ApiFile, Reply> {
+        let gate = gate(settings, request)?;
+        let (mailbox, _) = mailbox_of(core, settings, &gate)?;
+        let Some(id) = gate.query.get("id").and_then(|id| id.parse::<i64>().ok()) else {
+            return Err(bad("请用 id 参数给出邮件编号").into());
+        };
+        let Some(part) = gate.query.get("part").filter(|p| p.chars().count() <= 4096 && !p.chars().any(char::is_control)) else {
+            return Err(bad("请用 part 参数给出附件编号（见单封邮件里 attachments 的 part）").into());
+        };
+        // 编号必须属于这个邮箱；email 是别名、加号地址或域名地址时，还必须是寄给它的收信
+        if core.mail_row_for(mailbox.account.id, mailbox.alias.as_deref(), id)?.is_none() {
+            return Err(fail(404, "not_found", "这个邮箱里没有这封邮件").into());
+        }
+        let list = self.attachment_list(core, mailbox.account.id, id).await?;
+        if list.state == ListState::Legacy {
+            return Err(fail(404, "not_found", LEGACY_ATTACHMENTS).into());
+        }
+        let Some(item) = list.items.iter().find(|item| item.part == part) else {
+            return Err(fail(404, "not_found", "这封邮件里没有这个附件").into());
+        };
+        if item.kind == crate::attachment::AttachmentKind::Link {
+            return Err(bad("云端附件暂不支持下载").into());
+        }
+        if item.size > API_ATTACHMENT_LIMIT {
+            return Err(fail(413, "too_large", "附件超过 100 MiB，请在 FreeMail 里保存").into());
+        }
+        // 名额从开始取回占到发完：交给外壳的应答体，应答体被丢掉时才放开
+        let Ok(permit) = self.downloads.clone().try_acquire_owned() else {
+            return Err(fail(429, "too_many_requests", "同时下载的附件太多，请等前面的下完再试").into());
+        };
+        let file = core.attachment_to_temp(id, part, API_ATTACHMENT_LIMIT).await?;
+        Ok(ApiFile {
+            content_type: content_type(&file.view.mime),
+            content_disposition: content_disposition(&file.view.file_name),
+            len: file.bytes,
+            path: file.path,
+            permit,
+        })
     }
 
     /// 给一个要等新邮件的请求占一个名额；这个邮箱等着的请求已经太多时返回 `None`。
@@ -681,6 +923,18 @@ impl LocalApi {
             Ok(Err(error)) => json!({ "status": "failed", "error": error }),
             Err(_) => json!({ "status": "timeout" }),
         }
+    }
+}
+
+/// 下载附件出错时的应答。读写临时文件的错误只给固定说明：系统给的说明里带着临时文件的完整路径，
+/// Windows 上还会带出本机用户名。
+fn attachment_failure(error: Error) -> ApiResponse {
+    match error {
+        Error::Invalid(message) => bad(message),
+        Error::NotFound => fail(404, "not_found", "没有找到对应的数据"),
+        error @ (Error::Network(_) | Error::Protocol(_) | Error::Auth(_)) => fail(502, "upstream", error.to_string()),
+        Error::Io(_) => fail(500, "internal", "读写临时文件失败，请检查系统临时目录的剩余空间"),
+        error => fail(500, "internal", error.to_string()),
     }
 }
 

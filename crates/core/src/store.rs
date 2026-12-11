@@ -2,9 +2,12 @@
 
 mod mail;
 mod alias;
+mod attachment;
 pub(crate) mod backup;
 pub(crate) mod forward;
 mod proxy;
+
+pub(crate) use attachment::AttachmentState;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -39,6 +42,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0016_folder_state.sql")),
     Migration::Schema(include_str!("../migrations/0017_forward_rules.sql")),
     Migration::Schema(include_str!("../migrations/0018_mail_aliases.sql")),
+    Migration::Schema(include_str!("../migrations/0019_mail_attachments.sql")),
 ];
 
 enum Migration {

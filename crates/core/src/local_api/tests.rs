@@ -75,6 +75,7 @@ fn mail_in(kind: FolderKind, uid: &str, stamp: i64, to: &[&str]) -> FetchedMail 
         html: Some(format!("<p>正文 {uid}</p>")),
         complete: true,
         inline_images: vec![],
+        attachments: None,
     }
 }
 
@@ -1085,3 +1086,260 @@ async fn 先收取再等待时总时长不超过等待的时限() {
     assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
 }
 
+
+// ---------- 附件 ----------
+
+/// 附件的测试用的邮箱：两个微软邮箱（Graph 通道），附件内容由假的 Graph 按值给出。
+struct Attachments {
+    core: Core,
+    api: LocalApi,
+    settings: LocalApiSettings,
+    owner: Account,
+    other: Account,
+    http: Arc<crate::http::fake::FakeHttp>,
+    /// 列附件（补清单）的请求一律报 500
+    listing_fails: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn listed(part: &str, name: &str, mime: &str, size: u64) -> crate::attachment::AttachmentInfo {
+    crate::attachment::AttachmentInfo {
+        part: part.into(),
+        name: name.into(),
+        mime: mime.into(),
+        size,
+        approx: true,
+        inline: false,
+        kind: crate::attachment::AttachmentKind::File,
+        cid: None,
+    }
+}
+
+fn with_attachments(mut mail: FetchedMail, items: Vec<crate::attachment::AttachmentInfo>) -> FetchedMail {
+    let count = items.iter().filter(|i| !i.inline).count() as u32;
+    mail.attachments = Some(crate::attachment::Manifest { items, count, truncated: false, small: false });
+    mail
+}
+
+impl Attachments {
+    fn new() -> Self {
+        let store = Arc::new(memory_store());
+        let add = |email: &str| {
+            let mut account = NewAccount::microsoft(email, None);
+            account.channel = Some(Channel::Graph);
+            account.state = AccountState::Ok;
+            let id = store.insert_account(&account, &[(SecretKind::RefreshToken, "refresh")]).unwrap();
+            store.get_account(id).unwrap()
+        };
+        let owner = add("owner@example.test");
+        let other = add("other@example.test");
+        // 和收取时一样的来源标识，附件才能按需从"服务器"取
+        let source = |account: &Account| json!(["graph", account.email]).to_string();
+        let mut logo = listed("logo", "", "image/png", 10);
+        logo.inline = true;
+        logo.cid = Some("logo@x".into());
+        let mut link = listed("ref", "共享文档", "application/octet-stream", 10);
+        link.kind = crate::attachment::AttachmentKind::Link;
+        let pdf = listed("file/1", "报告 2026.pdf", "application/pdf", 11);
+        store
+            .save_mail_page(
+                &owner,
+                "round",
+                &source(&owner),
+                &[
+                    with_attachments(mail("direct", 1_767_225_600_000, &["owner@example.test"]), vec![pdf.clone(), logo, link]),
+                    with_attachments(mail("alias-new", 1_767_225_800_000, &[ALIAS]), vec![listed("a2", "说明.txt", "text/plain", 5)]),
+                    with_attachments(mail("huge", 1_767_225_500_000, &["owner@example.test"]), vec![listed("big", "大.zip", "application/zip", 200 * 1024 * 1024)]),
+                    mail("unknown", 1_767_225_400_000, &["owner@example.test"]),
+                ],
+            )
+            .unwrap();
+        store.save_mail_page(&owner, "sent", &source(&owner), &[with_attachments(mail_in(FolderKind::Sent, "sent-1", 1_767_225_300_000, &[ALIAS]), vec![listed("s1", "发出.pdf", "application/pdf", 3)])]).unwrap();
+        store.save_mail_page(&other, "round", &source(&other), &[with_attachments(mail("elsewhere", 1_767_225_900_000, &["other@example.test"]), vec![listed("o1", "别人的.pdf", "application/pdf", 3)])]).unwrap();
+        let listing_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = listing_fails.clone();
+        let http = Arc::new(crate::http::fake::FakeHttp::new(move |call| {
+            if !call.form.is_empty() {
+                return crate::http::fake::json(200, r#"{"access_token":"token","expires_in":3600,"scope":"Mail.ReadWrite"}"#);
+            }
+            assert_eq!(call.method, "GET", "取附件只发 GET");
+            match call.url.rsplit("/attachments").next().unwrap() {
+                "/file%2F1/$value" => crate::http::fake::json(200, "PDF-content"),
+                "/a2/$value" => crate::http::fake::json(200, "说明"),
+                // 升级前的旧缓存：打开时列一次附件
+                tail if tail.starts_with('?') && failing.load(std::sync::atomic::Ordering::SeqCst) => crate::http::fake::json(500, ""),
+                tail if tail.starts_with('?') => crate::http::fake::json(200, r##"{"value":[{"id":"u1","@odata.type":"#microsoft.graph.fileAttachment","name":"补.pdf","contentType":"application/pdf","size":2}]}"##),
+                other => panic!("意外的请求：{other}"),
+            }
+        }));
+        let core = Core::with_parts(store.clone(), http.clone(), Arc::new(FakeTester::default()));
+        core.alias_save(&AliasInput { address: ALIAS.into(), account_id: owner.id, kind: AliasKind::Apple, note: None }, false).unwrap();
+        let settings = LocalApiSettings { enabled: true, host: "0.0.0.0".into(), port: DEFAULT_PORT, auth: LocalApiAuth::Token, key: KEY.into() };
+        Self { core, api: LocalApi::default(), settings, owner, other, http, listing_fails }
+    }
+
+    async fn get(&self, target: &str) -> ApiResponse {
+        self.api.handle(&self.core, &self.settings, &request(target), &FakeRefresher::default()).await
+    }
+
+    async fn file(&self, target: &str) -> std::result::Result<ApiFile, ApiResponse> {
+        self.api.attachment(&self.core, &self.settings, &request(target)).await
+    }
+
+    fn id_of(&self, account: &Account, subject: &str) -> i64 {
+        let page = self.core.mail_list(&MailScope::Accounts { ids: vec![account.id] }, FolderView::All, 0, 50).unwrap();
+        let sent = self.core.mail_list(&MailScope::Accounts { ids: vec![account.id] }, FolderView::Sent, 0, 50).unwrap();
+        page.items.iter().chain(&sent.items).find(|row| row.subject == subject).expect("没有这封测试邮件").id
+    }
+}
+
+fn error_of(result: std::result::Result<ApiFile, ApiResponse>) -> (u16, String) {
+    let response = result.expect_err("应当被拒绝");
+    (response.status, response.body["error"]["code"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn 单封邮件带附件清单和下载地址而列表带附件个数() {
+    let f = Attachments::new();
+    let direct = f.id_of(&f.owner, "主题 direct");
+    let one = f.get(&format!("/api/mail?email=owner@example.test&id={direct}&token={KEY}")).await;
+    assert_eq!(one.status, 200, "{}", one.body);
+    let attachments = one.body["mail"]["attachments"].as_array().expect("附件清单");
+    assert_eq!(attachments.len(), 3);
+    assert_eq!(attachments[0]["name"], json!("报告 2026.pdf"));
+    assert_eq!(attachments[0]["fileName"], json!("报告 2026.pdf"));
+    assert_eq!((&attachments[0]["type"], &attachments[0]["size"], &attachments[0]["approxSize"]), (&json!("application/pdf"), &json!(11), &json!(true)));
+    assert_eq!(attachments[0]["url"], json!(format!("/api/attachment?email=owner%40example.test&id={direct}&part=file%2F1")), "相对地址，不带令牌");
+    assert_eq!((&attachments[1]["inline"], &attachments[2]["kind"]), (&json!(true), &json!("link")));
+    assert_eq!(one.body["mail"]["attachmentCount"], json!(2));
+    let list = f.get(&format!("/api/mails?email=owner@example.test&token={KEY}")).await;
+    let counts: Vec<&Value> = list.body["mails"].as_array().unwrap().iter().map(|m| &m["attachmentCount"]).collect();
+    assert_eq!(counts, [&json!(1), &json!(2), &json!(1), &Value::Null], "null 表示还不知道");
+    let latest = f.get(&format!("/api/mails/latest?email={ALIAS}&token={}", mailbox_token(KEY, ALIAS))).await;
+    assert_eq!(latest.body["mail"]["attachments"][0]["url"], json!(format!("/api/attachment?email={}&id={}&part=a2", ALIAS.replace('@', "%40"), f.id_of(&f.owner, "主题 alias-new"))));
+
+    // 升级前收下来、还不知道附件的：打开时联网补一次
+    let unknown = f.id_of(&f.owner, "主题 unknown");
+    let filled = f.get(&format!("/api/mail?email=owner@example.test&id={unknown}&token={KEY}")).await;
+    assert_eq!(filled.body["mail"]["attachments"][0]["name"], json!("补.pdf"), "{}", filled.body);
+    assert!(filled.body["mail"].get("attachmentsError").is_none());
+}
+
+#[tokio::test]
+async fn 下载附件给出内容类型和文件名() {
+    let f = Attachments::new();
+    let direct = f.id_of(&f.owner, "主题 direct");
+    let file = f.file(&format!("/api/attachment?email=owner@example.test&id={direct}&part=file%2F1&token={KEY}")).await.unwrap();
+    assert_eq!(std::fs::read(&file.path).unwrap(), b"PDF-content");
+    assert_eq!((file.len, file.content_type.as_str()), (11, "application/pdf"));
+    assert_eq!(file.content_disposition, "attachment; filename=\"___2026.pdf\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A%202026.pdf");
+    let path = file.path.to_path_buf();
+    drop(file);
+    assert!(!path.exists(), "发完即删");
+    // 别名的令牌取寄给别名的来信
+    let alias_mail = f.id_of(&f.owner, "主题 alias-new");
+    let token = mailbox_token(KEY, ALIAS);
+    let note = f.file(&format!("/api/attachment?email={ALIAS}&id={alias_mail}&part=a2&token={token}")).await.unwrap();
+    assert_eq!(std::fs::read(&note.path).unwrap(), "说明".as_bytes());
+    assert_eq!(note.content_type, "text/plain");
+}
+
+#[tokio::test]
+async fn 下载附件的令牌隔离和参数检查与读邮件一致() {
+    let f = Attachments::new();
+    let direct = f.id_of(&f.owner, "主题 direct");
+    let elsewhere = f.id_of(&f.other, "主题 elsewhere");
+    let sent = f.id_of(&f.owner, "主题 sent-1");
+    let owner_token = mailbox_token(KEY, "owner@example.test");
+    let other_token = mailbox_token(KEY, "other@example.test");
+    let alias_token = mailbox_token(KEY, ALIAS);
+    let at = |email: &str, id: i64, part: &str, token: &str| format!("/api/attachment?email={email}&id={id}&part={part}&token={token}");
+    assert_eq!(error_of(f.file(&at("owner@example.test", elsewhere, "o1", &owner_token)).await), (404, "not_found".into()), "取不到别的邮箱的邮件");
+    assert_eq!(error_of(f.file(&at("owner@example.test", direct, "file%2F1", &other_token)).await), (401, "unauthorized".into()));
+    assert_eq!(error_of(f.file(&at(ALIAS, direct, "file%2F1", &alias_token)).await), (404, "not_found".into()), "别名令牌取不到直接寄给邮箱的");
+    assert_eq!(error_of(f.file(&at(ALIAS, sent, "s1", &alias_token)).await), (404, "not_found".into()), "别名令牌取不到已发送");
+    assert_eq!(error_of(f.file(&at("owner@example.test", direct, "nothing", KEY)).await), (404, "not_found".into()), "清单里没有的编号");
+    assert_eq!(error_of(f.file(&at("owner@example.test", direct, "a%0Ab", KEY)).await).0, 400, "编号里有控制字符");
+    assert_eq!(error_of(f.file(&format!("/api/attachment?email=owner@example.test&id={direct}&token={KEY}")).await).0, 400, "没给编号");
+    assert_eq!(error_of(f.file(&at("owner@example.test", direct, "ref", KEY)).await).0, 400, "云端附件不能下载");
+    let huge = f.id_of(&f.owner, "主题 huge");
+    assert_eq!(error_of(f.file(&at("owner@example.test", huge, "big", KEY)).await), (413, "too_large".into()));
+    let mut scripted = request(&at("owner@example.test", direct, "file%2F1", KEY));
+    scripted.origin = Some("https://example.com".into());
+    assert_eq!(error_of(f.api.attachment(&f.core, &f.settings, &scripted).await).0, 403);
+    let mut post = request(&at("owner@example.test", direct, "file%2F1", KEY));
+    post.method = "POST".into();
+    assert_eq!(error_of(f.api.attachment(&f.core, &f.settings, &post).await).0, 405);
+    let open = LocalApiSettings { auth: LocalApiAuth::None, ..f.settings.clone() };
+    let mut rebound = request(&format!("/api/attachment?email=owner@example.test&id={direct}&part=file%2F1"));
+    rebound.host = Some("evil.example.com".into());
+    assert_eq!(error_of(f.api.attachment(&f.core, &open, &rebound).await).0, 403, "不验证时用域名访问");
+    let local = request(&format!("/api/attachment?email=owner@example.test&id={direct}&part=file%2F1"));
+    assert!(f.api.attachment(&f.core, &open, &local).await.is_ok(), "不验证时用 IP 访问可以");
+}
+
+#[tokio::test]
+async fn 补清单失败后一段时间内直接给上次的原因而不反复联网() {
+    let f = Attachments::new();
+    let unknown = f.id_of(&f.owner, "主题 unknown");
+    f.listing_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let target = format!("/api/mail?email=owner@example.test&id={unknown}&token={KEY}");
+    let first = f.get(&target).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.body["mail"]["attachments"], Value::Null);
+    let reason = first.body["mail"]["attachmentsError"].as_str().expect("说明原因").to_owned();
+    let calls = f.http.calls().len();
+    // 接着再问（包括下载附件的接口）：不再联网，原因照旧
+    let again = f.get(&target).await;
+    assert_eq!(again.body["mail"]["attachmentsError"].as_str(), Some(reason.as_str()));
+    let latest = f.get(&format!("/api/mails/latest?email=owner@example.test&subject=unknown&token={KEY}")).await;
+    assert_eq!(latest.body["mail"]["id"], json!(unknown), "{}", latest.body);
+    assert_eq!(latest.body["mail"]["attachmentsError"].as_str(), Some(reason.as_str()), "轮询最新一封也不反复登录");
+    assert_eq!(error_of(f.file(&format!("/api/attachment?email=owner@example.test&id={unknown}&part=u1&token={KEY}")).await).0, 502);
+    assert_eq!(f.http.calls().len(), calls, "两分钟内不再去登录服务器");
+    // 已知清单的邮件不受影响
+    let direct = f.id_of(&f.owner, "主题 direct");
+    assert!(f.get(&format!("/api/mail?email=owner@example.test&id={direct}&token={KEY}")).await.body["mail"]["attachments"].is_array());
+}
+
+#[tokio::test]
+async fn 下载附件的名额占到应答体发完() {
+    let f = Attachments::new();
+    let direct = f.id_of(&f.owner, "主题 direct");
+    let target = format!("/api/attachment?email=owner@example.test&id={direct}&part=file%2F1&token={KEY}");
+    // 取到了、还没发完的四个文件占着全部名额
+    let mut held = Vec::new();
+    for _ in 0..API_DOWNLOADS {
+        held.push(f.file(&target).await.expect("名额内照常下载"));
+    }
+    assert_eq!(error_of(f.file(&target).await), (429, "too_many_requests".into()), "第五个要等前面的发完");
+    // 发完一个（应答体被丢掉）：名额回来，临时文件也删了
+    let first = held.remove(0);
+    let path = first.path.to_path_buf();
+    drop(first);
+    assert!(!path.exists());
+    assert!(f.file(&target).await.is_ok());
+}
+
+#[test]
+fn 读写临时文件出错时应答里不带本机路径() {
+    let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied (os error 13) at path \"C:\\Users\\someone\\AppData\\Local\\Temp\\.freemail-x1.part\"");
+    let response = attachment_failure(Error::Io(error));
+    assert_eq!((response.status, response.body["error"]["code"].as_str()), (500, Some("internal")));
+    let message = response.body["error"]["message"].as_str().unwrap();
+    assert!(!message.contains(['/', '\\']) && !message.contains(".part") && !message.contains("someone"), "{message}");
+    assert_eq!(attachment_failure(Error::Network("连不上".into())).status, 502);
+    assert_eq!(attachment_failure(Error::Invalid("参数不对".into())).status, 400);
+}
+
+#[test]
+fn 附件应答头的文件名和类型() {
+    assert_eq!(content_disposition("report.pdf"), "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf");
+    assert_eq!(content_disposition("报告.pdf"), "attachment; filename=\"attachment.pdf\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf");
+    assert_eq!(content_disposition("a\"b;c.txt"), "attachment; filename=\"a_b_c.txt\"; filename*=UTF-8''a%22b%3Bc.txt");
+    assert_eq!(content_disposition("附件"), "attachment; filename=\"attachment\"; filename*=UTF-8''%E9%99%84%E4%BB%B6");
+    assert_eq!(content_type("Application/PDF"), "application/pdf");
+    assert_eq!(content_type("text/html"), "text/html");
+    assert_eq!(content_type("bad type/x"), "application/octet-stream");
+    assert_eq!(content_type("text/plain\r\nX: y"), "application/octet-stream");
+    assert_eq!(content_type("nothing"), "application/octet-stream");
+}

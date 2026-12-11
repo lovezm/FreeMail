@@ -62,6 +62,12 @@ export const tauriApi: Api = {
   mailDeleteLocal: (id) => invoke("mail_delete_local", { id }),
   mailPurge: (id) => invoke("mail_purge", { id }),
   mailBody: (id) => invoke("mail_body", { id }),
+  mailAttachments: (id) => invoke("mail_attachments", { id }),
+  attachmentSave: (mailId, part, jobId, confirmLarge = false) => invoke("attachment_save", { mailId, part, jobId, confirmLarge }),
+  attachmentSaveAll: (mailId, jobId, confirmLarge = false) => invoke("attachment_save_all", { mailId, jobId, confirmLarge }),
+  attachmentCancel: (jobId) => invoke("attachment_cancel", { jobId }),
+  attachmentReveal: (revealId) => invoke("attachment_reveal", { revealId }),
+  mailInlineImages: (id, cids) => invoke("mail_inline_images", { id, cids }),
 
   accountList: () => invoke("account_list"),
   accountRemove: (ids) => invoke("account_remove", { ids }),

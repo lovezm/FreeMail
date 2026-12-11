@@ -13,6 +13,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use zeroize::Zeroizing;
 
 use super::forward::TARGET_CONTEXT;
+use super::attachment::attachments_context;
 use super::mail::{SETTINGS_CONTEXT, body_context, content_context, verification_context};
 use super::proxy::PROXY_CONTEXT;
 use super::{MIGRATIONS, Store, migrate, sealed_setting_context, secret_context};
@@ -30,12 +31,12 @@ pub(crate) const MAIL_CACHE_TABLES: [&str; 5] =
 /// 换钥清单最后一次复核时的数据库版本。以后加了升级脚本，测试会失败，提醒先复核
 /// `REKEYED_COLUMNS` 和 `rekey`（新表里有没有新的密文列、摘要列），再改这个数。
 #[cfg(test)]
-const REKEY_REVIEWED_AT: usize = 18;
+const REKEY_REVIEWED_AT: usize = 19;
 
 /// `rekey` 会重新加密或重新计算的列（表, 列）。`settings.value` 里"随机数.密文"写法的那些行另算。
 /// 测试拿它和数据库结构核对，改了 `rekey` 要同步改这里。
 #[cfg(test)]
-const REKEYED_COLUMNS: [(&str, &str); 12] = [
+const REKEYED_COLUMNS: [(&str, &str); 13] = [
     ("secrets", "nonce"),
     ("secrets", "ciphertext"),
     ("receive_settings", "nonce"),
@@ -43,6 +44,7 @@ const REKEYED_COLUMNS: [(&str, &str); 12] = [
     ("received_mail", "body_nonce"),
     ("received_mail", "body_ciphertext"),
     ("received_mail", "verification"),
+    ("received_mail", "attachments"),
     ("proxies", "nonce"),
     ("proxies", "ciphertext"),
     ("forward_rules", "target_nonce"),
@@ -303,7 +305,8 @@ impl Rekeyer<'_> {
         Ok(())
     }
 
-    /// 邮件正文和识别结果，按行号分批。识别结果是从正文算出来的：解不开就置空，恢复后由后台补识别重算。
+    /// 邮件正文、识别结果和附件清单，按行号分批。识别结果是从正文算出来的：解不开就置空，恢复后由后台补识别重算；
+    /// 附件清单解不开时连同个数一起置空，下次打开这封邮件时联网补。
     fn mails(&mut self, tx: &Transaction, ctl: &mut BackupControl) -> Result<()> {
         struct Mail {
             id: i64,
@@ -313,13 +316,14 @@ impl Rekeyer<'_> {
             source: Option<String>,
             body: Sealed,
             verification: Option<String>,
+            attachments: Option<String>,
         }
         let mut after = i64::MIN;
         loop {
             ctl.check()?;
             let batch: Vec<Mail> = tx
                 .prepare_cached(
-                    "SELECT id, account_id, folder, remote_id, source_key, body_nonce, body_ciphertext, verification
+                    "SELECT id, account_id, folder, remote_id, source_key, body_nonce, body_ciphertext, verification, attachments
                      FROM received_mail WHERE id > ?1 ORDER BY id LIMIT ?2",
                 )?
                 .query_map(params![after, MAIL_BATCH], |r| {
@@ -331,6 +335,7 @@ impl Rekeyer<'_> {
                         source: r.get(4)?,
                         body: Sealed { nonce: r.get(5)?, ciphertext: r.get(6)? },
                         verification: r.get(7)?,
+                        attachments: r.get(8)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
@@ -338,7 +343,8 @@ impl Rekeyer<'_> {
             after = last.id;
             let mut update = tx.prepare_cached(
                 "UPDATE received_mail SET body_nonce = ?2, body_ciphertext = ?3, verification = ?4,
-                   verification_kind = CASE WHEN ?5 THEN NULL ELSE verification_kind END WHERE id = ?1",
+                   verification_kind = CASE WHEN ?5 THEN NULL ELSE verification_kind END,
+                   attachments = ?6, attachment_count = CASE WHEN ?7 THEN NULL ELSE attachment_count END WHERE id = ?1",
             )?;
             for mail in &batch {
                 let body_ctx = match &mail.source {
@@ -356,7 +362,17 @@ impl Rekeyer<'_> {
                         }
                     }
                 };
-                update.execute(params![mail.id, body.nonce, body.ciphertext, verification, clear])?;
+                let (attachments, forget) = match mail.attachments.as_deref() {
+                    None => (None, false),
+                    Some(text) => {
+                        let context = attachments_context(mail.account, &mail.folder, &mail.remote);
+                        match Sealed::from_text(text).and_then(|sealed| self.from.open(&context, &sealed).ok()) {
+                            Some(plain) => (Some(self.to.seal(&context, &Zeroizing::new(plain))?.to_text()), false),
+                            None => (None, true),
+                        }
+                    }
+                };
+                update.execute(params![mail.id, body.nonce, body.ciphertext, verification, clear, attachments, forget])?;
             }
             self.advance(batch.len() as u64, ctl);
         }
@@ -389,6 +405,7 @@ impl Rekeyer<'_> {
                     seen: false,
                     code: None,
                     link: None,
+                    attachment_count: None,
                 };
                 Ok((r.get(0)?, r.get(1)?, row, r.get(5)?, r.get(9)?))
             })?
@@ -711,6 +728,7 @@ pub(crate) mod tests {
     pub(crate) const TARGET_PLAIN: &str = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET-hook-key-0001";
     pub(crate) const API_KEY_PLAIN: &str = "SECRET-local-api-key-0001";
     pub(crate) const BODY_PLAIN: &str = "SECRET-body-text 你的验证码是 482913，10 分钟内有效。";
+    pub(crate) const ATTACHMENT_PLAIN: &str = "SECRET-attachment-报告.pdf";
     /// 上面这些明文共有的记号，扫文件字节时找它
     pub(crate) const MARK: &str = "SECRET-";
 
@@ -793,6 +811,21 @@ pub(crate) mod tests {
             html: None,
             complete: true,
             inline_images: vec![],
+            attachments: Some(crate::attachment::Manifest {
+                items: vec![crate::attachment::AttachmentInfo {
+                    part: "2".into(),
+                    name: ATTACHMENT_PLAIN.into(),
+                    mime: "application/pdf".into(),
+                    size: 10,
+                    approx: false,
+                    inline: false,
+                    kind: crate::attachment::AttachmentKind::File,
+                    cid: None,
+                }],
+                count: 1,
+                truncated: false,
+                small: true,
+            }),
         };
         store.save_mail_page(&account, "r1", "fixture-source", &[message]).unwrap();
         let mail = store.last_mail_id().unwrap();
@@ -860,6 +893,10 @@ pub(crate) mod tests {
         assert_eq!(store.forward_target(s.rule).unwrap().unwrap().url, TARGET_PLAIN);
         assert_eq!(store.mail_content(s.mail).unwrap().text, BODY_PLAIN);
         assert_eq!(store.mail_row_for(s.imap, None, s.mail).unwrap().unwrap().code.as_deref(), Some("482913"));
+        match store.attachment_state(s.mail).unwrap() {
+            crate::store::AttachmentState::Known(m) => assert_eq!(m.items[0].name, ATTACHMENT_PLAIN, "附件清单换钥后照样能读"),
+            other => panic!("{other:?}"),
+        }
         drop(store);
 
         let old = file_store(dir.path(), key(1));
@@ -884,6 +921,7 @@ pub(crate) mod tests {
         let stale = key(3).seal(&secret_context(s.imap, SecretKind::Password), b"stale-password").unwrap();
         let stale_proxy = key(3).seal(PROXY_CONTEXT, b"socks5://127.0.0.1:9").unwrap();
         let stale_mark = key(3).seal(&verification_context(s.imap, "INBOX", "uid-1"), br#"{"code":"1","link":null}"#).unwrap();
+        let stale_list = key(3).seal(&attachments_context(s.imap, "INBOX", "uid-1"), br#"{"items":[],"count":0}"#).unwrap();
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute(
@@ -894,6 +932,7 @@ pub(crate) mod tests {
             conn.execute("UPDATE proxies SET nonce = ?2, ciphertext = ?3 WHERE id = ?1", params![s.proxy, stale_proxy.nonce, stale_proxy.ciphertext])
                 .unwrap();
             conn.execute("UPDATE received_mail SET verification = ?2 WHERE id = ?1", params![s.mail, stale_mark.to_text()]).unwrap();
+            conn.execute("UPDATE received_mail SET attachments = ?2 WHERE id = ?1", params![s.mail, stale_list.to_text()]).unwrap();
         }
 
         assert_eq!(rekey_file(&path, &key(1), &key(2)), 2, "凭据和代理各一项");
@@ -911,6 +950,10 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!((kind, mark), (None, None), "识别结果置空，等后台补识别");
+        let (count, list): (Option<i64>, Option<String>) = conn
+            .query_row("SELECT attachment_count, attachments FROM received_mail WHERE id = ?1", [s.mail], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((count, list), (None, None), "附件清单解不开时两列都置空，打开时再补");
         drop(conn);
         // 原样保留的值，用当初那把密钥仍然解得开；其余的已经换成新密钥
         let ancient = file_store(dir.path(), key(3));
@@ -1028,6 +1071,7 @@ pub(crate) mod tests {
                         || column.contains("cipher")
                         || column.contains("secret")
                         || column == "verification"
+                        || column == "attachments"
                         || column.contains("fingerprint");
                     if suspicious {
                         found.insert((table.clone(), column));

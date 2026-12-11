@@ -585,6 +585,7 @@ pub(crate) fn sample_mail(mailbox: &str, now: i64) -> MailRow {
         seen: false,
         code: Some("123456".into()),
         link: None,
+        attachment_count: None,
     }
 }
 
@@ -610,6 +611,7 @@ mod tests {
             seen: true,
             code: Some("482913".into()),
             link: None,
+            attachment_count: None,
         }
     }
 

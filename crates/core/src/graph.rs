@@ -1,4 +1,5 @@
 //! 分页收取指定文件夹，保留服务器返回的 HTML 和可读纯文本；写操作只提交一次。
+pub(crate) mod attachments;
 mod inline;
 use std::{collections::HashSet, time::Duration};
 
@@ -17,11 +18,11 @@ use crate::{
 
 const BASE: &str = "https://graph.microsoft.com/v1.0/";
 const SELECT: &str =
-    "?$top=8&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body";
+    "?$top=8&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body,hasAttachments";
 /// 增量同步的轻量清单：只要标识、已读状态和收到的时间，一页取到接口允许的上限（1000）。
 const LISTING: &str = "?$top=1000&$select=id,isRead,receivedDateTime";
 /// 取单封邮件时要的字段，与全量收取一致。
-const ONE: &str = "$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body";
+const ONE: &str = "$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body,hasAttachments";
 const MAX_RETRIES: usize = 3;
 
 fn graph_url(raw: &str) -> Result<Url> {
@@ -108,6 +109,9 @@ struct Message {
     received_date_time: String,
     is_read: bool,
     body: Option<Body>,
+    /// 有没有附件（微软不算只有内嵌图片的）；接口没给时当作不知道
+    #[serde(default)]
+    has_attachments: Option<bool>,
 }
 #[derive(Deserialize)]
 struct Party {
@@ -189,7 +193,8 @@ async fn convert(
     let received_at = DateTime::parse_from_rfc3339(&msg.received_date_time)
         .map_err(|_| Error::Protocol("Graph 邮件日期格式有误".into()))?
         .timestamp_millis();
-    let inline_images = inline::images(http, token, &msg.id, html.as_deref()).await;
+    let (attachments, inline_images) =
+        attachments::collect(http, token, &msg.id, html.as_deref(), msg.has_attachments).await;
     Ok(FetchedMail {
         folder: label.to_owned(),
         kind,
@@ -203,6 +208,7 @@ async fn convert(
         html,
         complete,
         inline_images,
+        attachments,
     })
 }
 
@@ -1033,7 +1039,7 @@ mod tests {
         );
         assert!(
             calls[2].url.ends_with(
-                "?$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body"
+                "?$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,body,hasAttachments"
             ),
             "{}",
             calls[2].url

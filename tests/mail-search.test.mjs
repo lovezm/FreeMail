@@ -68,9 +68,13 @@ test("没有任何条件时不带查询参数", () => {
 
 test("每一种条件都会生效，今天从零点算起", () => {
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, text: "  code github " }, 1000),
-    { text: "code github", addresses: [], unread: false, since: null, verification: false });
-  assert.deepEqual(toMailQuery({ ...NO_SEARCH, today: true }, 1000), { text: "", addresses: [], unread: false, since: 1000, verification: false });
+    { text: "code github", addresses: [], unread: false, since: null, verification: false, attachments: false });
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, today: true }, 1000), { text: "", addresses: [], unread: false, since: 1000, verification: false, attachments: false });
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, unread: true, verification: true, addresses: ["a@example.test"] }, 1000),
-    { text: "", addresses: ["a@example.test"], unread: true, since: null, verification: true });
+    { text: "", addresses: ["a@example.test"], unread: true, since: null, verification: true, attachments: false });
+  // 只看有附件的：单独开着也算有条件
+  assert.equal(searching({ ...NO_SEARCH, attachments: true }), true);
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, attachments: true }, 1000),
+    { text: "", addresses: [], unread: false, since: null, verification: false, attachments: true });
   assert.equal(ADDRESS_LIMIT, 5000);
 });

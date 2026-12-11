@@ -15,6 +15,7 @@ import { createMockLocalApi } from "./mockLocalApi";
 import { createMockProxy } from "./mockProxy";
 import { createMockForward } from "./mockForward";
 import { createMockBackup } from "./mockBackup";
+import { createMockAttachments } from "./mockAttachments";
 import { aliasLoginHint, createMockAliases } from "./mockAliases";
 import { MAX_LINES, SEPARATOR, parseImportText, tooManyLines, type ParsedImport, type ParsedMicrosoft, type ParsedPassword } from "./importParse";
 import builtins from "../../shared/mail-providers.json";
@@ -113,6 +114,7 @@ const listeners: { [K in keyof ApiEvents]: Set<Handler<K>> } = {
   "mail://open": new Set(),
   "forward://changed": new Set(),
   "backup://progress": new Set(),
+  "attachment://progress": new Set(),
 };
 
 function emit<K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]): void {
@@ -1068,11 +1070,14 @@ const forward = createMockForward(() => accounts, () => groups, () => proxyHosts
 const { hosts: proxyHosts, ...proxyApi } = createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
   (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null), () => forward.proxyIdsInUse());
 
-const { mailRows, ...receiveApi } = createMockReceive(() => accounts, id => {
+const { mailRows, attachmentStore, ...receiveApi } = createMockReceive(() => accounts, id => {
   const account = accounts.find(a => a.id === id);
   if (account?.provider !== "microsoft" || !account.refreshToken) return;
   if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
 }, aliasBook.aliasesOf, emit, (rows) => forward.arrived(rows));
+
+// 附件：清单来自示例邮件，"保存"只记在内存里的虚拟文件夹
+const attachmentApi = createMockAttachments(emit, attachmentStore);
 
 // 备份与恢复：估算按模拟账号数和收下来的邮件数算；生成时记下本地 API 开没开，恢复前等正在进行的收取结束
 const { enabled: localApiEnabled, ...localApi } = createMockLocalApi();
@@ -1087,6 +1092,7 @@ export const mockApi: Api = {
   checkAppUpdate: async () => ({ status: "noRelease", latestVersion: null }),
   openAppReleases: async () => { window.open("https://github.com/lovezm/FreeMail/releases", "_blank", "noopener,noreferrer"); },
   ...receiveApi,
+  ...attachmentApi,
   copySensitive: async (text) => navigator.clipboard.writeText(await text),
   ...localApi,
   ...proxyApi,

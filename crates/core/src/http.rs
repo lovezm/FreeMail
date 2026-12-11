@@ -20,6 +20,19 @@ impl HttpResponse {
     }
 }
 
+/// 流式下载的结果：只有 200 时内容才写进了调用方给的去处。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedResponse {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+    /// 写进去的字节数
+    pub bytes: u64,
+}
+
+/// 流式下载的总时限，覆盖客户端默认的 45 秒；每读一块另有空闲时限。
+const STREAM_TOTAL: Duration = Duration::from_secs(3600);
+const STREAM_IDLE: Duration = Duration::from_secs(60);
+
 /// `post_json` 没拿到完整应答时，请求到没到对方。说明里不带地址。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostError {
@@ -59,6 +72,15 @@ pub trait HttpClient: Send + Sync {
         token: &'a str,
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<HttpResponse>>;
+
+    /// 带访问令牌的流式 GET（下载附件用）：200 时边收边写进 `sink`，不受单页 16 MiB 的上限；
+    /// 别的状态码只读最多 64 KiB 的应答就丢掉。本身不重试。
+    fn get_bearer_stream<'a>(
+        &'a self,
+        url: &'a str,
+        token: &'a str,
+        sink: &'a mut dyn crate::attachment::AttachmentSink,
+    ) -> BoxFuture<'a, Result<StreamedResponse>>;
 
     /// 以 JSON POST 到用户给的地址（转发规则用）。不带令牌，不跟随跳转，本身不重试。
     /// 对方的应答不是 UTF-8 时按有损方式解码，状态码照常交回：别人的服务回什么编码由不得我们，
@@ -176,6 +198,48 @@ impl HttpClient for ReqwestClient {
                     .await,
             )
             .await
+        })
+    }
+
+    fn get_bearer_stream<'a>(
+        &'a self,
+        url: &'a str,
+        token: &'a str,
+        sink: &'a mut dyn crate::attachment::AttachmentSink,
+    ) -> BoxFuture<'a, Result<StreamedResponse>> {
+        Box::pin(async move {
+            // 走当前邮箱的代理作用域；附件可能很大，总时限放宽到一小时，另按每块的空闲时间判断断流
+            let mut response = crate::netroute::http_client(&self.inner)
+                .get(url)
+                .bearer_auth(token)
+                .header("Prefer", r#"IdType="ImmutableId""#)
+                .timeout(STREAM_TOTAL)
+                .send()
+                .await
+                .map_err(describe)?;
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse().ok());
+            let stalled = |_| Error::Network("下载附件时很久没有收到数据，请稍后再试".into());
+            let mut bytes = 0u64;
+            if status == 200 {
+                while let Some(chunk) = tokio::time::timeout(STREAM_IDLE, response.chunk()).await.map_err(stalled)?.map_err(describe)? {
+                    sink.write(&chunk)?;
+                    bytes += chunk.len() as u64;
+                }
+            } else {
+                let mut drained = 0;
+                while drained < 64 * 1024 {
+                    match tokio::time::timeout(STREAM_IDLE, response.chunk()).await {
+                        Ok(Ok(Some(chunk))) => drained += chunk.len(),
+                        _ => break,
+                    }
+                }
+            }
+            Ok(StreamedResponse { status, retry_after, bytes })
         })
     }
 
@@ -316,6 +380,60 @@ mod header_tests {
                 && seen[0].contains("outlook.allow-unsafe-html")
         );
         assert!(seen[1].contains(r#"IdType="ImmutableId""#));
+    }
+
+    /// 下载附件：20 MiB 的应答分块写出，不受单页 16 MiB 的上限，带着不可变标识的偏好。
+    #[tokio::test]
+    async fn 流式下载分块写出且不受单页上限() {
+        const SIZE: usize = 20 * 1024 * 1024;
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let capture = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for status in ["200 OK", "404 Not Found"] {
+                let (mut conn, _) = server.accept().await.unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0; 1024];
+                while !data.windows(4).any(|s| s == b"\r\n\r\n") {
+                    let n = conn.read(&mut buf).await.unwrap();
+                    data.extend_from_slice(&buf[..n]);
+                }
+                heads.push(String::from_utf8(data).unwrap());
+                let body: &[u8] = if status.starts_with("200") { &[] } else { b"{\"error\":\"gone\"}" };
+                let len = if status.starts_with("200") { SIZE } else { body.len() };
+                conn.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                if status.starts_with("200") {
+                    let block = vec![b'z'; 64 * 1024];
+                    for _ in 0..SIZE / block.len() {
+                        conn.write_all(&block).await.unwrap();
+                    }
+                } else {
+                    conn.write_all(body).await.unwrap();
+                }
+            }
+            heads
+        });
+        struct Count(u64, usize);
+        impl crate::attachment::AttachmentSink for Count {
+            fn write(&mut self, bytes: &[u8]) -> Result<()> {
+                assert!(bytes.iter().all(|b| *b == b'z'));
+                self.0 += bytes.len() as u64;
+                self.1 += 1;
+                Ok(())
+            }
+        }
+        let http = ReqwestClient::new().unwrap();
+        let mut sink = Count(0, 0);
+        let got = http.get_bearer_stream(&format!("http://{addr}/value?x=secret"), "fixture", &mut sink).await.unwrap();
+        assert_eq!((got.status, got.bytes, sink.0), (200, SIZE as u64, SIZE as u64));
+        assert!(sink.1 > 1, "分多块写出");
+        let mut untouched = Count(0, 0);
+        let missing = http.get_bearer_stream(&format!("http://{addr}/value"), "fixture", &mut untouched).await.unwrap();
+        assert_eq!((missing.status, missing.bytes, untouched.0), (404, 0, 0), "不是 200 时什么也不写");
+        let heads = capture.await.unwrap();
+        let head = heads[0].to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer fixture"), "{head}");
+        assert!(heads[0].lines().any(|l| l.eq_ignore_ascii_case(r#"prefer: IdType="ImmutableId""#)), "{}", heads[0]);
     }
 
     /// 转发规则的 POST：带 JSON 类型，不带令牌和 Prefer，对方要求跳转时原样交回 3xx，不去连第二次。
@@ -512,6 +630,33 @@ pub(crate) mod fake {
                 json: Some(body.clone()),
             };
             Box::pin(async move { self.handle(call) })
+        }
+
+        /// 应答是 200 时把正文按每块 3 字节写进 `sink`，用来测分块边界。
+        fn get_bearer_stream<'a>(
+            &'a self,
+            url: &'a str,
+            token: &'a str,
+            sink: &'a mut dyn crate::attachment::AttachmentSink,
+        ) -> BoxFuture<'a, Result<StreamedResponse>> {
+            let call = Call {
+                method: "GET",
+                url: url.to_string(),
+                form: HashMap::new(),
+                bearer: Some(token.to_string()),
+                json: None,
+            };
+            Box::pin(async move {
+                let response = self.handle(call)?;
+                let mut bytes = 0u64;
+                if response.status == 200 {
+                    for chunk in response.body.as_bytes().chunks(3) {
+                        sink.write(chunk)?;
+                        bytes += chunk.len() as u64;
+                    }
+                }
+                Ok(StreamedResponse { status: response.status, retry_after: response.retry_after, bytes })
+            })
         }
 
         /// 应答函数报 `Error::Network` 当作没连上，报别的错当作请求发出以后断了。

@@ -1401,6 +1401,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "objc2-app-kit",
  "objc2-foundation",
  "reqwest",

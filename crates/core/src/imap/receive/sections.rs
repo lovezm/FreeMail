@@ -113,7 +113,14 @@ fn parts(s: &S<'_>, path: &mut Vec<u32>, out: &mut Vec<Part>) {
     }
 }
 
-fn has_uid(attrs: &[Attr<'_>], uid: u32) -> bool {
+/// 被选作阅读正文的部件号。附件清单据此跳过正文部件，和这里读哪些部件保持一致。
+pub(super) fn body_paths(s: &S<'_>) -> BTreeSet<Vec<u32>> {
+    let mut found = Vec::new();
+    parts(s, &mut vec![], &mut found);
+    found.into_iter().take(MAX_PARTS).map(|p| p.path).collect()
+}
+
+pub(super) fn has_uid(attrs: &[Attr<'_>], uid: u32) -> bool {
     attrs.iter().any(|a| matches!(a, Attr::Uid(u) if *u == uid))
 }
 
@@ -136,7 +143,9 @@ pub(super) async fn fetch(
                     if let Attr::BodyStructure(s) = a {
                         let mut v = Vec::new();
                         parts(s, &mut vec![], &mut v);
-                        plan = Some((v, super::cid::Directory::new(s)));
+                        let body: BTreeSet<Vec<u32>> = v.iter().take(MAX_PARTS).map(|p| p.path.clone()).collect();
+                        let outline = super::attachment::outline_structure(s, &body);
+                        plan = Some((v, super::cid::Directory::new(s), outline));
                     }
                 }
             }
@@ -144,7 +153,7 @@ pub(super) async fn fetch(
         },
     )
     .await?;
-    let Some((parts, dir)) = plan else {
+    let Some((parts, dir, outline)) = plan else {
         return Ok(false);
     };
     mail.body.clear();
@@ -201,9 +210,16 @@ pub(super) async fn fetch(
             .fetch(session, uid, crate::imap::inline::references(html))
             .await?;
     }
+    let refs = mail
+        .html
+        .as_deref()
+        .map(|html| crate::imap::inline::references_upto(html, crate::attachment::MAX_ITEMS))
+        .unwrap_or_default();
+    mail.attachments = Some(crate::attachment::classify(outline, &refs, false));
     Ok(true)
 }
 
+/// 读一个部件，长度必须正好是 `len`。false 表示服务器没返回这一段。
 pub(super) async fn read_section(
     session: &mut ImapSession,
     uid: u32,
@@ -212,15 +228,32 @@ pub(super) async fn read_section(
     label: &str,
     mut handle: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
-    let section = path
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-    let mut got = false;
+    let got = read_section_at(session, uid, path, 0, len, label, |bytes| {
+        if bytes.len() != len {
+            return Err(Error::Protocol("服务器返回的部件长度不符，请重新收取".into()));
+        }
+        handle(bytes)
+    })
+    .await?;
+    Ok(got.is_some())
+}
+
+/// 读一个部件从 `offset` 起的 `len` 个字节（`BODY.PEEK`，不会标成已读），返回实际拿到的长度；
+/// 最后一段可以比 `len` 短。服务器没返回这一段时是 `None`。
+pub(super) async fn read_section_at(
+    session: &mut ImapSession,
+    uid: u32,
+    path: &[u32],
+    offset: u64,
+    len: usize,
+    label: &str,
+    mut handle: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Option<usize>> {
+    let section = crate::attachment::part_id(path);
+    let mut got = None;
     command(
         session,
-        &format!("UID FETCH {uid} (UID BODY.PEEK[{section}]<0.{len}>)"),
+        &format!("UID FETCH {uid} (UID BODY.PEEK[{section}]<{offset}.{len}>)"),
         label,
         |r| {
             if let Response::Fetch(_, attrs) = r
@@ -229,17 +262,18 @@ pub(super) async fn read_section(
                 for a in attrs {
                     if let Attr::BodySection {
                         section: Some(SectionPath::Part(p, None)),
-                        index: None | Some(0),
+                        index,
                         data: Some(bytes),
                     } = a
                         && p == path
+                        && (index.map(u64::from) == Some(offset) || (offset == 0 && index.is_none()))
                     {
-                        if got || bytes.len() != len {
+                        if got.is_some() || bytes.len() > len {
                             return Err(Error::Protocol(
                                 "服务器返回的部件长度不符，请重新收取".into(),
                             ));
                         }
-                        got = true;
+                        got = Some(bytes.len());
                         handle(bytes)?;
                     }
                 }

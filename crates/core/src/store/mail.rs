@@ -62,7 +62,7 @@ fn parse_kind(kind: &str) -> Result<FolderKind> {
 /// 搜索内容最多这么多个字；批量筛选最多这么多个收件地址。
 const SEARCH_TEXT: usize = 200;
 const SEARCH_ADDRESSES: usize = 5000;
-const MAIL_ROW_COLUMNS: &str = "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients,m.remote_id,m.verification";
+const MAIL_ROW_COLUMNS: &str = "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients,m.remote_id,m.verification,m.attachment_count";
 
 /// 一封还没识别过验证码的旧邮件，连同解开正文要用的东西。
 struct Unscanned {
@@ -103,6 +103,7 @@ fn sealed_row(r: &rusqlite::Row) -> rusqlite::Result<SealedRow> {
             .and_then(|json| serde_json::from_str(&json).ok()),
         code: None,
         link: None,
+        attachment_count: r.get::<_, Option<i64>>(12)?.and_then(|n| u32::try_from(n).ok()),
     };
     Ok(SealedRow { row, remote_id: r.get(10)?, verification: r.get(11)? })
 }
@@ -201,6 +202,10 @@ impl Store {
                 self.seal_verification(account.id, &m.folder, &m.remote_id, &found)
             })
             .collect::<Result<Vec<_>>>()?;
+        let attachments = messages
+            .iter()
+            .map(|m| self.seal_attachments(account.id, &m.folder, &m.remote_id, m.attachments.as_ref()))
+            .collect::<Result<Vec<_>>>()?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         check_owner(&tx, account)?;
@@ -210,8 +215,8 @@ impl Store {
                 "DELETE FROM received_mail WHERE account_id=?1 AND folder=?2 AND remote_id=?3 AND source_key IS NOT ?4"
             )?;
             let mut statement = tx.prepare_cached(
-                "INSERT INTO received_mail(account_id,folder,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,kind,source_key,recipients,verification_kind,verification)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15
+                "INSERT INTO received_mail(account_id,folder,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,kind,source_key,recipients,verification_kind,verification,attachment_count,attachments)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17
                  WHERE NOT EXISTS (SELECT 1 FROM local_mail_deletions
                      WHERE account_id=?1 AND source_key=?12 AND folder=?2 AND remote_id=?3)
                  ON CONFLICT(account_id,folder,remote_id) DO UPDATE SET subject=excluded.subject,
@@ -222,9 +227,12 @@ impl Store {
                  body_nonce=excluded.body_nonce,
                  body_ciphertext=excluded.body_ciphertext,round=excluded.round,kind=excluded.kind,
                  recipients=excluded.recipients,
-                 verification_kind=excluded.verification_kind,verification=excluded.verification")?;
-            for (((m, sealed), recipients), (found, verification)) in
-                messages.iter().zip(encrypted).zip(recipients).zip(verifications)
+                 verification_kind=excluded.verification_kind,verification=excluded.verification,
+                 -- 这一次没取到清单（例如 Graph 列附件失败）时留着已知的。同一身份的邮件内容不会变
+                 attachment_count=coalesce(excluded.attachment_count, received_mail.attachment_count),
+                 attachments=CASE WHEN excluded.attachment_count IS NULL THEN received_mail.attachments ELSE excluded.attachments END")?;
+            for ((((m, sealed), recipients), (found, verification)), (attachment_count, attachments)) in
+                messages.iter().zip(encrypted).zip(recipients).zip(verifications).zip(attachments)
             {
                 replace_identity.execute(params![account.id, m.folder, m.remote_id, source])?;
                 statement.execute(params![
@@ -243,6 +251,8 @@ impl Store {
                     recipients,
                     found,
                     verification,
+                    attachment_count,
+                    attachments,
                 ])?;
             }
         }
@@ -472,7 +482,9 @@ impl Store {
                                        WHERE r.mail_id = m.id AND instr(lower(r.address), term.value) > 0)))
               AND (?9 IS NULL OR lower(a.email) IN (SELECT value FROM json_each(?9))
                      OR m.id IN (SELECT mail_id FROM mail_recipients WHERE address IN (SELECT value FROM json_each(?9))))
-              AND (?10 IS NULL OR m.seen = 0)"
+              AND (?10 IS NULL OR m.seen = 0){}",
+            // 条件只由布尔值决定、是写死的文字，没有注入的可能；直接写进去才用得上"有附件"的部分索引
+            if filter.attachments { " AND m.attachment_count > 0" } else { "" }
         );
         let sealed: Vec<SealedRow>;
         let total: u32;
@@ -1024,6 +1036,7 @@ mod tests {
             html: Some(format!("<b>confidential-html-{uid}</b>")),
             complete: true,
             inline_images: vec![],
+            attachments: None,
         }
     }
     #[test]
@@ -2364,6 +2377,152 @@ mod tests {
                 assert!(!raw.windows(s.len()).any(|v| v == s.as_bytes()), "{s} 明文出现在数据库文件里");
             }
         }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    // ---------- 附件清单 ----------
+
+    fn manifest(names: &[&str], inline: usize) -> crate::attachment::Manifest {
+        use crate::attachment::{AttachmentInfo, AttachmentKind, Manifest};
+        let mut items: Vec<AttachmentInfo> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| AttachmentInfo {
+                part: (i + 2).to_string(),
+                name: (*name).into(),
+                mime: "application/pdf".into(),
+                size: 100,
+                approx: false,
+                inline: false,
+                kind: AttachmentKind::File,
+                cid: None,
+            })
+            .collect();
+        for i in 0..inline {
+            items.push(AttachmentInfo { inline: true, cid: Some(format!("img{i}")), mime: "image/png".into(), name: String::new(), ..items[0].clone() });
+        }
+        Manifest { count: names.len() as u32, items, truncated: false, small: true }
+    }
+
+    fn counts(db: &Store) -> Vec<(String, Option<u32>)> {
+        let mut rows: Vec<(String, Option<u32>)> =
+            db.mail_list(&MailScope::All, FolderView::All, 0, 50).unwrap().items.into_iter().map(|r| (r.subject, r.attachment_count)).collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn 附件清单加密落盘而计数和有附件筛选照常() -> Result<()> {
+        use crate::attachment::Manifest;
+        use crate::store::AttachmentState;
+        let dir = std::env::temp_dir().join(format!("freemail-attach-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let keys = MemoryKeyStore::default();
+        let db = Store::open(&dir.join("test.db"), Cipher::load_or_create(&keys)?)?;
+        let a = add(&db, "a@example.test");
+        let with = |uid: &str, stamp: i64, m: Option<Manifest>| FetchedMail { attachments: m, ..message(FolderKind::Inbox, uid, stamp) };
+        let mut read = with("read", 4, Some(manifest(&["SECRET-attach-已读.pdf"], 0)));
+        read.seen = true;
+        db.save_mail_page(&a, "r", "fixture", &[
+            with("two", 1, Some(manifest(&["SECRET-attach-报告.pdf", "SECRET-attach-数据.xlsx"], 1))),
+            with("none", 2, Some(Manifest::default())),
+            with("unknown", 3, None),
+            // 只有内嵌图片：不算有附件
+            with("inline", 5, Some({
+                let mut only_inline = manifest(&["logo.png"], 0);
+                only_inline.items[0].inline = true;
+                only_inline.count = 0;
+                only_inline
+            })),
+            read,
+        ])?;
+        assert_eq!(
+            counts(&db),
+            [("inline".into(), Some(0)), ("none".into(), Some(0)), ("read".into(), Some(1)), ("two".into(), Some(2)), ("unknown".into(), None)]
+        );
+        let id = |uid: &str| db.conn().query_row("SELECT id FROM received_mail WHERE remote_id=?1", [uid], |r| r.get::<_, i64>(0)).unwrap();
+        match db.attachment_state(id("two"))? {
+            AttachmentState::Known(m) => assert_eq!((m.items.len(), m.count, m.items[0].name.as_str()), (3, 2, "SECRET-attach-报告.pdf")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(db.attachment_state(id("none"))?, AttachmentState::Known(Manifest::default()));
+        assert_eq!(db.attachment_state(id("unknown"))?, AttachmentState::Unknown);
+
+        // "有附件"筛选：只要个数大于 0 的，能和其他条件组合，总数跟着走
+        let search = |filter: MailFilter| -> Vec<String> {
+            db.mail_search(&MailScope::All, FolderView::All, &filter, 0, 10).unwrap().items.into_iter().map(|r| r.subject).collect()
+        };
+        assert_eq!(search(MailFilter { attachments: true, ..Default::default() }), ["read", "two"]);
+        assert_eq!(search(MailFilter { attachments: true, unseen: true, ..Default::default() }), ["two"]);
+        assert_eq!(search(MailFilter { attachments: true, text: Some("rea"), ..Default::default() }), ["read"]);
+        let query = MailQuery { attachments: true, unread: true, ..Default::default() };
+        assert_eq!(db.mail_search(&MailScope::All, FolderView::All, &query.filter(None), 0, 10)?.total, 1);
+
+        // 再次收取时没取到清单：已知的不被冲掉
+        db.save_mail_page(&a, "r2", "fixture", &[with("two", 1, None)])?;
+        assert_eq!(counts(&db)[3], ("two".into(), Some(2)));
+        assert!(matches!(db.attachment_state(id("two"))?, AttachmentState::Known(m) if m.items.len() == 3));
+        // 取到了新的就换成新的
+        db.save_mail_page(&a, "r3", "fixture", &[with("two", 1, Some(manifest(&["SECRET-attach-新.pdf"], 0)))])?;
+        assert_eq!(counts(&db)[3], ("two".into(), Some(1)));
+
+        // 给还不知道的补上；身份对不上或者已经补过的不动
+        let unknown = id("unknown");
+        let loc = db.mail_locator(unknown)?;
+        let other = MailLocator { source_key: Some("different".into()), ..db.mail_locator(unknown)? };
+        assert!(!db.record_attachments(unknown, &other, &manifest(&["x.pdf"], 0))?, "来源变了");
+        assert!(db.record_attachments(unknown, &loc, &manifest(&["SECRET-attach-补.pdf"], 0))?);
+        assert!(!db.record_attachments(unknown, &loc, &manifest(&["y.pdf"], 0))?, "已经补过");
+        assert!(matches!(db.attachment_state(unknown)?, AttachmentState::Known(m) if m.items[0].name == "SECRET-attach-补.pdf"));
+
+        // 清单挪到别的邮件上解不开：当作不知道，两列清空，打开时重新补
+        db.conn().execute(
+            "UPDATE received_mail SET attachments=(SELECT attachments FROM received_mail WHERE remote_id='read') WHERE remote_id='two'",
+            [],
+        )?;
+        assert_eq!(db.attachment_state(id("two"))?, AttachmentState::Unknown);
+        assert_eq!(counts(&db)[3], ("two".into(), None));
+        // 很早版本的缓存没有服务器身份
+        db.conn().execute("UPDATE received_mail SET source_key=NULL WHERE remote_id='none'", [])?;
+        assert_eq!(db.attachment_state(id("none"))?, AttachmentState::Legacy);
+        drop(db);
+
+        for entry in std::fs::read_dir(&dir)? {
+            let raw = std::fs::read(entry?.path())?;
+            assert!(!raw.windows(14).any(|v| v == b"SECRET-attach-"), "文件名明文出现在数据库文件里");
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn 从第十八版升级后旧邮件的附件清单为空且列表与筛选照常() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("freemail-v18-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.db");
+        let keys = MemoryKeyStore::default();
+        {
+            let mut old = Connection::open(&path)?;
+            old.pragma_update(None, "foreign_keys", true)?;
+            crate::store::migrate(&mut old, &crate::store::MIGRATIONS[..18])?;
+            old.execute("INSERT INTO accounts (id,email,provider,auth_kind,state,created_at,updated_at) VALUES(1,'old@example.test','microsoft','oauth2','ok',1,1)", [])?;
+            old.execute(
+                "INSERT INTO received_mail (account_id,folder,kind,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,source_key)
+                 VALUES(1,'inbox','inbox','r1','升级前','a@example.test',5,0,x'00',x'00','r','fixture')",
+                [],
+            )?;
+        }
+        let store = Store::open(&path, Cipher::load_or_create(&keys)?)?;
+        let rows = store.mail_list(&MailScope::All, FolderView::All, 0, 10)?.items;
+        assert_eq!((rows.len(), rows[0].attachment_count), (1, None), "升级前的邮件还不知道附件");
+        assert_eq!(store.attachment_state(rows[0].id)?, crate::store::AttachmentState::Unknown);
+        assert_eq!(store.mail_search(&MailScope::All, FolderView::All, &MailFilter { attachments: true, ..Default::default() }, 0, 10)?.total, 0);
+        // 升级以后收下来的照常带清单
+        let a = store.get_account(1)?;
+        store.save_mail_page(&a, "r2", "fixture", &[FetchedMail { attachments: Some(manifest(&["新.pdf"], 0)), ..message(FolderKind::Inbox, "r2", 6) }])?;
+        assert_eq!(store.mail_search(&MailScope::All, FolderView::All, &MailFilter { attachments: true, ..Default::default() }, 0, 10)?.total, 1);
+        drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

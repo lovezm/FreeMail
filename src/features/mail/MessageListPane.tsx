@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, RefreshCcw, SearchX, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -25,7 +25,7 @@ import { MailSearchBar } from "./MailSearchBar";
 import { toMailQuery } from "./mailSearch";
 import { copyMailCode, RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
-import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent } from "./useMailbox";
+import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent, useStartReceive } from "./useMailbox";
 import { useShortcut } from "@/features/commands/useShortcut";
 import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
 import { isMac } from "@/lib/platform";
@@ -170,6 +170,16 @@ function JobStrip({ job }: { job: ReceiveJob }) {
       {show && <ul className="mt-1 max-h-28 space-y-1 overflow-auto select-text">{job.errors.map((e) => <li key={e.accountId} className="break-words"><bdi>{e.email}</bdi> · {e.message}</li>)}</ul>}
     </div>}
   </div>;
+}
+
+/** 对当前范围做一次全量收取：给升级前的旧邮件补上附件个数。 */
+function RefetchFullButton({ scope, folder }: { scope: MailScope; folder: MailFolder }) {
+  const { t } = useTranslation();
+  const receive = useStartReceive();
+  const job = useJobStatus();
+  return <Button size="sm" disabled={receive.pending || job.isPending || !!job.data?.running}
+    onClick={() => receive.start({ scope, folders: folder === "sent" ? "sent" : "incoming", mode: "full" })}>
+    <RefreshCcw />{t("mail.search.refetchFull")}</Button>;
 }
 
 function MailList({ scope, folder, recipient, query: filter, members, pending }: { scope: MailScope; folder: MailFolder; recipient: string | null; query: MailQuery | null; members: AccountDto[]; pending: boolean }) {
@@ -326,6 +336,11 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   if (query.isError) body = <EmptyState tone="danger" icon={<TriangleAlert />} title={t("mail.listError")} description={errorMessage(query.error)}
     actions={<Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("common.retry")}</Button>} />;
   else if (query.isPending || pending) body = <EmptyState icon={<LoaderCircle className="animate-spin" />} title={t("mail.loading")} />;
+  // 「有附件」筛选为空时，多半是升级前的邮件还不知道有没有附件：增量收取补不上，只有全量收取能补
+  else if (total === 0 && filter?.attachments && members.length) body = <EmptyState icon={<SearchX />} title={t("mail.search.emptyTitle")}
+    description={t("mail.search.attachmentsEmptyHint")}
+    actions={<><Button size="sm" variant="outline" onClick={() => useReader.getState().clearSearch()}>{t("mail.search.clear")}</Button>
+      <RefetchFullButton scope={scope} folder={folder} /></>} />;
   else if (total === 0 && filter && members.length) body = <EmptyState icon={<SearchX />} title={t("mail.search.emptyTitle")}
     description={t(scope.kind === "all" ? "mail.search.emptyHint" : "mail.search.emptyHintScoped")}
     actions={<><Button size="sm" variant="outline" onClick={() => useReader.getState().clearSearch()}>{t("mail.search.clear")}</Button>
@@ -370,7 +385,11 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
         <span className="min-w-0 space-y-0.5"><span className="flex items-baseline justify-between gap-2">
           <span className="truncate text-[12px] text-muted-foreground">{row.sender || t("mail.noSender")}</span>
           <time className="shrink-0 text-[10.5px] text-faint tabular-nums">{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></span>
-          <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
+          <span className="flex min-w-0 items-center gap-1">
+            <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
+            {(row.attachmentCount ?? 0) > 0 && <Paperclip data-mail-attachment role="img" aria-label={t("mail.hasAttachments", { count: row.attachmentCount })}
+              className="size-3 shrink-0 text-muted-foreground" />}
+          </span>
           <span title={row.folder} className="block truncate text-[11px] text-faint">{via && <><span data-mail-alias className="text-primary/80">{via.alias?.note ? t("mail.viaAliasNote", { address: via.address, note: via.alias.note }) : t("mail.viaAlias", { address: via.address })}</span> · </>}{row.email} · {t("mail.folder." + row.kind)}</span>
         </span>
       </button><RowVerification row={row} /></li>;

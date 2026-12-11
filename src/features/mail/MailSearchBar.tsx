@@ -91,7 +91,7 @@ export function MailSearchBar() {
         className="absolute top-1/2 right-1 grid size-5 -translate-y-1/2 place-items-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"><X className="size-3.5" /></button>}
     </div>
     <div role="group" aria-label={t("mail.search.filters")} className="flex flex-wrap items-center gap-1">
-      {(["unread", "today", "verification"] as const).map((kind) => <button key={kind} type="button" aria-pressed={search[kind]}
+      {(["unread", "today", "verification", "attachments"] as const).map((kind) => <button key={kind} type="button" aria-pressed={search[kind]}
         title={t(`mail.search.${kind}Hint`)} onClick={() => setSearch({ [kind]: !search[kind] })} className={CHIP}>{t(`mail.search.${kind}`)}</button>)}
       <button ref={addressButton} type="button" aria-pressed={count > 0} aria-haspopup="dialog" title={t("mail.search.addressesHint")}
         onClick={() => setEditing(search.addresses.join("\n"))} className={CHIP}>{count ? t("mail.search.addressesOn", { count }) : t("mail.search.addresses")}</button>

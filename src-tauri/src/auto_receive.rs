@@ -380,6 +380,7 @@ mod tests {
             seen: false,
             code: code.map(String::from),
             link: None,
+            attachment_count: None,
         }
     }
 

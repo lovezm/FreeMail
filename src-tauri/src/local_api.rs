@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use freemail_core::local_api::{
-    self, ApiRequest, ApiResponse, LocalApi, LocalApiSettings, MailRefresher,
+    self, ApiFile, ApiRequest, ApiResponse, LocalApi, LocalApiSettings, MailRefresher,
 };
 use freemail_core::model::Account;
 use freemail_core::receive::{ReceiveFolders, ReceiveMode};
-use http_body_util::Full;
-use hyper::body::{Bytes, Incoming};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -38,8 +39,18 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// 带 `refresh=1` 的还要先等最多 20 秒的收取，这里留足余量；
 /// 没有它的话，收了大应答却不读的客户端能一直占着名额。
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(100);
+/// 下载附件的连接最多占这么久：附件按需从邮箱服务器取回，再发给调用方。
+const ATTACHMENT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// 取回以后发给调用方的时限按文件大小算：至少这么久……
+const SEND_TIME_MIN: Duration = Duration::from_secs(60);
+/// ……按每秒至少发这么多字节估算。发送期间一直占着下载附件的名额，慢到这个速度以下的客户端不再等它。
+const SEND_RATE_MIN: u64 = 256 * 1024;
+/// 发附件时每次从临时文件读这么多。
+const FILE_CHUNK: usize = 64 * 1024;
 /// 停止监听时，给正在处理的请求留的收尾时间。保存设置要等它，所以不能长。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+type ReplyBody = BoxBody<Bytes, std::io::Error>;
 
 type CommandResult<T> = Result<T, AppError>;
 /// 有邮件因为接口触发的收取而变化时调用，用来通知界面刷新。
@@ -210,9 +221,13 @@ async fn serve(
         let mut stopped = stopped.clone();
         connections.spawn(async move {
             let _slot = slot;
+            // 连接的截止时间：下载附件的请求会把它往后延
+            let (deadline, mut expires) = watch::channel(tokio::time::Instant::now() + CONNECTION_TIMEOUT);
+            let deadline = Arc::new(deadline);
             let service = service_fn(move |request| {
                 let context = context.clone();
-                async move { Ok::<_, Infallible>(answer(&context, request).await) }
+                let deadline = deadline.clone();
+                async move { Ok::<_, Infallible>(answer(&context, request, &deadline).await) }
             });
             // 每个连接只处理一个请求：闲置的长连接会一直占着名额
             let connection = http1::Builder::new()
@@ -221,9 +236,21 @@ async fn serve(
                 .keep_alive(false)
                 .serve_connection(TokioIo::new(stream), service);
             tokio::pin!(connection);
+            let expired = async move {
+                loop {
+                    let at = *expires.borrow_and_update();
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(at) => break,
+                        changed = expires.changed() => if changed.is_err() {
+                            tokio::time::sleep_until(at).await;
+                            break;
+                        },
+                    }
+                }
+            };
             tokio::select! {
                 _ = connection.as_mut() => {}
-                _ = tokio::time::sleep(CONNECTION_TIMEOUT) => {}
+                _ = expired => {}
                 _ = stopped.changed() => {
                     connection.as_mut().graceful_shutdown();
                     let _ = tokio::time::timeout(DRAIN_TIMEOUT, connection).await;
@@ -237,7 +264,11 @@ async fn serve(
     let _ = tokio::time::timeout(DRAIN_TIMEOUT + Duration::from_secs(1), drained).await;
 }
 
-async fn answer(context: &Context, request: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn answer(
+    context: &Context,
+    request: Request<Incoming>,
+    deadline: &watch::Sender<tokio::time::Instant>,
+) -> Response<ReplyBody> {
     let text = |name: header::HeaderName| {
         request.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
     };
@@ -250,12 +281,40 @@ async fn answer(context: &Context, request: Request<Incoming>) -> Response<Full<
         origin: text(header::ORIGIN),
         fetch_site: text(header::HeaderName::from_static("sec-fetch-site")),
     };
-    let ApiResponse { status, body } = context
+    if call.path == "/api/attachment" {
+        // 附件要先从邮箱服务器取回，再发给调用方：这个连接可以多占一会儿
+        let fetch_by = tokio::time::Instant::now() + ATTACHMENT_CONNECTION_TIMEOUT;
+        deadline.send_replace(fetch_by);
+        return match context.api.attachment(&context.state.core, &context.settings, &call).await {
+            Ok(file) => {
+                // 取回了，开始发：发送期间占着下载名额，时限按大小重算，不读应答的客户端占不了太久
+                deadline.send_replace(fetch_by.min(tokio::time::Instant::now() + send_time(file.len)));
+                match file_response(file).await {
+                    Ok(response) => response,
+                    Err(_) => json_response(ApiResponse {
+                        status: 500,
+                        body: serde_json::json!({ "ok": false, "error": { "code": "internal", "message": "读取临时文件失败" } }),
+                    }),
+                }
+            }
+            Err(response) => json_response(response),
+        };
+    }
+    let reply = context
         .api
         .handle(&context.state.core, &context.settings, &call, &context.refresher)
         .await;
+    json_response(reply)
+}
 
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+/// 发 `len` 字节最多给多久：至少 60 秒，按每秒 256 KiB 估算。
+fn send_time(len: u64) -> Duration {
+    SEND_TIME_MIN.max(Duration::from_secs(len / SEND_RATE_MIN))
+}
+
+fn json_response(ApiResponse { status, body }: ApiResponse) -> Response<ReplyBody> {
+    let full = Full::new(Bytes::from(body.to_string())).map_err(|never| match never {}).boxed();
+    let mut response = Response::new(full);
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
@@ -268,6 +327,76 @@ async fn answer(context: &Context, request: Request<Incoming>) -> Response<Full<
         _ => {}
     }
     response
+}
+
+/// 附件的应答体：从临时文件每次读 64 KiB。它拿着临时文件的路径和下载附件的名额，
+/// 应答发完或连接断开时被丢掉，临时文件随之删除，名额随之放开。
+struct FileBody {
+    file: tokio::fs::File,
+    left: u64,
+    buf: Box<[u8]>,
+    _path: tempfile::TempPath,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Body for FileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if this.left == 0 {
+            return Poll::Ready(None);
+        }
+        let want = this.buf.len().min(usize::try_from(this.left).unwrap_or(usize::MAX));
+        let mut read = tokio::io::ReadBuf::new(&mut this.buf[..want]);
+        match tokio::io::AsyncRead::poll_read(Pin::new(&mut this.file), cx, &mut read) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "临时文件比预计的短"))))
+            }
+            Poll::Ready(Ok(())) => {
+                let chunk = Bytes::copy_from_slice(read.filled());
+                this.left -= chunk.len() as u64;
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left)
+    }
+}
+
+/// 把取到的附件发出去：一律按附件下载，不让浏览器当网页打开。
+async fn file_response(file: ApiFile) -> std::io::Result<Response<ReplyBody>> {
+    let handle = tokio::fs::File::open(&file.path).await?;
+    let body = FileBody {
+        file: handle,
+        left: file.len,
+        buf: vec![0; FILE_CHUNK].into_boxed_slice(),
+        _path: file.path,
+        _permit: file.permit,
+    };
+    let mut response = Response::new(body.boxed());
+    let headers = response.headers_mut();
+    let value = |text: &str, fallback: &'static str| HeaderValue::from_str(text).unwrap_or(HeaderValue::from_static(fallback));
+    headers.insert(header::CONTENT_TYPE, value(&file.content_type, "application/octet-stream"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(file.len));
+    headers.insert(header::CONTENT_DISPOSITION, value(&file.content_disposition, "attachment"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    Ok(response)
 }
 
 /// 停止监听，等监听任务退出，状态记为未运行。设置不动。恢复备份前调用。
@@ -619,6 +748,68 @@ mod tests {
         // 端口空出来后再应用一次就能起来
         drop(taken);
         assert!(f.apply(true, port, LocalApiAuth::Token).await.running);
+    }
+
+    #[tokio::test]
+    async fn 附件应答带下载头而应答体丢掉后临时文件删除() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let content = vec![b'q'; FILE_CHUNK * 2 + 17];
+        std::io::Write::write_all(&mut temp, &content).unwrap();
+        let path = temp.into_temp_path();
+        let kept = path.to_path_buf();
+        let slots = Arc::new(Semaphore::new(1));
+        let file = ApiFile {
+            content_type: "application/pdf".into(),
+            content_disposition: local_api::content_disposition("报告.pdf"),
+            len: content.len() as u64,
+            path,
+            permit: slots.clone().try_acquire_owned().unwrap(),
+        };
+        let response = file_response(file).await.unwrap();
+        assert_eq!(slots.available_permits(), 0, "发送期间占着名额");
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(headers[header::CONTENT_LENGTH], content.len().to_string().as_str());
+        assert_eq!(headers[header::CONTENT_DISPOSITION], "attachment; filename=\"attachment.pdf\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CONTENT_SECURITY_POLICY], "sandbox; default-src 'none'");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), content.as_slice());
+        assert!(!kept.exists(), "发完以后临时文件删掉");
+        assert_eq!(slots.available_permits(), 1, "发完以后名额放开");
+
+        // 没发完连接就断了：应答体被丢掉，临时文件同样删掉
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut temp, b"partial").unwrap();
+        let path = temp.into_temp_path();
+        let kept = path.to_path_buf();
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let file = ApiFile { content_type: "bad type".into(), content_disposition: "x\ny".into(), len: 7, path, permit };
+        let response = file_response(file).await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "attachment", "头里不能有换行");
+        drop(response);
+        assert!(!kept.exists());
+        assert_eq!(slots.available_permits(), 1, "连接断开时名额同样放开");
+    }
+
+    #[test]
+    fn 发送附件的时限按大小算() {
+        assert_eq!(send_time(0), SEND_TIME_MIN);
+        assert_eq!(send_time(100 * 1024 * 1024), Duration::from_secs(400));
+        assert!(send_time(local_api::API_ATTACHMENT_LIMIT) < ATTACHMENT_CONNECTION_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn 附件请求经过同样的令牌检查() {
+        let f = Fixture::new();
+        let port = free_port().await;
+        assert!(f.apply(true, port, LocalApiAuth::Token).await.running);
+        let denied = get(port, &format!("/api/attachment?email={EMAIL}&id=1&part=2")).await;
+        assert_eq!(denied.status, 401);
+        assert!(denied.head.contains("content-type: application/json"));
+        let missing = get(port, &format!("/api/attachment?email={EMAIL}&id=1&part=2&token={KEY}")).await;
+        assert_eq!((missing.status, missing.body["error"]["code"].as_str()), (404, Some("not_found")));
     }
 
     #[tokio::test]

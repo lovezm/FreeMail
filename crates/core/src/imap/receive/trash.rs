@@ -253,25 +253,8 @@ async fn resolve_folders(
         if let Response::MailboxData(MailboxDatum::List(info)) = r {
             if let Some(flagged) = is_trash(info) {
                 destinations.insert(info.name.to_string(), flagged);
-            } else {
-                let display_name = if use_rev2 {
-                    info.name.to_string()
-                } else {
-                    utf7::decode(&info.name)
-                };
-                let same_inbox = kind == FolderKind::Inbox
-                    && folder == "INBOX"
-                    && info.name.eq_ignore_ascii_case("INBOX");
-                if let Some((actual_kind, _)) = classify(info)
-                    && actual_kind == kind
-                    && (display_name == folder || same_inbox)
-                {
-                    sources.insert(if kind == FolderKind::Inbox {
-                        "INBOX".to_owned()
-                    } else {
-                        info.name.to_string()
-                    });
-                }
+            } else if let Some(source) = source_of(info, folder, kind, !use_rev2) {
+                sources.insert(source);
             }
         }
         Ok(())

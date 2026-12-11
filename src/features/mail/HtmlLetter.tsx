@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Image as ImageIcon } from "lucide-react";
 import { api, type AppError, type InlineMailImage } from "@/ipc";
 import { toAppError } from "@/lib/errors";
@@ -17,11 +18,23 @@ export default function HtmlLetter({ raw, text, inlineImages, mailId }: { raw: s
 }
 interface LoadRun { failures: Map<number, AppError>; ready: Map<number, string>; prepared: MailDocument; aborted: boolean; done: boolean }
 interface Status { prepared: MailDocument; loaded: number; failed: number; done: boolean; reasons: string[]; dnsFailed: number }
-function fillImages(doc: Document, ready: Map<number, string>) {
-  for (const image of Array.from(doc.querySelectorAll<HTMLImageElement>("img[data-fm-image]"))) {
-    const data = ready.get(Number(image.dataset.fmImage));
+function fillImages(doc: Document, ready: Map<number, string>, attribute = "fmImage") {
+  const selector = attribute === "fmImage" ? "img[data-fm-image]" : "img[data-fm-cid]";
+  for (const image of Array.from(doc.querySelectorAll<HTMLImageElement>(selector))) {
+    const data = ready.get(Number(image.dataset[attribute]));
     if (data && !image.hasAttribute("src")) image.setAttribute("src", data);
   }
+}
+/** 补回来的内嵌图片合计最多这么大（按 data: 地址的长度算）。和后端一致：后端合计最多给 32 MiB 原始字节，
+ * base64 以后大三分之一，再给每张（最多 40 张）的 "data:image/…;base64," 前缀留出余量。 */
+const MAX_INLINE_DATA = Math.ceil((32 * 1024 * 1024) / 3) * 4 + 40 * 64;
+
+/** 内嵌图片提示条的说明：还没去补、补到一半、一张也没补回、只补回一部分。 */
+function missingCidText(inline: { ready: Map<number, string>; loading: boolean; error: string | null } | null, total: number, t: TFunction): string {
+  const left = total - (inline?.ready.size ?? 0);
+  if (!inline || inline.loading) return t("mail.missingCid", { count: left });
+  if (inline.error) return inline.error;
+  return t("mail.missingCidPartial", { count: left });
 }
 
 // iframe 不准脚本、弹窗和表单。仅宿主可读取净化后的 DOM 并在可信用户手势下处理编号；
@@ -34,6 +47,33 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
   const [status, setStatus] = useState<Status | null>(null);
   const { show, menu } = useMailLinkMenu();
   const current = status?.prepared === prepared ? status : null;
+  // 缓存里没有的内嵌图片：点了"加载内嵌图片"以后向后端要，补回来的按 data-fm-cid 序号填上
+  const [inline, setInline] = useState<{ prepared: MailDocument; ready: Map<number, string>; loading: boolean; error: string | null } | null>(null);
+  const inlineNow = inline?.prepared === prepared ? inline : null;
+  // 只补回一部分时可以再试，再试只要还没补上的
+  async function loadInline() {
+    if (!mailId || inlineNow?.loading) return;
+    const ready = new Map(inlineNow?.ready);
+    const wanted = prepared.missingCids.filter((_, index) => !ready.has(index));
+    if (!wanted.length) return;
+    setInline({ prepared, ready, loading: true, error: null });
+    try {
+      const images = await api.mailInlineImages(mailId, wanted);
+      let bytes = [...ready.values()].reduce((sum, data) => sum + data.length, 0);
+      for (const image of images) {
+        const index = prepared.missingCids.indexOf(image.cid);
+        if (index < 0 || ready.has(index) || !isRasterData(image.dataUrl) || bytes + image.dataUrl.length > MAX_INLINE_DATA) continue;
+        bytes += image.dataUrl.length;
+        ready.set(index, image.dataUrl);
+      }
+      setInline({ prepared, ready, loading: false, error: ready.size ? null : t("mail.missingCidNone") });
+      const doc = frame.current?.contentDocument; if (doc) fillImages(doc, ready, "fmCid");
+    } catch (e) {
+      setInline({ prepared, ready, loading: false, error: toAppError(e).message });
+    }
+  }
+  const inlineRef = useRef(inlineNow);
+  inlineRef.current = inlineNow;
   useEffect(() => () => {
     cleanup.current?.(); cleanup.current = null;
     if (run.current) { run.current.aborted = true; run.current = null; }
@@ -42,6 +82,8 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
     cleanup.current?.(); const box = frame.current; const doc = box?.contentDocument;
     if (!box || !doc) return;
     if (run.current?.prepared === prepared) fillImages(doc, run.current.ready);
+    // iframe 重新加载以后把补回来的内嵌图片也填回去
+    if (inlineRef.current?.prepared === prepared) fillImages(doc, inlineRef.current.ready, "fmCid");
     const handle = (event: Event) => {
       const elem = (event.target as Element | null)?.closest?.("a[data-fm-link]") as HTMLElement | null;
       if (!elem) return;
@@ -120,7 +162,13 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
       </>}
       {prepared.moreImages && <span>{t("mail.moreImages")}</span>}
     </div>}
-    {prepared.missingCid && <p className="shrink-0 border-b px-4 py-1 text-[11px] text-muted-foreground">{t("mail.missingCid")}</p>}
+    {prepared.missingCids.length > 0 && (inlineNow?.ready.size ?? 0) < prepared.missingCids.length && <p data-missing-cid
+      className="flex shrink-0 flex-wrap items-center gap-x-2 border-b px-4 py-1 text-[11px] text-muted-foreground">
+      <span role="status">{missingCidText(inlineNow, prepared.missingCids.length, t)}</span>
+      {mailId != null && <button type="button" disabled={inlineNow?.loading}
+        className="rounded px-1 font-medium text-primary underline underline-offset-2 disabled:opacity-50"
+        onClick={() => void loadInline()}>{inlineNow?.loading ? t("mail.missingCidLoading") : t(inlineNow ? "mail.missingCidRetry" : "mail.missingCidLoad")}</button>}
+    </p>}
     <iframe ref={frame} title={t("mail.formattedBody")} sandbox="allow-same-origin" referrerPolicy="no-referrer"
       onLoad={attach} srcDoc={prepared.srcDoc} className="min-h-0 w-full flex-1 border-0 bg-white" />
     {menu}

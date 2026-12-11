@@ -16,7 +16,7 @@ enum RemoteRemoval {
 }
 
 #[derive(Clone)]
-enum ReceiveRoute {
+pub(super) enum ReceiveRoute {
     Imap(ImapEndpoint, ImapAuth, Option<Resource>),
     Graph,
 }
@@ -38,7 +38,7 @@ const SEEN_ACCOUNTS: usize = 8;
 
 impl ReceiveRoute {
     /// UIDVALIDITY 的命名空间只在当前服务器、登录用户、邮箱内成立。
-    fn source(&self, account: &Account) -> String {
+    pub(super) fn source(&self, account: &Account) -> String {
         let identity = match self {
             Self::Imap(ep, auth, _) => {
                 let login = match auth {
@@ -230,7 +230,7 @@ impl Core {
         }
     }
 
-    async fn receive_route(&self, account: &Account) -> Result<ReceiveRoute> {
+    pub(super) async fn receive_route(&self, account: &Account) -> Result<ReceiveRoute> {
         Ok(match account.provider {
             Provider::Imap => {
                 let (server, auth) = self.password_login(account)?;
@@ -868,6 +868,7 @@ mod tests {
             html: None,
             complete: true,
             inline_images: vec![],
+            attachments: None,
         };
         let a = store.get_account(ids[0])?;
         let b = store.get_account(ids[1])?;
@@ -1049,7 +1050,7 @@ mod tests {
         let mail = |uid: &str| FetchedMail {
             folder: "收件箱".into(), kind: FolderKind::Inbox, remote_id: uid.into(),
             subject: uid.into(), sender: String::new(), recipients: vec![], received_at: 1, seen: false,
-            body: uid.into(), html: None, complete: true, inline_images: vec![],
+            body: uid.into(), html: None, complete: true, inline_images: vec![], attachments: None,
         };
         let source = ReceiveRoute::Graph.source(&a);
         store.save_mail_page(&a, "r1", &source, &[mail("local"), mail("purge"), mail("keep")])?;
@@ -1111,7 +1112,7 @@ mod tests {
                 seen: true,
                 body: "test".into(),
                 html: None,
-                complete: true, inline_images: vec![],
+                complete: true, inline_images: vec![], attachments: None,
             }],
         )?;
         let row_id = core

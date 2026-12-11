@@ -83,6 +83,11 @@ impl Other {
         self.session.append("INBOX", None, None, raw).await.expect("投递失败");
     }
 
+    /// 投递一封原样的邮件。
+    async fn deliver_raw(&mut self, raw: &[u8]) {
+        self.session.append("INBOX", None, None, raw).await.expect("投递失败");
+    }
+
     /// 服务器上收件箱的现状：邮件编号 → 是否已读。
     async fn inbox(&mut self) -> BTreeMap<u32, bool> {
         self.session.select("INBOX").await.unwrap();
@@ -589,3 +594,125 @@ async fn 自动收取最近对过账时只找新邮件() {
     assert_eq!(local.mails().len(), 3);
 }
 
+/// 简单的 quoted-printable 编码：可见 ASCII 原样，其余写成 =XX，回车换行保留，每行不超过 72 个字符。
+fn quoted_printable(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut line = 0;
+    let mut i = 0;
+    while i < data.len() {
+        if data[i..].starts_with(b"\r\n") {
+            out.push_str("\r\n");
+            line = 0;
+            i += 2;
+            continue;
+        }
+        let b = data[i];
+        let piece = if (33..=126).contains(&b) && b != b'=' { (b as char).to_string() } else { format!("={b:02X}") };
+        if line + piece.len() > 72 {
+            out.push_str("=\r\n");
+            line = 0;
+        }
+        line += piece.len();
+        out.push_str(&piece);
+        i += 1;
+    }
+    out
+}
+
+fn wrapped_base64(data: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    encoded.as_bytes().chunks(76).map(|line| String::from_utf8_lossy(line).into_owned()).collect::<Vec<_>>().join("\r\n")
+}
+
+fn sha256(data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).to_vec()
+}
+
+#[tokio::test]
+#[ignore = "需要本地 Dovecot 容器"]
+async fn 附件按部件下载后内容一致且不会标成已读() {
+    use base64::Engine;
+    let server = Server::dovecot();
+    let user = fresh_user("attachments");
+    let local = Local::new("attachments", &server, &user).await;
+    let mut other = Other::login(&server, &user).await;
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQSpkAAAHaAR/7nIohAAAAAElFTkSuQmCC")
+        .unwrap();
+    let note = "第一行说明\r\n第二行 = 等号，行尾有空格 \r\n".as_bytes().to_vec();
+    let data: Vec<u8> = (0..40 * 1024u32).map(|i| (i * 31 % 251) as u8).collect();
+    // 小邮件：mixed[alternative[plain, related[html 引用 cid:logo, png]], 说明.txt（quoted-printable，RFC 2047 B 写法的名字）, 数据.bin（base64）]
+    let small = format!(
+        "From: sender@example.invalid\r\nTo: {user}\r\nSubject: =?UTF-8?B?5bim6ZmE5Lu255qE5bCP6YKu5Lu2?=\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n\
+         --a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n正文\r\n\
+         --a\r\nContent-Type: multipart/related; boundary=r\r\n\r\n\
+         --r\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>正文</p><img src=\"cid:logo@example.invalid\">\r\n\
+         --r\r\nContent-Type: image/png\r\nContent-ID: <logo@example.invalid>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--r--\r\n\
+         --a--\r\n\
+         --m\r\nContent-Type: text/plain; charset=utf-8; name=\"=?UTF-8?B?6K+05piOLnR4dA==?=\"\r\nContent-Disposition: attachment; filename=\"=?UTF-8?B?6K+05piOLnR4dA==?=\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{}\r\n\
+         --m\r\nContent-Type: application/octet-stream; name=\"=?UTF-8?B?5pWw5o2uLmJpbg==?=\"\r\nContent-Disposition: attachment; filename*=UTF-8''%E6%95%B0%E6%8D%AE.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--m--\r\n",
+        wrapped_base64(&png),
+        quoted_printable(&note),
+        wrapped_base64(&data),
+    );
+    // 大邮件（约 1.6 MiB）：mixed[plain, 报告.pdf（RFC 2231 gb18030 续行写法的名字）, message/rfc822]
+    let pdf: Vec<u8> = (0..1_200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let inner = "From: a@example.invalid\r\nSubject: =?UTF-8?B?6KKr6L2s5Y+R55qE6YKu5Lu2?=\r\nContent-Type: text/plain\r\n\r\ninner body";
+    let big = format!(
+        "From: sender@example.invalid\r\nTo: {user}\r\nSubject: =?UTF-8?B?5bim6ZmE5Lu255qE5aSn6YKu5Lu2?=\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n见附件\r\n\
+         --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment;\r\n filename*0*=gb18030''%B1%A8;\r\n filename*1*=%B8%E6.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --b\r\nContent-Type: message/rfc822\r\n\r\n{inner}\r\n--b--\r\n",
+        wrapped_base64(&pdf),
+    );
+    assert!(small.len() < 512 * 1024 && big.len() > 1024 * 1024);
+    other.deliver_raw(small.as_bytes()).await;
+    other.deliver_raw(big.as_bytes()).await;
+    local.receive(ReceiveMode::Full).await;
+    let mails = local.mails();
+    let (small_id, big_id) = (mails["带附件的小邮件"].id, mails["带附件的大邮件"].id);
+    assert_eq!((mails["带附件的小邮件"].attachment_count, mails["带附件的大邮件"].attachment_count), (Some(2), Some(2)));
+
+    let listed = |list: &freemail_core::service::AttachmentList| -> Vec<(String, bool)> {
+        list.items.iter().map(|i| (i.file_name.clone(), i.inline)).collect()
+    };
+    let small_list = local.core.mail_attachments(small_id).await.unwrap();
+    assert_eq!(listed(&small_list), [("附件-1.png".to_string(), true), ("说明.txt".into(), false), ("数据.bin".into(), false)]);
+    let big_list = local.core.mail_attachments(big_id).await.unwrap();
+    assert_eq!(listed(&big_list), [("报告.pdf".to_string(), false), ("被转发的邮件.eml".into(), false)]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut quiet = |_: freemail_core::attachment::DownloadProgress| {};
+    let mut control = freemail_core::attachment::DownloadControl { cancel: &cancel, progress: &mut quiet };
+    for id in [small_id, big_id] {
+        let report = local.core.save_attachments_into(id, dir.path(), &mut control).await.unwrap();
+        assert!(report.failed.is_empty() && !report.cancelled, "{:?}", report.failed);
+    }
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    assert_eq!(sha256(&read("说明.txt")), sha256(&note));
+    assert_eq!(sha256(&read("数据.bin")), sha256(&data));
+    assert_eq!(sha256(&read("报告.pdf")), sha256(&pdf));
+    assert_eq!(read("被转发的邮件.eml"), inner.as_bytes(), "转发的邮件按原文存成 .eml");
+    // 内嵌图片也能单独保存，内容和原图一致
+    let logo = dir.path().join("logo.png");
+    local.core.save_attachment(small_id, &small_list.items[0].part, &logo, &mut control).await.unwrap();
+    assert_eq!(std::fs::read(&logo).unwrap(), png);
+
+    // 再存一次：同名文件已在，得到 (1) 版本，原文件不变
+    std::fs::write(dir.path().join("报告.pdf"), "原来的文件").unwrap();
+    let again = local.core.save_attachments_into(big_id, dir.path(), &mut control).await.unwrap();
+    assert_eq!(again.saved.iter().map(|s| s.file_name.as_str()).collect::<Vec<_>>(), ["报告 (1).pdf", "被转发的邮件 (1).eml"]);
+    assert_eq!(std::fs::read_to_string(dir.path().join("报告.pdf")).unwrap(), "原来的文件");
+    assert_eq!(sha256(&read("报告 (1).pdf")), sha256(&pdf));
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+
+    // 只用了只读命令：服务器上两封都还是未读
+    assert!(other.inbox().await.values().all(|seen| !seen), "保存附件不应把邮件标成已读");
+}

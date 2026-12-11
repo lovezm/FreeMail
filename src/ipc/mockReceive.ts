@@ -2,13 +2,77 @@
 import { publicMailUrl } from "@/lib/mailUrl";
 import { recipientMatches } from "@/features/aliases/aliasMatch";
 import type { Api, ApiEvents } from "./api";
-import type { AccountDto, MailAlias, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
+import type { MockAttachmentStore } from "./mockAttachments";
+import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
 
 type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "fresh" | "autoReceive">;
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 
 /** 整域登记的别名在示例邮件里轮流寄给这几个地址 */
 const DOMAIN_LOCALS = ["shop", "bank", "news"];
+/** 示例里的内嵌图片（1×1 的 PNG） */
+const DEMO_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+interface DemoAttachments {
+  items: MailAttachment[];
+  /** 正文里要加的内嵌图片引用 */
+  html: string;
+  /** 正文缓存里带着的内嵌图片 */
+  cached: InlineMailImage[];
+  /** 缓存里没有、要"联网"补的内嵌图片 */
+  missing: Record<string, string>;
+}
+
+/** 来信里第 i 封带不带验证码或验证链接：每六封有一封带验证码，另有少数只带验证链接 */
+function verificationOf(i: number): "code" | "link" | null {
+  return i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
+}
+
+/** 来信里第 i 封是第几封带附件的示例邮件（每五封一封，验证码邮件除外）；不带附件时为 null */
+function demoSlot(i: number): number | null {
+  const carries = (n: number) => n % 5 === 1 && !verificationOf(n);
+  if (!carries(i)) return null;
+  let slot = 0;
+  for (let n = 0; n < i; n++) if (carries(n)) slot++;
+  return slot;
+}
+
+/**
+ * 示例邮件的附件，六种组合轮流：PDF 加表格；230 MB 的压缩包加一张已缓存的内嵌图；可执行文件加转发的邮件；
+ * 两张没缓存的内嵌图加文本；表格加一个云端链接附件；两个超过 100 MB 的视频（全部保存要先确认）。
+ */
+function demoAttachments(slot: number): DemoAttachments {
+  const file = (part: string, name: string, mime: string, size: number, extra: Partial<MailAttachment> = {}): MailAttachment =>
+    ({ part, name, fileName: name, mime, size, approx: false, inline: false, kind: "file", risky: false, ...extra });
+  switch (slot % 6) {
+    case 0:
+      return { items: [file("2", "项目周报.pdf", "application/pdf", 1_258_291), file("3", "数据.xlsx", XLSX, 48_640)], html: "", cached: [], missing: {} };
+    case 1:
+      return {
+        items: [file("2", "设计稿.zip", "application/zip", 230 * 1024 * 1024, { approx: true }), file("3", "", "image/png", 2_310, { inline: true, fileName: "附件-2.png" })],
+        html: `<p><img src="cid:logo@example.invalid" width="40" height="40" alt="示例标志"></p>`, cached: [{ cid: "logo@example.invalid", dataUrl: DEMO_PNG }], missing: {},
+      };
+    case 2:
+      return { items: [file("2", "安装程序.exe", "application/x-msdownload", 3_145_728, { risky: true }), file("3", "会议纪要.eml", "message/rfc822", 18_432, { kind: "message" })], html: "", cached: [], missing: {} };
+    case 3:
+      return {
+        items: [
+          file("2", "", "image/png", 5_120, { inline: true, fileName: "附件-1.png" }), file("3", "说明.txt", "text/plain", 1_024),
+          file("4", "", "image/png", 3_072, { inline: true, fileName: "附件-3.png" }),
+        ],
+        html: `<p><img src="cid:chart@example.invalid" width="60" height="30" alt="示例图表"><img src="cid:flow@example.invalid" width="60" height="30" alt="示例流程图"></p>`,
+        cached: [], missing: { "chart@example.invalid": DEMO_PNG, "flow@example.invalid": DEMO_PNG },
+      };
+    case 4:
+      return { items: [file("2", "预算.xlsx", XLSX, 32_768), file("ref-1", "共享方案", "application/octet-stream", 0, { kind: "link" })], html: "", cached: [], missing: {} };
+    default:
+      return {
+        items: [file("2", "录像-上.mp4", "video/mp4", 150 * 1024 * 1024, { approx: true }), file("3", "录像-下.mp4", "video/mp4", 120 * 1024 * 1024, { approx: true })],
+        html: "", cached: [], missing: {},
+      };
+  }
+}
 
 /**
  * `getAliases` 给出别名簿里归某个账号的别名；示例邮件里每三封有一封寄给其中一个（整个域名轮流寄给 shop@、bank@、news@）。
@@ -16,7 +80,7 @@ const DOMAIN_LOCALS = ["shop", "bank", "news"];
  * 返回值里另有 `mailRows`：模拟收下来的全部邮件，别名簿的自动发现按它现算。
  */
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => MailAlias[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[] } {
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore } {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
@@ -38,6 +102,12 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     owner.fresh = [...freshIds].filter((id) => { const r = rows.get(id); return r && r.accountId === owner.id && !r.seen && r.kind !== "sent"; }).length;
   }
   const bodies = new Map<number, MailContent>();
+  // 附件清单；?oldCache=1 时第一次收下来的还不知道，打开时过一会儿补上（真实程序在这时联网取一次结构）。
+  // 和真实程序一样，增量收取不给旧邮件补附件个数，只有全量收取补
+  const attachments = new Map<number, MailAttachment[]>();
+  const unknownAttachments = new Set<number>();
+  const missingImages = new Map<number, Record<string, string>>();
+  const attachmentCount = (id: number) => (attachments.get(id) ?? []).filter((item) => !item.inline).length;
   const locallyHidden = new Set<number>();
   const serverPurged = new Set<number>();
   const sent: (OutgoingMail & { id: number; stamp: number })[] = [];
@@ -73,6 +143,19 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   }
   return {
     mailRows: () => [...rows.values()],
+    attachmentStore: {
+      items: (id) => {
+        const row = rows.get(id);
+        return row && getAccounts().some((a) => a.id === row.accountId) ? attachments.get(id) ?? [] : undefined;
+      },
+      known: (id) => !unknownAttachments.has(id),
+      fill: (id) => {
+        unknownAttachments.delete(id);
+        const row = rows.get(id);
+        if (row) rows.set(id, { ...row, attachmentCount: attachmentCount(id) });
+      },
+      missingImages: (id) => missingImages.get(id) ?? {},
+    },
     receiveSettings: async () => ({ ...settings }),
     receiveSettingsSave: async (s) => {
       if (!Number.isInteger(s.autoIntervalMinutes) || s.autoIntervalMinutes < 1 || s.autoIntervalMinutes > 1440) throw new Error("自动收取的间隔必须在 1 分钟到 24 小时之间");
@@ -108,7 +191,9 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
         return terms.every((term) => fields.some((field) => field.includes(term)))
           && (!wanted.size || wanted.has(r.email.toLowerCase()) || to.some((x) => wanted.has(x)))
           && (!query?.unread || !r.seen) && (query?.since == null || r.receivedAt >= query.since)
-          && (!query?.verification || !!r.code || !!r.link);
+          && (!query?.verification || !!r.code || !!r.link)
+          // 和后端一样：还不知道附件的旧缓存选不中
+          && (!query?.attachments || (r.attachmentCount ?? 0) > 0);
       };
       const all = [...rows.values()].filter((r) => owners.has(r.accountId) && (folder === "all" ? r.kind !== "sent" : r.kind === folder)
         && (!address || !!r.recipients?.some((to) => recipientMatches(address, to.address))) && matches(r)).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
@@ -190,7 +275,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             if (serverPurged.has(m.id) || locallyHidden.has(m.id)) continue;
             current.messages++;
             if (rows.has(m.id)) continue;
-            rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true, code: null, link: null });
+            rows.set(m.id, { id: m.id, accountId: a.id, email: a.email, folder: "Sent", kind: "sent", sender: a.email, recipients: [{ name: "", address: m.to.trim().toLowerCase(), kind: "to" }], subject: m.subject, receivedAt: m.stamp, seen: true, code: null, link: null, attachmentCount: 0 });
             bodies.set(m.id, { text: m.body, html: null, complete: true, legacy: false });
           }
           const aliases = getAliases(a.id);
@@ -214,11 +299,18 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
               ? [{ name: picked?.kind === "apple" ? "Hide My Email" : "", address: alias, kind: "to" }, self]
               : extra ? [{ name: "", address: extra, kind: "to" }, self]
               : [{ name: "", address: (folders === "sent" ? "friend@example.invalid" : a.email.toLowerCase()), kind: "to" }, ...(i % 9 === 4 ? [{ name: "抄送示例", address: "cc@example.invalid", kind: "cc" as const }] : [])];
-            if (known) { rows.set(id, { ...known, recipients }); continue; }
-            if (counting.has(a.id)) { freshIds.add(id); arrived.push(id); }
-            const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0 } as const;
             // 来信里每六封有一封带验证码（其中一半还带验证链接），另有少数只带验证链接；真实程序里这些是后端收信时认出来的
-            const verification = folders === "sent" ? null : i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
+            const verification = folders === "sent" ? null : verificationOf(i);
+            // 来信里每五封有一封带附件（验证码邮件除外）
+            const slot = folders === "sent" ? null : demoSlot(i);
+            const demo = slot === null ? null : demoAttachments(slot);
+            attachments.set(id, demo?.items ?? []);
+            if (demo) missingImages.set(id, demo.missing);
+            if (stale) unknownAttachments.add(id); else if (mode === "full") unknownAttachments.delete(id);
+            const count = unknownAttachments.has(id) ? null : attachmentCount(id);
+            if (known) { rows.set(id, { ...known, recipients, attachmentCount: count }); continue; }
+            if (counting.has(a.id)) { freshIds.add(id); arrived.push(id); }
+            const base = { id, accountId: a.id, email: a.email, folder: folders === "sent" ? "Sent" : i % 7 ? "INBOX" : "Junk", kind: folders === "sent" ? "sent" : i % 7 ? "inbox" : "junk", recipients, receivedAt: baseDate - i * 3600000 - a.id * 1000, seen: i % 3 === 0, attachmentCount: count } as const;
             if (verification) {
               const code = verification === "code" ? String(100000 + (id * 7919) % 900000) : null;
               const link = verification === "link" || i % 12 === 2 ? `https://example.invalid/verify?t=demo${id}` : null;
@@ -233,8 +325,8 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
             rows.set(id, { ...base, sender: "示例通讯 <news@example.invalid>", subject, code: null, link: null });
             const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
-            const html = i % 4 === 3 ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记"></body></html>`;
-            bodies.set(id, { text, html, complete: true, legacy: false });
+            const html = i % 4 === 3 && !demo?.html ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记">${demo?.html ?? ""}</body></html>`;
+            bodies.set(id, { text, html, complete: true, legacy: false, inlineImages: demo?.cached ?? [] });
             if (folders !== "sent" && i % 3 !== 0) a.unread++;
           }
         }
@@ -243,7 +335,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
           const id = a.id * 1000 + 500 + ++arrivals;
           const code = arrivals % 2 ? String(100000 + (id * 7919) % 900000) : null;
           rows.set(id, { id, accountId: a.id, email: a.email, folder: "INBOX", kind: "inbox", sender: code ? "Example 账号 <no-reply@example.invalid>" : "示例通讯 <news@example.invalid>",
-            recipients: [{ name: "", address: a.email.toLowerCase(), kind: "to" }], subject: code ? "你的登录验证码" : "有人回复了你", receivedAt: Date.now(), seen: false, code, link: null });
+            recipients: [{ name: "", address: a.email.toLowerCase(), kind: "to" }], subject: code ? "你的登录验证码" : "有人回复了你", receivedAt: Date.now(), seen: false, code, link: null, attachmentCount: 0 });
           bodies.set(id, { text: code ? `你的验证码是 ${code}，10 分钟内有效。请勿告诉他人。` : "这是一封自动收取时刚到的示例邮件。", html: null, complete: true, legacy: false });
           a.unread++; current.messages++;
           if (counting.has(a.id)) { freshIds.add(id); arrived.push(id); }
@@ -265,7 +357,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     const row = rows.get(id)!;
     const owner = getAccounts().find((a) => a.id === row.accountId)!;
     if (!row.seen && row.kind !== "sent") owner.unread = Math.max(0, owner.unread - 1);
-    target.add(id); rows.delete(id); bodies.delete(id); freshIds.delete(id); recount(owner);
+    target.add(id); rows.delete(id); bodies.delete(id); attachments.delete(id); freshIds.delete(id); recount(owner);
   }
   function read(id: number): MailContent {
     const body = bodies.get(id);

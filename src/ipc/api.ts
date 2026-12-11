@@ -7,6 +7,10 @@ import type {
   AccountSecrets,
   AccountUpdateResult,
   AliasInput,
+  AttachmentList,
+  AttachmentProgress,
+  AttachmentSaveAllResult,
+  AttachmentSaveResult,
   BackupEstimate,
   BackupInspect,
   BackupProgress,
@@ -27,6 +31,7 @@ import type {
   ImportOptions,
   ImportPreview,
   ImportRunResult,
+  InlineMailImage,
   LocalApiSettings,
   LocalApiState,
   MailContent,
@@ -83,6 +88,8 @@ export interface ApiEvents {
   "forward://changed": null;
   /** 备份、校验或恢复的进度 */
   "backup://progress": BackupProgress;
+  /** 保存附件的进度，按 jobId 分发 */
+  "attachment://progress": AttachmentProgress;
 }
 
 export interface Api {
@@ -153,6 +160,19 @@ export interface Api {
   mailDeleteLocal(id: number): Promise<void>;
   mailPurge(id: number): Promise<void>;
   mailBody(id: number): Promise<string>;
+
+  // ---------- 附件（按需从邮箱服务器取，不进数据库） ----------
+  /** 附件清单；还不知道时联网取一次结构补上 */
+  mailAttachments(id: number): Promise<AttachmentList>;
+  /** 弹系统保存对话框保存一个附件；取消时 saved 为 false。超过 100 MB 要先确认，否则报 confirm_large */
+  attachmentSave(mailId: number, part: string, jobId: string, confirmLarge?: boolean): Promise<AttachmentSaveResult>;
+  /** 选一个文件夹保存全部附件（不含内嵌图片和云端链接），重名加序号、不覆盖 */
+  attachmentSaveAll(mailId: number, jobId: string, confirmLarge?: boolean): Promise<AttachmentSaveAllResult>;
+  attachmentCancel(jobId: string): Promise<void>;
+  /** 在访达（资源管理器）里显示保存下来的文件。只传保存结果的编号 */
+  attachmentReveal(revealId: string): Promise<void>;
+  /** 补上正文缓存里没有的内嵌图片 */
+  mailInlineImages(id: number, cids: string[]): Promise<InlineMailImage[]>;
 
   // ---------- 账号 ----------
   accountList(): Promise<AccountDto[]>;

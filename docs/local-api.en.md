@@ -93,6 +93,7 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `/api/mail?email=&id=` | One specific message, with its body |
 | `/api/code?email=` | The verification code from the newest message that has one |
 | `/api/link?email=` | The verification link from the newest message that has one |
+| `/api/attachment?email=&id=&part=` | Download one attachment of a message; the answer is the file itself. See "Downloading attachments" |
 | `/api/accounts` | The mailbox list. Accepts only the access key itself |
 
 ### Parameters
@@ -105,7 +106,8 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `limit` | List | Messages per page, 1 to 100, default 20 |
 | `offset` | List | How many messages to skip, default 0 |
 | `refresh` | All but "one specific message" | `1` fetches new mail from the mail server before answering; see below |
-| `id` | One specific message; required | The message number, taken from `id` in a list |
+| `id` | One specific message, attachment download; required | The message number, taken from `id` in a list |
+| `part` | Attachment download; required | The attachment number, taken from `part` in a message's `attachments`; using the `url` given there is simpler |
 | `from` | All but "one specific message" | Only messages whose sender contains this text (name or address; ASCII letters are case-insensitive) |
 | `subject` | All but "one specific message" | Only messages whose subject contains this text |
 | `since` | All but "one specific message" | Only messages dated after it; a message dated exactly at it does not count. A millisecond timestamp; seconds are accepted too |
@@ -143,7 +145,8 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=TOKE
       "timestamp": 1796523600000,
       "seen": false,
       "code": "482913",
-      "link": null
+      "link": null,
+      "attachmentCount": 0
     }
   ]
 }
@@ -160,6 +163,7 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=TOKE
 | `seen` | Whether the message is read |
 | `code` | The verification code recognized in this message, or `null`. See "Verification codes and links" |
 | `link` | The verification link recognized in this message, or `null` |
+| `attachmentCount` | The number of attachments, not counting embedded images referenced by the body. `null` means not known yet: mail cached before the upgrade, filled in once it is read through `/api/mail`, opened in FreeMail, or fetched again in full |
 
 ### Latest message and one specific message
 
@@ -167,15 +171,43 @@ curl 'http://127.0.0.1:18765/api/mails?email=user@example.com&limit=2&token=TOKE
 curl 'http://127.0.0.1:18765/api/mails/latest?email=user@example.com&token=TOKEN'
 ```
 
-`mail` in the answer has three fields beyond those of a list entry:
+`mail` in the answer has four fields beyond those of a list entry:
 
 | Field | Meaning |
 | --- | --- |
 | `text` | Plain-text body |
 | `html` | HTML body, or `null` if there is none |
 | `complete` | Whether the body is complete. Only the beginning of a very large message is cached; this is then `false` |
+| `attachments` | The attachment list, described below; an empty array when there are none. For a message whose attachments are not known yet, FreeMail asks the mail server for its structure at this point (waiting up to 20 seconds); if that fails, this is `null` and `attachmentsError` says why. For two minutes after a failure, reading the same message again (or reading old mail of a mailbox whose login just failed) gives the same reason right away without contacting the mail server |
+
+Each entry of `attachments`:
+
+| Field | Meaning |
+| --- | --- |
+| `part` | The attachment number, used for downloading |
+| `name` | The file name written in the message, with control characters and text-direction characters removed; may be empty |
+| `fileName` | The file name used when saving: path separators and characters the system does not allow are removed, and a name is generated from the type when there is none, such as `附件-1.pdf` |
+| `type` | The lowercase type, such as `application/pdf` |
+| `size`, `approxSize` | The size in bytes; when `approxSize` is `true` it is estimated from the encoded length |
+| `inline` | An embedded image referenced by the HTML body |
+| `kind` | `file` for an ordinary file; `message` for a forwarded message, which downloads as .eml; `link` for a Microsoft cloud link attachment, which has only a link and cannot be downloaded |
+| `url` | The download address (a relative path without the token), such as `/api/attachment?email=user%40example.com&id=412&part=2` |
 
 When the mailbox has no messages at all, `/api/mails/latest` still answers 200 with `mail` set to `null`. `/api/mail` answers 404 when the message is not found.
+
+### Downloading attachments
+
+```bash
+curl -o report.pdf 'http://127.0.0.1:18765/api/attachment?email=user@example.com&id=412&part=2&token=TOKEN'
+```
+
+The answer is the file itself. `Content-Type` is the attachment's type, and `Content-Disposition` is always `attachment`, with a fallback name made only of letters, digits, and `._-()`, plus the original name encoded as UTF-8 (`filename*`). `curl -OJ` uses only the fallback name, where non-ASCII characters become underscores, so name the file yourself with `-o`, or take `fileName` from `attachments` first.
+
+- Attachment content is not cached locally. It is fetched from the mail server each time (through that mailbox's own proxy), written to a temporary file in the system temporary folder, and deleted once sent. Only read-only commands are used, so the message is not marked read.
+- Tokens are limited exactly as for `/api/mail`: a per-mailbox token can only download from its own mailbox; when `email` is an alias, plus address, or domain address, only incoming mail sent to it can be downloaded, never sent mail.
+- Embedded images referenced by the body can be downloaded the same way. Cloud link attachments cannot be downloaded and answer 400.
+- One attachment can be at most 100 MiB; larger ones answer 413, so save them in FreeMail instead. At most 4 attachments download at once, counted from the start of fetching until the answer has been sent (or the connection drops); more answer 429. Once fetched, the time allowed for sending it depends on its size: at least 60 seconds, estimated at 256 KiB per second, and never beyond the 15-minute connection limit; a client that reads too slowly is disconnected when that time is up.
+- Errors answer with the same JSON as the other endpoints. When the mail server cannot be reached, login fails, or the attachment is no longer on the server, the answer is 502. When the system temporary folder cannot be written (for example, the disk is full), the answer is 500 and the message does not include the temporary file's path.
 
 ### Fetch first, then answer
 
@@ -320,15 +352,19 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
 | 403 | `forbidden` | The request was made from a web page; or, without authentication, it used a domain name or asked for the mailbox list |
 | 404 | `not_found` | No such mailbox, message, or endpoint. If the address is an alias, register it in the alias book first |
 | 405 | `method_not_allowed` | A method other than GET |
-| 429 | `too_many_requests` | This mailbox already has 4 requests with `wait` pending. Try again when one of them ends |
+| 413 | `too_large` | The attachment to download is larger than 100 MiB |
+| 429 | `too_many_requests` | This mailbox already has 4 requests with `wait` pending, or too many attachments are downloading at once (at most 4). Try again when one of them ends |
 | 500 | `internal` | Reading local data failed |
+| 502 | `upstream` | While downloading an attachment or filling in an attachment list, the mail server could not be reached, login failed, or the attachment is no longer on the server |
 
 ## Security notes
 
 - The API speaks plain HTTP with no encryption. Across a network, others on that network may see the token and the mail. If you need access across networks, wrap it in an encrypted channel of your own, such as an SSH tunnel.
 - A token written in the URL can end up in shell history and logs. Use the `Authorization: Bearer` header if that matters.
 - The service sends no cross-origin response headers and refuses requests made from a web page (those that carry `Origin`, or whose `Sec-Fetch-Site` header names another site). A web page can neither read mail through it nor quietly trigger a fetch. Opening an API address directly in the browser's address bar still works.
-- Each connection serves one request and lasts at most 100 seconds. At most 64 connections are open at once; any beyond that are dropped. A request with `wait` holds its connection for as long as it waits.
+- Each connection serves one request and lasts at most 100 seconds; a connection downloading an attachment lasts at most 15 minutes. At most 64 connections are open at once; any beyond that are dropped. A request with `wait` holds its connection for as long as it waits.
+- Attachment content is fetched from the mail server on demand through that mailbox's proxy, written to the system temporary folder (readable only by the current user), deleted once sent, and never stored in the database. The answer always carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox`, so a browser will not open it as a web page.
+- The attachment list, including file names, is stored encrypted with the local master key like the message body; only the number of attachments is plain text.
 - Codes and links recognized in a message body are stored encrypted with the local master key, the same as the body; they are never written to disk in plain text. Subjects have always been stored in plain text, so a code written in the subject is stored there as part of it.
 - The access key is stored in the database encrypted with the local master key.
 

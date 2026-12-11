@@ -40,7 +40,7 @@ export function ReleaseFooter() {
 
   const result = check.kind === "done" ? check.result : null;
   const message = check.kind === "error" ? check.message
-    : result?.status === "available" ? `发现新版本 v${result.latestVersion}，可手动下载安装。`
+    : result?.status === "available" ? `发现新版本 v${result.latestVersion}，可手动下载安装。安装或打开新版前先退出正在运行的旧版，留在托盘里的要在托盘菜单里选「退出 FreeMail」。`
     : result?.status === "upToDate" ? (result.latestVersion === version.data ? "已是最新版本。" : "没有比当前版本更新的正式发布。")
     : result?.status === "noRelease" ? "尚未找到公开的正式版本。" : null;
 

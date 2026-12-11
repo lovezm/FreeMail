@@ -22,6 +22,8 @@ A listen address of `0.0.0.0` means every network interface of this computer, so
 
 Right-click an account and choose the copy local API address action to get a complete URL for that mailbox's latest message, with its own token included. The copied URL uses `127.0.0.1`; when calling from another device, replace it with this computer's LAN address.
 
+The usage section at the bottom of the settings window lists a few example addresses you can copy directly. When a token is required, it also lists the full mailbox list: until you choose to show the access key, that address carries only a placeholder in its place, while copying it gives the address with the real access key, which can read every mailbox. The hint below it says so too: give it only to scripts you trust, do not open it in a browser (it would stay in the browsing history), and do not send it to anyone.
+
 ## Authentication
 
 The settings hold a single **access key**. It is generated the first time you open the settings, and you can replace it with your own (16 to 128 characters; letters, digits, and `-` `.` `_` `~` only). Two kinds of token derive from it:
@@ -94,7 +96,7 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `/api/code?email=` | The verification code from the newest message that has one |
 | `/api/link?email=` | The verification link from the newest message that has one |
 | `/api/attachment?email=&id=&part=` | Download one attachment of a message; the answer is the file itself. See "Downloading attachments" |
-| `/api/accounts` | The mailbox list. Accepts only the access key itself |
+| `/api/accounts` | The mailbox list, which can be filtered by group and status. Accepts only the access key itself |
 
 ### Parameters
 
@@ -113,6 +115,9 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `since` | All but "one specific message" | Only messages dated after it; a message dated exactly at it does not count. A millisecond timestamp; seconds are accepted too |
 | `has` | List, latest | `code` keeps only messages with a recognized verification code, `link` only those with a verification link |
 | `wait` | Latest, code, link | How many seconds to wait when nothing matches, 0 to 60, where `0` means no waiting; see "Waiting for new mail" |
+| `group` | Mailbox list | Only mailboxes in this group. ASCII letters in the group name are case-insensitive and surrounding spaces are ignored; a group that does not exist gives 404. Write a plus sign in the group name as `%2B`, or it is read as a space |
+| `ungrouped` | Mailbox list | `1` keeps only mailboxes in no group; cannot be combined with `group` |
+| `status` | Mailbox list | Only mailboxes in this state: `new`, `ok`, `auth_required`, or `error`; see "Mailbox list" |
 
 Messages are ordered newest first. Filters can be combined; a message must satisfy all of them.
 
@@ -335,22 +340,59 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
       "aliasDetails": [
         { "address": "*@mydomain.example", "kind": "domain", "note": "catch-all" },
         { "address": "sample-alias9x@icloud.com", "kind": "apple", "note": null }
-      ]
+      ],
+      "group": "Signups",
+      "status": "ok",
+      "note": "main account",
+      "autoReceive": true,
+      "unread": 3
+    },
+    {
+      "email": "backup@example.net",
+      "aliases": [],
+      "aliasDetails": [],
+      "group": null,
+      "status": "auth_required",
+      "note": null,
+      "autoReceive": false,
+      "unread": 0
     }
   ]
 }
 ```
 
-`aliases` lists the alias addresses that belong to the mailbox; `aliasDetails` adds each one's kind (`apple` Apple hidden address, `plus` plus alias, `domain` whole domain, `other` other) and note.
+Mailboxes are listed in the order they were added.
+
+| Field | Meaning |
+| --- | --- |
+| `email` | The mailbox address |
+| `aliases` | The alias addresses that belong to the mailbox |
+| `aliasDetails` | Each alias address with its kind (`apple` Apple hidden address, `plus` plus alias, `domain` whole domain, `other` other) and note |
+| `group` | The name of the mailbox's group; `null` when it is in no group |
+| `status` | The mailbox state, matching the interface: `new` not checked yet, `ok` working, `auth_required` needs to sign in again, `error` failed. While the interface shows the channel being checked, this is still the state from before the check |
+| `note` | The account note, or `null`. Every script holding the access key can read it, so keep passwords and similar secrets out of notes |
+| `autoReceive` | Whether automatic background fetching is on |
+| `unread` | Unread messages in Inbox plus Junk, not counting sent mail. This is not the number in the sidebar, which counts only mail that arrived since the mailbox was last opened |
+
+The list can be filtered by group and status; a mailbox must satisfy every condition given:
+
+```bash
+curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=Signups' -d status=ok -d token=ACCESS_KEY
+```
+
+- `group` matches the group name; ASCII letters are case-insensitive (other scripts are compared as written) and surrounding spaces are ignored. A group that exists but holds no mailbox gives an empty list; a group that does not exist gives 404.
+- To see only mailboxes in no group, use `ungrouped=1`; it cannot be combined with `group` (`ungrouped=0` is the same as leaving it out).
+- An empty value is the same as leaving the parameter out: `group=` does not mean "no group" and still returns every mailbox.
+- `status` must be lowercase; anything else gives 400.
 
 ## Errors
 
 | Status | `error.code` | When |
 | --- | --- | --- |
-| 400 | `bad_request` | A parameter is missing or invalid |
+| 400 | `bad_request` | A parameter is missing or invalid; or the mailbox list was given both `group` and `ungrouped=1` |
 | 401 | `unauthorized` | No token, or the wrong token. Does not reveal whether the mailbox exists |
 | 403 | `forbidden` | The request was made from a web page; or, without authentication, it used a domain name or asked for the mailbox list |
-| 404 | `not_found` | No such mailbox, message, or endpoint. If the address is an alias, register it in the alias book first |
+| 404 | `not_found` | No such mailbox, message, group, or endpoint. If the address is an alias, register it in the alias book first |
 | 405 | `method_not_allowed` | A method other than GET |
 | 413 | `too_large` | The attachment to download is larger than 100 MiB |
 | 429 | `too_many_requests` | This mailbox already has 4 requests with `wait` pending, or too many attachments are downloading at once (at most 4). Try again when one of them ends |
@@ -367,6 +409,7 @@ curl 'http://127.0.0.1:18765/api/accounts?token=ACCESS_KEY'
 - The attachment list, including file names, is stored encrypted with the local master key like the message body; only the number of attachments is plain text.
 - Codes and links recognized in a message body are stored encrypted with the local master key, the same as the body; they are never written to disk in plain text. Subjects have always been stored in plain text, so a code written in the subject is stored there as part of it.
 - The access key is stored in the database encrypted with the local master key.
+- The mailbox list includes account notes, groups, and states, so it is open only to the access key itself: a per-mailbox token gets 401, and without authentication it is not offered (403). A request without a valid token gets 401 before any filter is looked at, so it cannot probe which groups exist.
 
 ## Example: trigger a message, then get the code
 

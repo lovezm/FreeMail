@@ -68,6 +68,8 @@ async p => {
     assert(await f.getByRole("button", { name: "正在检测…" }).isDisabled(), "检测时必须锁定");
     await w.evaluate(() => { window.updateQA.next = "available"; window.updateQA.hold(); });
     await f.getByText(/发现新版本 v3\.10\.0/).waitFor();
+    // 只允许运行一个实例：旧版没退出时打开新版只会叫出旧窗口，所以提示里要写清先退出旧版
+    assert((await f.getByRole("status").innerText()).includes("安装或打开新版前先退出正在运行的旧版，留在托盘里的要在托盘菜单里选「退出 FreeMail」。"), "新版本提示应提醒先退出旧版");
     assert(await w.evaluate(() => window.updateQA.opens === 0 && window.updateQA.checks === 1), "不应自动开网页或重复检测");
     await w.evaluate(() => { window.updateQA.openFails = true; });
     await open.click(); await f.getByRole("alert").waitFor();

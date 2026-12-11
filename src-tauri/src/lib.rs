@@ -21,7 +21,26 @@ use crate::state::{AppState, start_probe_job};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // 只允许运行一个实例：程序已经开着（包括藏在托盘里）时再打开，新进程把原来的窗口叫出来后自己退出。
+    // 必须是第一个插件：插件在 build() 里按添加顺序初始化，早于 setup，所以第二个进程会在打开数据库、
+    // 整理上次没发完的转发、启动本地 API 之前就退出。锁在 cleanup_before_exit 里释放，
+    // 恢复备份后的重启（先清理再拉起新进程）不会被自己挡住。启动参数和工作目录一律不看。
+    // 只在正式构建注册，和下面开发数据单独存放用的是同一个条件：锁名取自 identifier，开发构建也注册的话
+    // 会和已安装的正式版互相挡住；不给开发构建换标识，因为那样会连带改掉数据目录和钥匙串服务名。
+    // 用运行期判断而不是 cfg 属性，调试构建的 check、clippy 也会编译这段。
+    // 平台条件必须和 Cargo.toml 里这个插件的依赖条件一字不差：插件只实现了这三个平台，
+    // 而 tauri 的 desktop 别名在 FreeBSD 这类平台上也成立，写 desktop 会在那里找不到依赖、编译失败。
+    // 其余平台只是没有单实例保护，照样能编译
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    let builder = if cfg!(debug_assertions) {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            auto_receive::show_main_window(app)
+        }))
+    };
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())

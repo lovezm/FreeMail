@@ -63,11 +63,21 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
   const base = form ? localApiBase({ host: form.host.trim() || "127.0.0.1", port: Number.isInteger(port) ? port : 0 }) : "";
   const sample = email.includes("@") ? email : "user@example.com";
   const shownToken = needsToken ? (token || t("localApi.tokenPlaceholder")) : null;
-  const examples = [
-    { label: t("localApi.exampleLatest"), url: localApiUrl(base, "/api/mails/latest", sample, shownToken) },
-    { label: t("localApi.exampleRefresh"), url: localApiUrl(base, "/api/mails/latest", sample, shownToken, "&refresh=1") },
-    { label: t("localApi.exampleList"), url: localApiUrl(base, "/api/mails", sample, shownToken, "&limit=20") },
+  // copied 是点复制时真正复制的地址，不写就是显示的那个
+  const ready = !needsToken || !!token;
+  const examples: { label: string; url: string; copied?: string; ready: boolean; hint?: string }[] = [
+    { label: t("localApi.exampleLatest"), url: localApiUrl(base, "/api/mails/latest", sample, shownToken), ready },
+    { label: t("localApi.exampleRefresh"), url: localApiUrl(base, "/api/mails/latest", sample, shownToken, "&refresh=1"), ready },
+    { label: t("localApi.exampleList"), url: localApiUrl(base, "/api/mails", sample, shownToken, "&limit=20"), ready },
   ];
+  // 邮箱清单只认访问密钥本身，不验证时不开放，就不列。访问密钥没点「显示」时，地址里也只写个占位
+  if (needsToken) examples.push({
+    label: t("localApi.exampleAccounts"),
+    url: `${base}/api/accounts?token=${showKey && key ? key : t("localApi.keyPlaceholder")}`,
+    copied: `${base}/api/accounts?token=${key}`,
+    ready: keyOk,
+    hint: t("localApi.exampleAccountsHint"),
+  });
 
   async function copy(text: string) {
     try { await api.copySensitive(text); toast.success(t("localApi.copied")); }
@@ -179,8 +189,9 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
               <span className="text-xs text-muted-foreground">{example.label}</span>
               <div className="flex items-center gap-1.5">
                 <code data-local-api-example className="min-w-0 flex-1 break-all rounded-md border bg-muted/30 px-2 py-1.5 font-mono text-[11px] select-text">{example.url}</code>
-                <Button type="button" variant="outline" size="icon-sm" disabled={needsToken && !token} aria-label={t("localApi.copyUrl", { name: example.label })} title={t("localApi.copyUrl", { name: example.label })} onClick={() => void copy(example.url)}><Copy /></Button>
+                <Button type="button" variant="outline" size="icon-sm" disabled={!example.ready} aria-label={t("localApi.copyUrl", { name: example.label })} title={t("localApi.copyUrl", { name: example.label })} onClick={() => void copy(example.copied ?? example.url)}><Copy /></Button>
               </div>
+              {example.hint && <p className="text-xs leading-relaxed text-muted-foreground">{example.hint}</p>}
             </li>)}</ul>
             <p className="text-xs leading-relaxed text-muted-foreground">{t(dirty ? "localApi.usageDirty" : "localApi.usageHint")}</p>
           </section>

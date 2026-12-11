@@ -28,7 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::alias::Via;
-use crate::model::{Account, now_ms};
+use crate::model::{Account, AccountState, now_ms};
 use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted};
 use crate::secrets::{hex, unhex};
 use crate::service::watch::{WAIT_LOOKBACK_MS, WAIT_POLL, WAIT_TICK};
@@ -540,6 +540,60 @@ fn mailbox_of(core: &Core, settings: &LocalApiSettings, gate: &Gate) -> std::res
     Ok((mailbox, email))
 }
 
+/// `/api/accounts`：邮箱清单，可按分组和状态筛选。调用前已经核对过访问密钥本身。
+///
+/// 先查参数的写法（400），再查分组在不在（404）；报错都不回显请求里的值。
+/// 不输出代理、登录名、最近一次出错的原文这类内容。
+fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, Reply> {
+    let status = match query.get("status") {
+        None => None,
+        Some(text) => {
+            Some(AccountState::parse(text).map_err(|_| bad("status 只能是 new、ok、auth_required 或 error"))?)
+        }
+    };
+    let ungrouped = query.flag("ungrouped")?;
+    let groups = core.list_groups()?;
+    // 分组条件：None 不限，Some(None) 只要未分组的，Some(Some(编号)) 只要这个分组。
+    // 分组名在库里是 COLLATE NOCASE UNIQUE（只折叠英文字母），这里用同样的比对，保证最多对上一个
+    let wanted: Option<Option<i64>> = match (query.get("group"), ungrouped) {
+        (Some(_), true) => return Ok(bad("group 和 ungrouped=1 不能同时用")),
+        (Some(name), false) => match groups.iter().find(|g| g.name.trim().eq_ignore_ascii_case(name)) {
+            Some(group) => Some(Some(group.id)),
+            None => return Ok(fail(404, "not_found", "FreeMail 里没有这个分组")),
+        },
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    let names: HashMap<i64, &str> = groups.iter().map(|g| (g.id, g.name.as_str())).collect();
+    let unread = core.mail_unread_counts()?;
+    let aliases = core.alias_list()?;
+    let accounts: Vec<Value> = core
+        .list_accounts()?
+        .iter()
+        .filter(|account| wanted.is_none_or(|group| account.group_id == group))
+        .filter(|account| status.is_none_or(|state| account.state == state))
+        .map(|account| {
+            let owned: Vec<_> = aliases.iter().filter(|a| a.account_id == account.id).collect();
+            json!({
+                "email": account.email,
+                "aliases": owned.iter().map(|a| a.address.as_str()).collect::<Vec<_>>(),
+                "aliasDetails": owned
+                    .iter()
+                    .map(|a| json!({ "address": a.address, "kind": a.kind, "note": a.note }))
+                    .collect::<Vec<_>>(),
+                // 未分组是 null
+                "group": account.group_id.and_then(|id| names.get(&id).copied()),
+                "status": account.state.as_str(),
+                "note": account.note,
+                "autoReceive": account.auto_receive,
+                // 收件箱加垃圾箱里没读的，不含已发送
+                "unread": unread.get(&account.id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    Ok(done(json!({ "accounts": accounts })))
+}
+
 impl LocalApi {
     /// 处理一个请求。任何情况下都给出应答，不会把内部错误原样抛给调用方。
     pub async fn handle(
@@ -577,26 +631,11 @@ impl LocalApi {
                 if open {
                     return Ok(fail(403, "forbidden", "不验证令牌时不提供邮箱清单；需要清单请改用令牌验证"));
                 }
+                // 先验令牌再看参数：没有令牌的人探不出本机有哪些分组
                 if check_token(&settings.key, token, None) != Some(Access::All) {
                     return Ok(denied());
                 }
-                let aliases = core.alias_list()?;
-                let accounts: Vec<Value> = core
-                    .list_accounts()?
-                    .iter()
-                    .map(|account| {
-                        let owned: Vec<_> = aliases.iter().filter(|a| a.account_id == account.id).collect();
-                        json!({
-                            "email": account.email,
-                            "aliases": owned.iter().map(|a| a.address.as_str()).collect::<Vec<_>>(),
-                            "aliasDetails": owned
-                                .iter()
-                                .map(|a| json!({ "address": a.address, "kind": a.kind, "note": a.note }))
-                                .collect::<Vec<_>>(),
-                        })
-                    })
-                    .collect();
-                Ok(done(json!({ "accounts": accounts })))
+                account_list(core, query)
             }
             path @ ("/api/mails" | "/api/mails/latest" | "/api/mail" | "/api/code" | "/api/link") => {
                 let (mailbox, email) = mailbox_of(core, settings, &gate)?;

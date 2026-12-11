@@ -601,13 +601,164 @@ async fn 健康检查不需要令牌而邮箱清单只认访问密钥() {
     assert_eq!(
         accounts.body["accounts"],
         json!([
-            { "email": "owner@example.test", "aliases": [ALIAS], "aliasDetails": [{ "address": ALIAS, "kind": "apple", "note": null }] },
-            { "email": "other@example.test", "aliases": [], "aliasDetails": [] },
+            {
+                "email": "owner@example.test", "aliases": [ALIAS], "aliasDetails": [{ "address": ALIAS, "kind": "apple", "note": null }],
+                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 3,
+            },
+            {
+                "email": "other@example.test", "aliases": [], "aliasDetails": [],
+                "group": null, "status": "ok", "note": null, "autoReceive": false, "unread": 1,
+            },
         ])
     );
     assert_eq!(f.get("/api/accounts").await.status, 401);
     let own = mailbox_token(KEY, "owner@example.test");
     assert_eq!(f.get(&format!("/api/accounts?email=owner@example.test&token={own}")).await.status, 401);
+}
+
+/// 邮箱清单测试用的数据：owner 在「Signup」分组、有备注、开着自动收取；other 要重新授权；
+/// 再加一个刚导入、还没检测的 third。另建一个没有邮箱的分组「备用」。
+fn with_groups() -> (Fixture, Account) {
+    let f = Fixture::new();
+    let signup = f.core.create_group("Signup").unwrap();
+    f.core.create_group("备用").unwrap();
+    f.core.set_accounts_group(&[f.owner.id], Some(signup.id)).unwrap();
+    f.core.set_accounts_note(&[f.owner.id], Some("主力号")).unwrap();
+    f.core.set_accounts_auto_receive(&[f.owner.id], true).unwrap();
+    f.store
+        .set_probe_result(f.other.id, Some(Channel::Graph), AccountState::AuthRequired, Some("服务器原话 SECRET-ERROR"))
+        .unwrap();
+    let id = f
+        .store
+        .insert_account(&NewAccount::microsoft("third@example.test", None), &[(SecretKind::RefreshToken, "refresh")])
+        .unwrap();
+    let third = f.store.get_account(id).unwrap();
+    (f, third)
+}
+
+fn emails(response: &ApiResponse) -> Vec<&str> {
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    response.body["accounts"].as_array().expect("应答里应有邮箱清单").iter().map(|a| a["email"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn 邮箱清单带分组状态备注自动收取和未读数() {
+    let (f, _) = with_groups();
+    // owner 再收一封垃圾邮件、发出一封，读掉一封：未读数算收件箱加垃圾箱，不算已发送和读过的
+    f.deliver(
+        &f.owner,
+        &[
+            mail_in(FolderKind::Junk, "junk-1", 1_767_226_100_000, &["owner@example.test"]),
+            mail_in(FolderKind::Sent, "sent-1", 1_767_226_200_000, &["someone@example.test"]),
+        ],
+    );
+    f.core.mark_mail_seen(&[f.id_of(&f.owner, "主题 direct")], true).unwrap();
+
+    let response = f.get(&format!("/api/accounts?token={KEY}")).await;
+    assert_eq!(emails(&response), ["owner@example.test", "other@example.test", "third@example.test"]);
+    let list = response.body["accounts"].as_array().unwrap();
+    let pick = |item: &Value| {
+        (item["group"].clone(), item["status"].clone(), item["note"].clone(), item["autoReceive"].clone(), item["unread"].clone())
+    };
+    assert_eq!(pick(&list[0]), (json!("Signup"), json!("ok"), json!("主力号"), json!(true), json!(3)));
+    assert_eq!(pick(&list[1]), (Value::Null, json!("auth_required"), Value::Null, json!(false), json!(1)));
+    assert_eq!(pick(&list[2]), (Value::Null, json!("new"), Value::Null, json!(false), json!(0)));
+    assert_eq!(list[0]["aliases"], json!([ALIAS]));
+    assert_eq!(list[2]["aliases"], json!([]));
+    // 出错原文、凭据、代理、登录名这类内容不出现在清单里
+    let text = response.body.to_string();
+    assert!(!text.contains("SECRET-ERROR") && !text.contains("refresh"), "{text}");
+    for item in list {
+        for field in ["lastError", "proxy", "loginName", "clientId", "displayName", "channel"] {
+            assert!(item.get(field).is_none(), "清单里不应有 {field}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn 邮箱清单按分组和状态筛选() {
+    let (f, third) = with_groups();
+    let list = |query: &str| {
+        let target = format!("/api/accounts?{query}&token={KEY}");
+        let fixture = &f;
+        async move { fixture.get(&target).await }
+    };
+    let (owner, other, third_email) = ("owner@example.test", "other@example.test", "third@example.test");
+    // 分组名不分英文大小写，首尾空白不算（没转义的加号解码成空格）
+    for query in ["group=Signup", "group=signup", "group=+SIGNUP+", "group=%20signup%20"] {
+        assert_eq!(emails(&list(query).await), [owner], "{query}");
+    }
+    // 分组在、只是没有邮箱：空清单，不是 404
+    assert!(emails(&list("group=%E5%A4%87%E7%94%A8").await).is_empty());
+    assert_eq!(emails(&list("ungrouped=1").await), [other, third_email]);
+    assert_eq!(emails(&list("ungrouped=true&status=new").await), [third_email]);
+    assert_eq!(emails(&list("status=ok").await), [owner]);
+    assert_eq!(emails(&list("status=auth_required").await), [other]);
+    assert!(emails(&list("status=error").await).is_empty());
+    // 几个条件要同时满足；ungrouped=0 等于没写
+    assert!(emails(&list("group=Signup&status=error").await).is_empty());
+    assert_eq!(emails(&list("group=Signup&ungrouped=0").await), [owner]);
+    assert_eq!(emails(&list("ungrouped=0").await), [owner, other, third_email]);
+    // 空值等于没写，不认识的参数忽略，同名参数只认第一个
+    for query in ["group=&status=", "group=%20&ungrouped=", "foo=bar"] {
+        assert_eq!(emails(&list(query).await), [owner, other, third_email], "{query}");
+    }
+    assert_eq!(emails(&list("status=new&status=ok").await), [third_email]);
+
+    // 只差非英文字母大小写的两个分组是两个分组，按名字只对上它自己
+    let upper = f.core.create_group("Équipe").unwrap();
+    f.core.create_group("équipe").unwrap();
+    f.core.set_accounts_group(&[third.id], Some(upper.id)).unwrap();
+    assert_eq!(emails(&list("group=%C3%89QUIPE").await), [third_email]);
+    assert!(emails(&list("group=%C3%A9quipe").await).is_empty());
+    let all = f.get(&format!("/api/accounts?token={KEY}")).await;
+    assert_eq!(all.body["accounts"][2]["group"], json!("Équipe"));
+    assert_eq!(emails(&list("ungrouped=1").await), [other]);
+}
+
+#[tokio::test]
+async fn 邮箱清单参数不对时说明哪里不对且先验令牌() {
+    let (mut f, _) = with_groups();
+    let call = |query: &str, token: &str| {
+        let target = format!("/api/accounts?{query}{token}");
+        let fixture = &f;
+        async move { fixture.get(&target).await }
+    };
+    let key = format!("&token={KEY}");
+    for query in ["group=Signup&ungrouped=1", "group=Signup&ungrouped=true", "status=OK", "status=probing", "status=SECRET-VALUE", "ungrouped=maybe"] {
+        let response = call(query, &key).await;
+        assert_eq!((response.status, error_code(&response)), (400, "bad_request"), "{query}");
+        // 报错不回显请求里的值
+        assert!(!response.body.to_string().contains("SECRET-VALUE"), "{query}");
+    }
+    let missing = call("group=nobody", &key).await;
+    assert_eq!((missing.status, error_code(&missing)), (404, "not_found"));
+    assert!(missing.body["error"]["message"].as_str().unwrap().contains("分组"));
+    assert!(!missing.body.to_string().contains("nobody"));
+    // 写法不对优先于分组不存在
+    for query in ["group=nobody&status=bogus", "group=nobody&ungrouped=maybe", "group=nobody&ungrouped=1"] {
+        assert_eq!(call(query, &key).await.status, 400, "{query}");
+    }
+
+    // 没有令牌：一律 401，分组在不在的应答完全一样
+    let absent = call("group=nobody", "").await;
+    assert_eq!((absent.status, error_code(&absent)), (401, "unauthorized"));
+    assert_eq!(call("group=Signup", "").await, absent);
+    assert_eq!(call("status=bogus", "").await, absent);
+    assert_eq!(call("group=Signup", "&token=wrong-key-0000000000").await, absent);
+    // 单独令牌也不行
+    let own = mailbox_token(KEY, "owner@example.test");
+    assert_eq!(call("email=owner@example.test&group=Signup", &format!("&token={own}")).await, absent);
+    // 请求头里的访问密钥照样能用
+    let mut header = request("/api/accounts?group=signup");
+    header.authorization = Some(format!("Bearer {KEY}"));
+    assert_eq!(emails(&f.call(header).await), ["owner@example.test"]);
+
+    // 不验证模式不提供清单，带着访问密钥和筛选条件也不行
+    f.settings.auth = LocalApiAuth::None;
+    let open = f.get(&format!("/api/accounts?group=Signup&token={KEY}")).await;
+    assert_eq!((open.status, error_code(&open)), (403, "forbidden"));
+    assert_eq!(f.get("/api/accounts?group=nobody").await.status, 403);
 }
 
 #[tokio::test]

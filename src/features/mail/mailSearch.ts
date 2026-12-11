@@ -1,29 +1,51 @@
 // 邮件列表的搜索与筛选条件。条件只留在内存里，不落盘。
+// 纯函数，Node 测试直接引用（tests/mail-search.test.mjs），所以除了同样是纯函数的 mailTime.ts 只用类型导入。
 import type { MailQuery } from "@/ipc/types";
+import { dayStart } from "../../lib/mailTime.ts";
+
+/** 按收到的时间筛选：最近 15 分钟、最近 1 小时、今天、最近 7 天（含今天）、最近 30 天（含今天） */
+export type MailPeriod = "15m" | "1h" | "today" | "7d" | "30d";
+export const PERIODS: readonly MailPeriod[] = ["15m", "1h", "today", "7d", "30d"];
 
 export interface MailSearch {
   /** 搜索框里已经生效的文字 */
   text: string;
   unread: boolean;
-  today: boolean;
+  /** 只看这段时间里收到的；不按时间筛选时是 null */
+  period: MailPeriod | null;
   verification: boolean;
   /** 只看有附件的 */
   attachments: boolean;
   /** 批量筛选的收件地址，小写、不重复 */
   addresses: string[];
 }
-export const NO_SEARCH: MailSearch = { text: "", unread: false, today: false, verification: false, attachments: false, addresses: [] };
+export const NO_SEARCH: MailSearch = { text: "", unread: false, period: null, verification: false, attachments: false, addresses: [] };
 /** 一次最多按这么多个收件地址筛选，和后端的上限一致 */
 export const ADDRESS_LIMIT = 5000;
 
 export function searching(search: MailSearch): boolean {
-  return !!search.text.trim() || search.unread || search.today || search.verification || search.attachments || search.addresses.length > 0;
+  return !!search.text.trim() || search.unread || search.period !== null || search.verification || search.attachments || search.addresses.length > 0;
 }
 
-/** 换成列表命令的参数；没有任何条件时是 null。`midnight` 是今天零点的毫秒时间戳。 */
-export function toMailQuery(search: MailSearch, midnight: number): MailQuery | null {
+/**
+ * 时段的起点（毫秒时间戳）。15m、1h 按整分钟取整再往前推，所以起点每分钟才变一次；
+ * today 用本地零点；7d、30d 用本地零点再往前推 6 天、29 天，所以后三种只在零点变。不按时间筛选时是 null
+ */
+export function sinceFor(period: MailPeriod | null, now: number): number | null {
+  if (period === null) return null;
+  if (period === "15m" || period === "1h") return Math.floor(now / 60_000) * 60_000 - (period === "15m" ? 15 : 60) * 60_000;
+  return dayStart(now, period === "7d" ? 6 : period === "30d" ? 29 : 0);
+}
+
+/** 换成列表命令的参数；没有任何条件时是 null。`since` 是用 sinceFor 按 search.period 算好的起点，不按时间筛选时忽略 */
+export function toMailQuery(search: MailSearch, since: number | null): MailQuery | null {
   if (!searching(search)) return null;
-  return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.today ? midnight : null, verification: search.verification, attachments: search.attachments };
+  return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.period ? since : null, verification: search.verification, attachments: search.attachments };
+}
+
+/** 只按时间筛选、没有别的条件。这时列表为空，说明要讲时间，并给一个只放开时间的按钮 */
+export function onlyPeriod(query: MailQuery): boolean {
+  return query.since !== null && !query.text && !query.addresses.length && !query.unread && !query.verification && !query.attachments;
 }
 
 const LOCAL = /[a-z0-9._%+-]/i;

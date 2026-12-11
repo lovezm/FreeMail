@@ -284,8 +284,28 @@
       "filters": "快速筛选",
       "unread": "未读",
       "unreadHint": "只看未读的邮件",
-      "today": "今天",
-      "todayHint": "只看今天收到的邮件",
+      "period": {
+        "label": "时间",
+        "hint": "只看这段时间里收到的邮件。「今天」「最近 7 天」「最近 30 天」从当天零点往前算，过了零点自动换到新的一天",
+        "menu": "按收到的时间",
+        "any": "不限时间",
+        "clear": "清除时间筛选",
+        "emptyHint": "这段时间里还没有收到邮件。只在已经收下来的邮件里找，可以先收取一次，或者放宽时间。",
+        "options": {
+          "15m": "最近 15 分钟",
+          "1h": "最近 1 小时",
+          "today": "今天",
+          "7d": "最近 7 天（含今天）",
+          "30d": "最近 30 天（含今天）"
+        },
+        "short": {
+          "15m": "最近 15 分钟",
+          "1h": "最近 1 小时",
+          "today": "今天",
+          "7d": "最近 7 天",
+          "30d": "最近 30 天"
+        }
+      },
       "verification": "验证码",
       "verificationHint": "只看认出了验证码或验证链接的邮件",
       "attachments": "有附件",
@@ -356,6 +376,13 @@
       "minutes": "{{count}} 分钟前",
       "hours": "{{count}} 小时前",
       "days": "{{count}} 天前"
+    },
+    "time": {
+      "unknown": "—",
+      "justNow": "刚刚",
+      "today": "{{time}}",
+      "yesterday": "昨天 {{time}}",
+      "date": "{{date}}"
     },
     "verifyLink": "验证链接",
     "verifyLinkCopy": "复制验证链接",
@@ -1341,7 +1368,19 @@
       },
       "filterToday": {
         "title": "只看今天收到的",
-        "keywords": "筛选 今天 filter today"
+        "keywords": "筛选 时间 时段 今天 当天 filter today"
+      },
+      "filterLast15m": {
+        "title": "只看最近 15 分钟收到的",
+        "keywords": "筛选 时间 时段 最近 15 分钟 十五分钟 刚收到 filter recent minutes 15m"
+      },
+      "filterLast1h": {
+        "title": "只看最近 1 小时收到的",
+        "keywords": "筛选 时间 时段 最近 1 小时 最近一小时 一小时内 filter recent hour 1h"
+      },
+      "filterLast7d": {
+        "title": "只看最近 7 天收到的",
+        "keywords": "筛选 时间 时段 最近 7 天 最近七天 一周 本周 filter recent week 7d"
       },
       "filterVerification": {
         "title": "只看含验证码的",

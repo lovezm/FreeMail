@@ -1,7 +1,12 @@
 // 使用 Node 22.18+：pnpm test:mail-search
+// 时段的起点按本地日历算，所以先固定成有夏令时的时区再导入；日期一律用本地时间构造，换成任何时区断言都成立。
+process.env.TZ = "America/New_York";
+
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ADDRESS_LIMIT, NO_SEARCH, parseAddresses, searching, toMailQuery } from "../src/features/mail/mailSearch.ts";
+
+const { ADDRESS_LIMIT, NO_SEARCH, PERIODS, onlyPeriod, parseAddresses, searching, sinceFor, toMailQuery } = await import("../src/features/mail/mailSearch.ts");
+const at = (...parts) => new Date(...parts).getTime();
 
 test("从各种清单里只取邮箱地址，小写、不重复、保持先后", () => {
   assert.deepEqual(parseAddresses("a@example.test\nB@Example.TEST\n\n  c@example.test  "), ["a@example.test", "b@example.test", "c@example.test"]);
@@ -62,14 +67,19 @@ test("很长的内容也很快", () => {
 
 test("没有任何条件时不带查询参数", () => {
   assert.equal(searching(NO_SEARCH), false);
-  assert.equal(toMailQuery(NO_SEARCH, 1000), null);
-  assert.equal(toMailQuery({ ...NO_SEARCH, text: "   " }, 1000), null);
+  assert.equal(NO_SEARCH.period, null);
+  assert.equal(toMailQuery(NO_SEARCH, null), null);
+  assert.equal(toMailQuery(NO_SEARCH, 1000), null, "没选时段时传了起点也不算条件");
+  assert.equal(toMailQuery({ ...NO_SEARCH, text: "   " }, null), null);
 });
 
-test("每一种条件都会生效，今天从零点算起", () => {
-  assert.deepEqual(toMailQuery({ ...NO_SEARCH, text: "  code github " }, 1000),
+test("每一种条件都会生效，时段用传进来的起点", () => {
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, text: "  code github " }, null),
     { text: "code github", addresses: [], unread: false, since: null, verification: false, attachments: false });
-  assert.deepEqual(toMailQuery({ ...NO_SEARCH, today: true }, 1000), { text: "", addresses: [], unread: false, since: 1000, verification: false, attachments: false });
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, period: "today" }, 1000), { text: "", addresses: [], unread: false, since: 1000, verification: false, attachments: false });
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, unread: true }, 1000), { text: "", addresses: [], unread: true, since: null, verification: false, attachments: false },
+    "不按时间筛选时即使传了起点也是 null");
+  assert.equal(searching({ ...NO_SEARCH, period: "15m" }), true);
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, unread: true, verification: true, addresses: ["a@example.test"] }, 1000),
     { text: "", addresses: ["a@example.test"], unread: true, since: null, verification: true, attachments: false });
   // 只看有附件的：单独开着也算有条件
@@ -77,4 +87,44 @@ test("每一种条件都会生效，今天从零点算起", () => {
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, attachments: true }, 1000),
     { text: "", addresses: [], unread: false, since: null, verification: false, attachments: true });
   assert.equal(ADDRESS_LIMIT, 5000);
+});
+
+test("各时段的起点", () => {
+  assert.deepEqual(PERIODS, ["15m", "1h", "today", "7d", "30d"]);
+  const now = at(2026, 11, 11, 14, 32, 45, 678);
+  assert.equal(sinceFor("15m", now), at(2026, 11, 11, 14, 17), "按整分钟取整再往前推");
+  assert.equal(sinceFor("1h", now), at(2026, 11, 11, 13, 32));
+  assert.equal(sinceFor("today", now), at(2026, 11, 11));
+  assert.equal(sinceFor("7d", now), at(2026, 11, 5), "含今天一共 7 天");
+  assert.equal(sinceFor("30d", now), at(2026, 10, 12), "含今天一共 30 天");
+  assert.equal(sinceFor(null, now), null);
+  // 同一分钟里起点不变，列表不用重查
+  assert.equal(sinceFor("15m", at(2026, 11, 11, 14, 32, 0, 0)), at(2026, 11, 11, 14, 17));
+  assert.equal(sinceFor("15m", at(2026, 11, 11, 14, 32, 59, 999)), at(2026, 11, 11, 14, 17));
+  assert.equal(sinceFor("15m", at(2026, 11, 11, 14, 33)), at(2026, 11, 11, 14, 18), "换一分钟才往后挪");
+  // 今天、7 天、30 天在一天里不变
+  for (const p of ["today", "7d", "30d"]) assert.equal(sinceFor(p, at(2026, 11, 11, 0, 0)), sinceFor(p, at(2026, 11, 11, 23, 59, 59, 999)), p);
+});
+
+test("时段的起点跨零点、跨年、夏令时", () => {
+  assert.equal(sinceFor("today", at(2026, 11, 11, 23, 59, 59, 999)), at(2026, 11, 11));
+  assert.equal(sinceFor("today", at(2026, 11, 11, 23, 59, 59, 999) + 1), at(2026, 11, 12), "过了零点换到新的一天");
+  assert.equal(sinceFor("15m", at(2026, 11, 12, 0, 5)), at(2026, 11, 11, 23, 50), "零点刚过，最近 15 分钟落到前一天");
+  assert.equal(sinceFor("7d", at(2027, 0, 3, 10)), at(2026, 11, 28), "跨年");
+  assert.equal(sinceFor("30d", at(2026, 2, 1, 10)), at(2026, 0, 31), "跨过二月");
+  // 3 月 8 日开始夏令时，这一天只有 23 小时：用毫秒相减会错成 3 月 3 日 23 点
+  assert.equal(sinceFor("7d", at(2026, 2, 10, 0, 30)), at(2026, 2, 4));
+  // 11 月 1 日结束夏令时，这一天有 25 小时
+  assert.equal(sinceFor("7d", at(2026, 10, 3, 12)), at(2026, 9, 28));
+  assert.equal(sinceFor("today", at(2026, 10, 1, 23, 30)), at(2026, 10, 1));
+});
+
+test("只按时间筛选：没有别的条件时才算", () => {
+  const query = (change) => toMailQuery({ ...NO_SEARCH, ...change }, 1000);
+  assert.equal(onlyPeriod(query({ period: "15m" })), true);
+  assert.equal(onlyPeriod(query({ period: "today" })), true);
+  for (const extra of [{ text: "code" }, { unread: true }, { verification: true }, { attachments: true }, { addresses: ["a@example.test"] }]) {
+    assert.equal(onlyPeriod(query({ period: "1h", ...extra })), false, JSON.stringify(extra));
+    assert.equal(onlyPeriod(query(extra)), false, "没选时段：" + JSON.stringify(extra));
+  }
 });

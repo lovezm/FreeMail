@@ -15,6 +15,7 @@
     "test:backup": "node --test tests/backup.test.mjs",
     "test:attachments": "node --test tests/attachments.test.mjs",
     "test:latest-code": "node --test tests/latest-code.test.mjs",
+    "test:mail-time": "node --test tests/mail-time.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

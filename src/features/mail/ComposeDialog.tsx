@@ -11,6 +11,7 @@ import { useAccounts } from "@/hooks/useAccounts";
 import { api, isTauri, type MailRow } from "@/ipc";
 import { accountLabel } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
+import { visibleText } from "@/lib/mailAddress";
 import { useMailScope } from "./useMailbox";
 
 export interface ForwardDraft { row: MailRow; text: string }
@@ -30,7 +31,7 @@ export function ComposeDialog({ onClose, onReturnFocus, forward }: { onClose(): 
   const [body, setBody] = useState(() => {
     if (!forward) return "";
     const { row, text } = forward;
-    return ["", "", t("mail.forwardDivider"), t("mail.sender") + "：" + (row.sender || t("mail.noSender")),
+    return ["", "", t("mail.forwardDivider"), t("mail.sender") + "：" + (visibleText(row.sender) || t("mail.noSender")),
       ...(row.receivedAt > 0 ? [t("mail.date") + "：" + new Date(row.receivedAt).toLocaleString("zh-CN")] : []),
       t("mail.subject") + "：" + (row.subject || t("mail.noSubject")), "", text].join("\n");
   });

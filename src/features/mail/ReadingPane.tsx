@@ -9,6 +9,7 @@ import { Postmark } from "@/components/brand/Postmark";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
 import { errorMessage } from "@/lib/errors";
+import { visibleText } from "@/lib/mailAddress";
 import { api, type MailRecipient, type MailRow } from "@/ipc";
 import { PlainLetter } from "./MailLinks";
 import { MailTranslation } from "./MailTranslation";
@@ -84,7 +85,7 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
         <time>{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></p>
       <h2 className="text-[19px] leading-snug font-semibold tracking-tight [overflow-wrap:anywhere]">{row.subject || t("mail.noSubject")}</h2>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
-        <dt className="text-faint">{t("mail.sender")}</dt><dd className="break-all">{row.sender || t("mail.noSender")}</dd>
+        <dt className="text-faint">{t("mail.sender")}</dt><dd className="break-all">{visibleText(row.sender) || t("mail.noSender")}</dd>
         <dt className="text-faint">{t("mail.recipients")}</dt>
         <dd data-mail-recipients className="break-all">{!row.recipients ? <span className="text-faint">{t("mail.recipientsUnknown")}</span>
           : addressList(row.recipients, "to") || <span className="text-faint">{t("mail.recipientsNone")}</span>}</dd>

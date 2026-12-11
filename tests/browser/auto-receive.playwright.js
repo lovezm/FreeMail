@@ -81,7 +81,8 @@ async (p) => {
   assert(first.auto && first.mode === "sync" && first.total === 1 && first.failed === 0, "自动收取应是增量、只收开着的那个邮箱");
   assert(typeof first.finishedAt === "number", "结束以后要有结束时间");
   await p.locator('[data-job="auto"]').waitFor();
-  const label = await strip.innerText();
+  // 结束事件可能比接口结果晚一点到界面：等列表上方从「正在自动收取」换成结束的样子再读
+  const label = await until(async () => { const text = await strip.innerText(); return text.includes("结束") && text; }, "列表上方换成自动收取结束");
   assert(label.includes("自动收取结束") && label.includes("增量") && /\d{2}:\d{2} 结束/.test(label), "列表上方应标出自动收取和结束时间，实际：" + label);
   const inbox = (await call("mailList", { kind: "all" }, "all", 0, 50)).items;
   assert(inbox[0].accountId === a.id && inbox[0].subject === "你的登录验证码" && !inbox[0].seen && /^\d{6}$/.test(inbox[0].code), "最新的一封应是刚自动收到的验证码邮件");

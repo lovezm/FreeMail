@@ -353,7 +353,7 @@ pub struct MailQuery {
     pub text: String,
     pub addresses: Vec<String>,
     pub unread: bool,
-    /// 只要邮件时间不早于这个毫秒时间戳的，界面上的"今天"传的是当天零点
+    /// 只要邮件时间不早于这个毫秒时间戳的；界面按所选时段算好起点传进来（最近 15 分钟、今天零点等）
     pub since: Option<i64>,
     /// 只要认出了验证码或验证链接的
     pub verification: bool,
@@ -369,7 +369,7 @@ impl MailQuery {
             text: Some(&self.text),
             addresses: &self.addresses,
             unseen: self.unread,
-            // 查询条件是"晚于"，零点整收到的邮件也算今天的
+            // 查询条件是"晚于"，正好在起点收到的邮件也算
             after: self.since.map(|since| since.saturating_sub(1)),
             has: self.verification.then_some(Wanted::Any),
             attachments: self.attachments,

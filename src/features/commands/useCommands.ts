@@ -17,7 +17,8 @@ import { triggerShortcut } from "./useShortcut";
 export type CommandId =
   | "receiveCurrent" | "receiveAll" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
-  | "filterUnread" | "filterToday" | "filterVerification" | "filterAttachments" | "filterClear" | "focusMailSearch" | "focusAccountSearch"
+  | "filterUnread" | "filterToday" | "filterLast15m" | "filterLast1h" | "filterLast7d" | "filterVerification" | "filterAttachments" | "filterClear"
+  | "focusMailSearch" | "focusAccountSearch"
   | "addAccount" | "addMicrosoft" | "importAccounts" | "createGroup"
   | "openServers" | "openAliases" | "openLocalApi" | "openForward" | "openProxyPool" | "openReceiveSettings" | "openBackup"
   | "showShortcuts";
@@ -49,7 +50,9 @@ export interface Command {
 }
 
 const FOLDERS = [["folderAll", "all"], ["folderInbox", "inbox"], ["folderJunk", "junk"], ["folderSent", "sent"]] as const;
-const FILTERS = [["filterUnread", "unread"], ["filterToday", "today"], ["filterVerification", "verification"], ["filterAttachments", "attachments"]] as const;
+const FILTERS = [["filterUnread", "unread"], ["filterVerification", "verification"], ["filterAttachments", "attachments"]] as const;
+/** 按时间筛选的几条，放在「未读」和「验证码」之间；最近 30 天只在搜索栏的下拉里 */
+const PERIOD_COMMANDS = [["filterToday", "today"], ["filterLast15m", "15m"], ["filterLast1h", "1h"], ["filterLast7d", "7d"]] as const;
 
 export function useCommands(): Command[] {
   const { t } = useTranslation();
@@ -115,6 +118,9 @@ export function useCommands(): Command[] {
     for (const [id, value] of FOLDERS) list.push({ ...item(id), section: "view", current: folder === value, run: () => reader.setFolder(value) });
     for (const [id, key] of FILTERS) {
       list.push({ ...item(id), section: "view", checked: search[key], run: () => reader.setSearch({ [key]: !search[key] } as Partial<MailSearch>) });
+      // 按时间筛选的几条紧跟在「未读」后面；再选一次同一个时段就是不按时间筛选
+      if (key === "unread") for (const [periodId, period] of PERIOD_COMMANDS) list.push({ ...item(periodId), section: "view", checked: search.period === period,
+        run: () => reader.setSearch({ period: search.period === period ? null : period }) });
     }
     if (searching(search)) list.push({ ...item("filterClear"), section: "view", run: () => reader.clearSearch() });
     list.push({ ...item("focusMailSearch"), section: "view", shortcut: "focusSearch", run: () => { triggerShortcut("focusSearch"); } });

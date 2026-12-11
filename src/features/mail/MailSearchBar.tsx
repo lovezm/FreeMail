@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Search, X } from "lucide-react";
+import { ChevronDown, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
 import { useShortcut } from "@/features/commands/useShortcut";
-import { ADDRESS_LIMIT, parseAddresses, searching } from "./mailSearch";
+import { cn } from "@/lib/utils";
+import { ADDRESS_LIMIT, PERIODS, parseAddresses, searching, type MailPeriod } from "./mailSearch";
 import { useReader } from "./useMailbox";
 
 /** 停止输入这么久才去查，免得每敲一个字查一次 */
@@ -64,6 +66,9 @@ export function MailSearchBar() {
     if (addresses.length) toast.success(t("mail.search.addressesApplied", { count: addresses.length }));
   }
   const count = search.addresses.length;
+  /** 开关式的快速筛选按钮 */
+  const chip = (kind: "unread" | "verification" | "attachments") => <button type="button" aria-pressed={search[kind]}
+    title={t(`mail.search.${kind}Hint`)} onClick={() => setSearch({ [kind]: !search[kind] })} className={CHIP}>{t(`mail.search.${kind}`)}</button>;
   return <div className="shrink-0 space-y-1.5 border-b px-2 py-1.5">
     <div className="relative">
       <Search aria-hidden className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -91,8 +96,10 @@ export function MailSearchBar() {
         className="absolute top-1/2 right-1 grid size-5 -translate-y-1/2 place-items-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"><X className="size-3.5" /></button>}
     </div>
     <div role="group" aria-label={t("mail.search.filters")} className="flex flex-wrap items-center gap-1">
-      {(["unread", "today", "verification", "attachments"] as const).map((kind) => <button key={kind} type="button" aria-pressed={search[kind]}
-        title={t(`mail.search.${kind}Hint`)} onClick={() => setSearch({ [kind]: !search[kind] })} className={CHIP}>{t(`mail.search.${kind}`)}</button>)}
+      {chip("unread")}
+      <PeriodFilter value={search.period} onChange={(period) => setSearch({ period })} />
+      {chip("verification")}
+      {chip("attachments")}
       <button ref={addressButton} type="button" aria-pressed={count > 0} aria-haspopup="dialog" title={t("mail.search.addressesHint")}
         onClick={() => setEditing(search.addresses.join("\n"))} className={CHIP}>{count ? t("mail.search.addressesOn", { count }) : t("mail.search.addresses")}</button>
       {(searching(search) || !!draft) && <button type="button" onClick={() => useReader.getState().clearSearch()}
@@ -101,6 +108,33 @@ export function MailSearchBar() {
     {editing !== null && <AddressDialog initial={editing} filtering={count > 0} onApply={applyAddresses} onClose={() => setEditing(null)}
       onReturnFocus={() => addressButton.current?.focus()} />}
   </div>;
+}
+
+/** 按收到的时间筛选：小下拉，选中后按钮上写所选时段；清除按钮单独放在旁边，不能套在触发按钮里 */
+function PeriodFilter({ value, onChange }: { value: MailPeriod | null; onChange(period: MailPeriod | null): void }) {
+  const { t } = useTranslation();
+  const trigger = useRef<HTMLButtonElement>(null);
+  return <span className="inline-flex items-center">
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button ref={trigger} type="button" data-mail-period aria-pressed={value !== null} title={t("mail.search.period.hint")}
+          className={cn(CHIP, "inline-flex items-center gap-0.5")}>
+          {value === null ? t("mail.search.period.label") : t(`mail.search.period.short.${value}`)}<ChevronDown aria-hidden className="size-3" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-48">
+        <DropdownMenuLabel>{t("mail.search.period.menu")}</DropdownMenuLabel>
+        <DropdownMenuRadioGroup value={value ?? ""} onValueChange={(v) => onChange(PERIODS.find((p) => p === v) ?? null)}>
+          <DropdownMenuRadioItem value="" data-mail-period-option="">{t("mail.search.period.any")}</DropdownMenuRadioItem>
+          {PERIODS.map((p) => <DropdownMenuRadioItem key={p} value={p} data-mail-period-option={p}>{t(`mail.search.period.options.${p}`)}</DropdownMenuRadioItem>)}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+    {/* 清除按钮点完自己就消失了，焦点放回触发按钮 */}
+    {value !== null && <button type="button" data-mail-period-clear aria-label={t("mail.search.period.clear")} title={t("mail.search.period.clear")}
+      onClick={() => { onChange(null); trigger.current?.focus(); }}
+      className="grid size-5 place-items-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"><X className="size-3" /></button>}
+  </span>;
 }
 
 /** 认出的地址在对话框里最多列这么多个，再多只说还有几个 */

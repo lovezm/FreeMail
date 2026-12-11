@@ -23,7 +23,8 @@ import { useUi } from "@/stores/ui";
 import { AccountState, MultiSelectionState } from "./AccountState";
 import { EmptyState } from "./EmptyState";
 import { MailSearchBar } from "./MailSearchBar";
-import { toMailQuery } from "./mailSearch";
+import { onlyPeriod, sinceFor, toMailQuery } from "./mailSearch";
+import { MailTime } from "./MailTime";
 import { copyLatestCode, copyMailCode, RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
 import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent, useStartReceive } from "./useMailbox";
@@ -33,10 +34,11 @@ import { rememberedSeconds, useStartWatch, useWatchStatus } from "./useCodeWatch
 import { useShortcut } from "@/features/commands/useShortcut";
 import { ariaShortcut, comboText, shortcutDef } from "@/features/commands/shortcuts";
 import { isMac } from "@/lib/platform";
+import { senderLabel, visibleText } from "@/lib/mailAddress";
+import { useClockValue } from "@/hooks/useMinuteClock";
 
 const NO_MAIL: MailRow[] = [];
 const PAGE_SIZE = 50;
-const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" });
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
 /** 邮件列表容器上写明可以用的键，读屏能读出来 */
 const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailCopyLatestCode", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
@@ -77,9 +79,11 @@ export function MessageListPane() {
     [aliases, single, recipient, t]);
   const search = useReader((s) => s.search);
   const jumps = useReader((s) => s.jumps);
-  // 「今天」从当天零点算起；程序开过了夜，下一次刷新界面时跟着换
-  const midnight = new Date().setHours(0, 0, 0, 0);
-  const query = useMemo(() => toMailQuery(search, midnight), [search, midnight]);
+  // 起点只在真变了时才变：「今天」「最近 7 天」跨零点时换，「最近 15 分钟」每分钟换；不按时间筛选时一直是 null，不重绘
+  const since = useClockValue((now) => sinceFor(search.period, now));
+  const query = useMemo(() => toMailQuery(search, since), [search, since]);
+  // 列表的身份按所选时段算，不按起点算：起点每分钟往后挪时列表不能整个重建
+  const listKey = JSON.stringify([scope, folder, recipient, query && { ...query, since: search.period }, jumps]);
   const title = scope.kind === "group" ? (groups?.find((g) => g.id === scope.groupId)?.name ?? t("groups.ungrouped"))
     : scope.kind === "accounts" ? (single ? accountLabel(single) : t("list.multiTitle", { count: members.length })) : t("accounts.allInboxes");
 
@@ -189,7 +193,7 @@ export function MessageListPane() {
     {job && <JobStrip key={job.id} job={job} />}
     <CodeWatchStrip />
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
-    <MailList key={JSON.stringify([scope, folder, recipient, query, jumps])} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
+    <MailList key={listKey} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => useUi.getState().closeReceiveSettings()} onReturnFocus={() => settingsButton.current?.focus()} />}
   </div>;
 }
@@ -248,7 +252,10 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   const select = useReader((s) => s.select);
   const markSeen = useMarkSeen();
   const query = useQuery({ queryKey: ["mail-list", scope, folder, recipient, filter, page], queryFn: () => api.mailList(scope, folder, page * PAGE_SIZE, PAGE_SIZE, recipient, filter),
-    staleTime: 0, gcTime: 60000 });
+    staleTime: 0, gcTime: 60000,
+    // 同一个列表里查询参数只会因为翻页或起点后移而变。起点后移时先接着显示上一份结果，后台查好再换：
+    // 不闪「正在读取」，勾选、滚动和键盘焦点都在；翻页照旧显示读取中
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[5] === page ? previous : undefined });
   // 寄给别名、加号地址或整域登记的地址的邮件，在列表里标出是寄给哪个地址的
   const aliases = useAliases().data;
   const aliasesByAccount = useMemo(() => {
@@ -385,6 +392,10 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     description={t("mail.search.attachmentsEmptyHint")}
     actions={<><Button size="sm" variant="outline" onClick={() => useReader.getState().clearSearch()}>{t("mail.search.clear")}</Button>
       <RefetchFullButton scope={scope} folder={folder} /></>} />;
+  // 只按时间筛选为空：说明讲时间，不讲文字搜索；可以只放开时间这一个条件（「今天」过了零点也会走到这里）
+  else if (total === 0 && filter && onlyPeriod(filter) && members.length) body = <EmptyState icon={<SearchX />} title={t("mail.search.emptyTitle")}
+    description={t("mail.search.period.emptyHint")}
+    actions={<Button size="sm" variant="outline" data-period-any onClick={() => useReader.getState().setSearch({ period: null })}>{t("mail.search.period.any")}</Button>} />;
   else if (total === 0 && filter && members.length) body = <EmptyState icon={<SearchX />} title={t("mail.search.emptyTitle")}
     description={t(scope.kind === "all" ? "mail.search.emptyHint" : "mail.search.emptyHintScoped")}
     actions={<><Button size="sm" variant="outline" onClick={() => useReader.getState().clearSearch()}>{t("mail.search.clear")}</Button>
@@ -427,8 +438,9 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
         }} className="grid min-w-0 flex-1 grid-cols-[6px_minmax(0,1fr)] gap-2 py-2.5 pr-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset">
         <span className={cn("mt-1.5 size-1.5 rounded-full", !row.seen && "bg-primary")} aria-label={t(row.seen ? "mail.seen" : "mail.unseen")} />
         <span className="min-w-0 space-y-0.5"><span className="flex items-baseline justify-between gap-2">
-          <span className="truncate text-[12px] text-muted-foreground">{row.sender || t("mail.noSender")}</span>
-          <time className="shrink-0 text-[10.5px] text-faint tabular-nums">{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></span>
+          {/* 只写名字，冒充写法照旧写完整原文；鼠标停留看完整发件人（去掉方向控制符），阅读窗格里也是完整的 */}
+          <span data-mail-sender className="truncate text-[12px] text-muted-foreground" title={visibleText(row.sender) || undefined}><bdi>{senderLabel(row.sender) || t("mail.noSender")}</bdi></span>
+          <MailTime at={row.receivedAt} /></span>
           <span className="flex min-w-0 items-center gap-1">
             <span className={cn("block truncate text-[13px]", !row.seen && "font-semibold")}>{row.subject || t("mail.noSubject")}</span>
             {(row.attachmentCount ?? 0) > 0 && <Paperclip data-mail-attachment role="img" aria-label={t("mail.hasAttachments", { count: row.attachmentCount })}

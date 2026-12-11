@@ -1,9 +1,12 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
 // 覆盖：邮件列表上方的搜索框（发件人、主题、收件地址、所属邮箱，多个词同时满足，停下来才查，回车立刻查，
-// 输入法组字时不查，Esc 和清空按钮）、未读、今天、验证码三个快速筛选和它们的组合、清除筛选、
+// 输入法组字时不查，Esc 和清空按钮）、未读、验证码快速筛选和时间下拉以及它们的组合、清除筛选、
 // 筛选状态下打开邮件不会因为它不再符合条件而被关掉、
 // 按收件地址批量筛选（对话框里粘贴清单、只取邮箱地址并列出来、再次打开时回填、取消筛选、数量上限）、
-// 往搜索框里一次粘贴多个邮箱地址先列出来确认再筛选、没有结果时的说明和「在所有邮箱里找」、筛选后翻页。
+// 往搜索框里一次粘贴多个邮箱地址先列出来确认再筛选、没有结果时的说明和「在所有邮箱里找」、筛选后翻页、
+// 几种时段各自的起点和清除按钮、下拉里的「不限时间」、只用键盘操作时间下拉（回车、方向键、Esc）、按时段筛选时换一分钟列表不重新挂载（勾选和焦点都在）、
+// 过了零点起点自动换到新的一天（翻页、勾选、滚动位置、焦点都在，「今天」不用操作就自己变空）、命令面板里开关时段。
+// 拨钟靠替换页面里的 Date.now，再发一次窗口的 focus 事件让共用时钟马上校准。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-search open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=mail-search run-code --filename=tests/browser/mail-search.playwright.js
@@ -21,12 +24,47 @@ async (p) => {
   const addressChip = p.getByRole("group", { name: "快速筛选" }).getByRole("button", { name: /收件地址/ });
   const clearAll = p.getByRole("group", { name: "快速筛选" }).getByRole("button", { name: "清除筛选", exact: true });
   const rows = p.locator("li[data-mail-row]");
+  const periodButton = p.locator("[data-mail-period]");
+  const periodClear = p.locator("[data-mail-period-clear]");
+  // 在时间下拉里选一项；名字要完全一样，否则「今天」会同时命中「最近 7 天（含今天）」
+  const pickPeriod = async label => {
+    await periodButton.click();
+    await p.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await p.getByRole("menu").waitFor({ state: "detached" });
+  };
+  // 反复查到条件成立为止。这里的 waitForFunction 不等异步的判断函数出结果，所以自己轮询
+  const until = async (check, what, timeout = 15000) => {
+    for (const end = Date.now() + timeout; ;) {
+      const value = await check();
+      if (value) return value;
+      assert(Date.now() < end, "等待超时：" + what);
+      await p.waitForTimeout(150);
+    }
+  };
+  // 把页面里的钟拨快 ms 毫秒（0 是拨回真实时间），再发一次 focus 让共用时钟马上校准。只发 focus，列表不会因为窗口焦点重查
+  const shiftClock = ms => p.evaluate(ms => {
+    window.__realNow ??= Date.now.bind(Date);
+    Date.now = ms ? () => window.__realNow() + ms : window.__realNow;
+    window.dispatchEvent(new Event("focus"));
+  }, ms);
+  // 把页面里的钟拨到某个时刻
+  const clockTo = at => p.evaluate(at => at - (window.__realNow ?? Date.now)(), at).then(shiftClock);
+  // 按页面的本地日历算：at 那天往前推 days 天的零点（「今天」是 0 天，「最近 7 天」是 6 天）
+  const dayStartAt = (at, days = 0) => p.evaluate(([at, days]) => { const d = new Date(at); d.setDate(d.getDate() - days); return d.setHours(0, 0, 0, 0); }, [at, days]);
+  const pageNow = () => p.evaluate(() => Date.now());
+  // 列表最近一次按时段查询用的起点（记录见「停下来才查」）；可以要求它满足某个条件，等到满足为止
+  const usedSince = (ok = () => true, what = "列表按时段查询") => until(async () => {
+    const since = await p.evaluate(() => window.__listQueries.filter(q => q?.since != null).at(-1)?.since);
+    return since !== undefined && ok(since) ? since : null;
+  }, what);
+  const forgetQueries = () => p.evaluate(() => { window.__listQueries.length = 0; });
   const footer = p.locator("footer").filter({ hasText: /封邮件/ });
   const NONE = { text: "", addresses: [], unread: false, since: null, verification: false };
   // 用同一套模拟数据直接查，和界面上的结果对照
   const expect = (query, scope = { kind: "all" }, offset = 0) => p.evaluate(async ([scope, query, offset]) => {
     const { api } = await import("/src/ipc/index.ts");
-    return api.mailList(scope, "all", offset, 50, null, query);
+    // 列表自己的查询另有记录（见「停下来才查」），对照用的这次不记进去
+    return (window.__realMailList ?? api.mailList)(scope, "all", offset, 50, null, query);
   }, [scope, { ...NONE, ...query }, offset]);
   // 等列表变成给定的结果：总数和这一页的编号都对上
   const shows = async (page, what) => {
@@ -98,8 +136,8 @@ async (p) => {
   at("停下来才查，回车立刻查");
   let calls = await p.evaluate(async () => {
     const { api } = await import("/src/ipc/index.ts");
-    window.__listCalls = []; const real = api.mailList;
-    api.mailList = (...args) => { window.__listCalls.push(args[5]?.text ?? null); return real(...args); };
+    window.__listCalls = []; window.__listQueries = []; const real = api.mailList; window.__realMailList = real;
+    api.mailList = (...args) => { window.__listCalls.push(args[5]?.text ?? null); window.__listQueries.push(args[5] ?? null); return real(...args); };
     return window.__listCalls.length;
   });
   await box.fill("");
@@ -175,15 +213,19 @@ async (p) => {
   await chip("未读").click();
   await chip("验证码").click();
   await shows(everything, "取消两个筛选");
-  const midnight = await p.evaluate(() => new Date().setHours(0, 0, 0, 0));
-  await chip("今天").click();
+  assert(await periodButton.innerText() === "时间" && await periodButton.getAttribute("aria-pressed") === "false" && !(await periodClear.count()), "没选时段时按钮写「时间」，没有清除按钮");
+  await forgetQueries();
+  await pickPeriod("今天");
+  const midnight = await usedSince();
+  assert(midnight === await p.evaluate(() => new Date().setHours(0, 0, 0, 0)), "「今天」应从当天零点算起");
   const today = await expect({ since: midnight });
   await shows(today, "今天");
+  assert(await periodButton.innerText() === "今天" && await periodButton.getAttribute("aria-pressed") === "true", "选了时段后按钮上应写所选时段，并处于按下状态");
   assert(today.total < everything.total && today.items.every(row => row.receivedAt >= midnight), "今天筛选下只应有今天零点以后的邮件");
   results.unread = unread.total; results.today = today.total; results.unreadCodes = unreadCodes.total;
 
   at("筛选时打开邮件不会被关掉");
-  await chip("今天").click();
+  await periodClear.click();
   await chip("未读").click();
   await shows(unread, "未读");
   const target = unread.items[2];
@@ -216,14 +258,17 @@ async (p) => {
   unread.items = (await expect({ unread: true })).items; unread.total = (await expect({ unread: true })).total;
 
   at("清除筛选");
-  await chip("今天").click();
+  await forgetQueries();
+  await pickPeriod("今天");
+  const todaySince = await usedSince();
   await box.fill("验证码");
   await chip("未读").click();
-  await shows(await expect({ text: "验证码", unread: true, since: midnight }), "三个条件一起");
+  await shows(await expect({ text: "验证码", unread: true, since: todaySince }), "三个条件一起");
   await clearAll.click();
   await shows(everything, "清除筛选");
   assert(await box.inputValue() === "", "清除筛选后搜索框应清空");
   assert(await p.getByRole("group", { name: "快速筛选" }).locator('button[aria-pressed="true"]').count() === 0, "清除筛选后不应有按下的筛选");
+  assert(await periodButton.innerText() === "时间" && !(await periodClear.count()), "清除筛选后时间按钮回到「时间」，清除按钮不在");
   assert(!(await clearAll.count()), "清除之后「清除筛选」应收起");
 
   at("按收件地址批量筛选");
@@ -350,7 +395,165 @@ async (p) => {
   await chip("验证码").click();
   await shows(unreadCodes, "换条件回到第一页");
   await clearAll.click();
-  await shows(everything, "收尾");
+  await shows(everything, "回到全部邮件");
+
+  at("几种时段");
+  const counts = {};
+  for (const [label, short] of [["最近 15 分钟", "最近 15 分钟"], ["最近 1 小时", "最近 1 小时"], ["最近 7 天（含今天）", "最近 7 天"], ["最近 30 天（含今天）", "最近 30 天"]]) {
+    await forgetQueries();
+    await pickPeriod(label);
+    const since = await usedSince(undefined, label + "的查询");
+    const found = await expect({ since });
+    await shows(found, label);
+    assert(found.items.every(row => row.receivedAt >= since), label + "：每封都不应早于起点");
+    assert(await periodButton.innerText() === short && await periodButton.getAttribute("aria-pressed") === "true", label + "：按钮上应写「" + short + "」");
+    counts[short] = found.total;
+  }
+  assert(counts["最近 15 分钟"] === accounts.length, "每个可用邮箱最新的一封只有几秒前，最近 15 分钟应正好各一封：" + counts["最近 15 分钟"] + " / " + accounts.length);
+  assert(counts["最近 1 小时"] >= counts["最近 15 分钟"] && counts["最近 7 天"] >= counts["最近 1 小时"] && counts["最近 30 天"] >= counts["最近 7 天"], "时段越长结果越多：" + JSON.stringify(counts));
+  // 下拉里选「不限时间」：等于清掉时段
+  await pickPeriod("不限时间");
+  await shows(everything, "选不限时间");
+  assert(await periodButton.innerText() === "时间" && await periodButton.getAttribute("aria-pressed") === "false", "选不限时间以后按钮回到「时间」");
+  assert(!(await periodClear.count()), "选不限时间以后叉号应消失");
+  // 只用键盘：回车打开下拉，方向键挪到「最近 1 小时」，回车选中，焦点回到时间按钮；Esc 关掉不改选择
+  const focusedItem = () => p.evaluate(() => document.activeElement?.getAttribute("role") === "menuitemradio" ? document.activeElement.textContent : null);
+  const triggerFocused = () => periodButton.evaluate(el => el === document.activeElement);
+  // 下拉刚打开时方向键会被忽略一小会儿，所以每按一次都等焦点真的挪了，没挪就再按
+  const arrowTo = async name => {
+    for (let tries = 0; await focusedItem() !== name; tries++) {
+      assert(tries < 10, "方向键没把焦点挪到「" + name + "」：" + await focusedItem());
+      const before = await focusedItem();
+      await p.keyboard.press("ArrowDown");
+      await until(async () => await focusedItem() !== before, "按方向键", 1000).catch(() => {});
+    }
+  };
+  await periodButton.focus();
+  await p.keyboard.press("Enter");
+  await until(async () => await focusedItem() === "不限时间", "回车打开下拉以后焦点落在「不限时间」");
+  await forgetQueries();
+  await arrowTo("最近 1 小时");
+  await p.keyboard.press("Enter");
+  await p.getByRole("menu").waitFor({ state: "detached" });
+  await until(async () => await periodButton.innerText() === "最近 1 小时", "键盘选中最近 1 小时");
+  await until(triggerFocused, "键盘选中以后焦点回到时间按钮");
+  await shows(await expect({ since: await usedSince(undefined, "键盘选中以后的查询") }), "键盘选中最近 1 小时");
+  await p.keyboard.press("Enter");
+  await until(async () => await focusedItem() !== null, "再次回车打开下拉");
+  await p.keyboard.press("Escape");
+  await p.getByRole("menu").waitFor({ state: "detached" });
+  await until(triggerFocused, "Esc 关掉下拉以后焦点回到时间按钮");
+  assert(await periodButton.innerText() === "最近 1 小时" && await periodButton.getAttribute("aria-pressed") === "true", "Esc 关掉下拉不改选择");
+  await periodClear.click();
+  await shows(everything, "清除时间筛选");
+  assert(await periodButton.evaluate(el => el === document.activeElement), "点清除按钮以后焦点应回到时间按钮");
+  assert(!(await periodClear.count()) && await periodButton.innerText() === "时间", "清除以后按钮回到「时间」");
+  results.periods = counts;
+
+  at("最近 1 小时，换一分钟列表不重新挂载");
+  await forgetQueries();
+  await pickPeriod("最近 1 小时");
+  const hourSince = await usedSince();
+  const hour = await expect({ since: hourSince });
+  await shows(hour, "最近 1 小时");
+  assert(hour.total >= 2, "最近 1 小时里应至少有两封");
+  // 这两行都是最新的，拨快一分钟也不会掉出时段
+  await rows.nth(1).locator('input[type="checkbox"]').check();
+  const keptId = hour.items[0].id;
+  await p.locator('button[data-mail-id="' + keptId + '"]').focus();
+  await p.locator("[data-mail-list] ul").evaluate(el => { el.dataset.qaKeep = "1"; });
+  await shiftClock(61_000);
+  const nextSince = await usedSince(since => since > hourSince, "拨快一分钟后按新的起点查询");
+  await shows(await expect({ since: nextSince }), "起点往后挪一分钟");
+  assert(await p.locator("[data-mail-list] ul[data-qa-keep]").count() === 1, "起点往后挪时列表不应重新挂载，也不应闪一下「正在读取」");
+  await p.getByText("已选 1 封", { exact: true }).waitFor({ timeout: 2000 });
+  assert(await rows.nth(1).locator('input[type="checkbox"]').isChecked(), "勾选应还在");
+  assert(await p.evaluate(id => document.activeElement?.dataset?.mailId === String(id), keptId), "键盘焦点应还在原来那一行");
+  results.hourShift = nextSince - hourSince;
+
+  at("跨零点");
+  await shiftClock(0);
+  await forgetQueries();
+  await pickPeriod("最近 7 天（含今天）");
+  const weekStart = await dayStartAt(await pageNow(), 6);
+  const weekSince = await usedSince(since => since === weekStart, "最近 7 天的查询");
+  const week = await expect({ since: weekSince });
+  await shows(week, "最近 7 天");
+  assert(week.total > 50, "最近 7 天应超过一页：" + week.total);
+  await p.getByRole("button", { name: "下一页邮件", exact: true }).click();
+  await shows({ total: week.total, items: (await expect({ since: weekSince }, { kind: "all" }, 50)).items }, "最近 7 天第二页");
+  const pageCount = Math.ceil(week.total / 50);
+  const checkedRow = rows.nth(0);
+  const checkedId = Number(await checkedRow.getAttribute("data-mail-row"));
+  await checkedRow.locator('input[type="checkbox"]').check();
+  const focusedId = Number(await rows.nth(2).getAttribute("data-mail-row"));
+  await p.locator('button[data-mail-id="' + focusedId + '"]').focus();
+  await p.locator("[data-mail-list]").evaluate(el => { el.scrollTop = 160; });
+  await p.locator("[data-mail-list] ul").evaluate(el => { el.dataset.qaKeep = "1"; });
+  // 拨到明天中午，等列表按新的零点查询
+  const tomorrowNoon = await p.evaluate(() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.setHours(12, 0, 0, 0); });
+  const movedStart = await dayStartAt(tomorrowNoon, 6);
+  await clockTo(tomorrowNoon);
+  const movedSince = await usedSince(since => since === movedStart, "过了零点按新的起点查询");
+  assert(movedSince > weekSince, "过了零点起点应往后挪一天");
+  const moved = await expect({ since: movedSince });
+  await shows({ total: moved.total, items: (await expect({ since: movedSince }, { kind: "all" }, 50)).items }, "过了零点的第二页");
+  const pager = footer.locator("span.tabular-nums");
+  assert(await pager.innerText() === "2 / " + Math.ceil(moved.total / 50), "页码应还在第 2 页：" + await pager.innerText());
+  assert(await p.locator("[data-mail-list] ul[data-qa-keep]").count() === 1, "过了零点列表不应重新挂载");
+  assert(await p.locator('li[data-mail-row="' + checkedId + '"] input[type="checkbox"]').isChecked(), "勾选应还在");
+  await p.getByText("已选 1 封", { exact: true }).waitFor({ timeout: 2000 });
+  assert(await p.locator("[data-mail-list]").evaluate(el => el.scrollTop) === 160, "滚动位置应还在");
+  assert(await p.evaluate(id => document.activeElement?.dataset?.mailId === String(id), focusedId), "键盘焦点应还在原来那一行");
+  results.weekPages = [pageCount, Math.ceil(moved.total / 50)];
+  // 「今天」开着过了零点：不用任何操作，列表自己变空。这就是改动前「下次刷新界面时才更新」的那条已知不足
+  await shiftClock(0);
+  await forgetQueries();
+  await pickPeriod("今天");
+  const todayStart = await dayStartAt(await pageNow());
+  const todayAgain = await usedSince(since => since === todayStart, "今天的查询");
+  const todayList = await expect({ since: todayAgain });
+  await shows(todayList, "今天");
+  await clockTo(tomorrowNoon);
+  await p.getByRole("heading", { name: "没有符合条件的邮件" }).waitFor({ timeout: 5000 });
+  await p.getByText("共 0 封邮件").waitFor();
+  // 只按时间筛选为空：说明讲时间而不讲文字搜索，按钮只放开时间这一个条件
+  await p.getByText("这段时间里还没有收到邮件", { exact: false }).waitFor();
+  assert(!(await p.getByText("搜的是发件人、收件人和主题", { exact: false }).count()), "只按时间筛选时不应讲文字搜索");
+  await p.locator("[data-period-any]").click();
+  await until(async () => await periodButton.innerText() === "时间" && !(await periodClear.count()), "点「不限时间」后不再按时间筛选");
+  await shows(await expect({}), "空状态里放开时间");
+  await shiftClock(0);
+  await pickPeriod("今天");
+  await shows(todayList, "拨回今天");
+  // 还有别的条件时照旧讲文字搜索，不给只放开时间的按钮
+  await box.fill("没有这个词-qa");
+  await p.getByRole("heading", { name: "没有符合条件的邮件" }).waitFor({ timeout: 5000 });
+  assert(!(await p.locator("[data-period-any]").count()), "有搜索词时不应给只放开时间的按钮");
+  await clearAll.click();
+  await shows(await expect({}), "清除时段");
+
+  at("命令面板里的时段");
+  const palette = p.locator("[data-command-palette]");
+  // 在命令面板里搜一个说法，点它对应的命令；返回点之前面板上写的开关状态
+  const runCommand = async (text, id) => {
+    await p.keyboard.press("ControlOrMeta+k");
+    await palette.waitFor();
+    await palette.getByRole("combobox", { name: "搜索命令、邮箱、别名或分组" }).fill(text);
+    const option = palette.locator('[data-command="' + id + '"]');
+    await option.waitFor();
+    const state = await option.getAttribute("data-command-state");
+    await option.click();
+    await palette.waitFor({ state: "detached" });
+    return state;
+  };
+  assert(await runCommand("最近一小时", "filterLast1h") === "off", "没按时段筛选时面板里应显示没开");
+  await until(async () => await periodButton.innerText() === "最近 1 小时", "执行后按最近 1 小时筛选");
+  assert(await runCommand("一周", "filterLast7d") === "off", "换一个时段之前，最近 7 天应显示没开");
+  await until(async () => await periodButton.innerText() === "最近 7 天", "执行后换成最近 7 天");
+  assert(await runCommand("一周", "filterLast7d") === "on", "正在按最近 7 天筛选时面板里应显示开着");
+  await until(async () => await periodButton.innerText() === "时间" && !(await periodClear.count()), "再执行一次就不按时间筛选");
+  await shows(await expect({}), "收尾");
 
   } catch (error) {
     throw Error("阶段「" + stage + "」失败：" + error.message);

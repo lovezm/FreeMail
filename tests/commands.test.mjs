@@ -136,7 +136,7 @@ test("每个快捷键和命令的文案都写了", () => {
   }
   const commands = ["receiveCurrent", "receiveAll", "readAll", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
     "filterUnread", "filterToday", "filterVerification", "filterClear", "focusMailSearch", "focusAccountSearch",
-    "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "showShortcuts"];
+    "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
   for (const id of commands) {
     assert.ok(zh.commands.items[id]?.title, "缺少命令标题：" + id);
     assert.ok(zh.commands.items[id]?.keywords, "缺少检索词：" + id);

@@ -35,6 +35,14 @@ pub enum Error {
     #[error("操作已取消")]
     Cancelled,
 
+    /// 备份文件的密码校验值对不上。和 `BackupCorrupt` 分开，界面据此给出不同的说明
+    #[error("备份密码不正确")]
+    BackupPassword,
+
+    /// 备份文件的结构、认证标签或内容核对不上：被截断、被改动或者本来就坏了
+    #[error("备份文件已损坏或被改动，无法恢复")]
+    BackupCorrupt,
+
     #[error("读写文件失败：{0}")]
     Io(#[from] std::io::Error),
 }
@@ -53,6 +61,8 @@ impl Error {
             Error::Protocol(_) => "protocol",
             Error::NotFound => "not_found",
             Error::Cancelled => "cancelled",
+            Error::BackupPassword => "backup_password",
+            Error::BackupCorrupt => "backup_corrupt",
             Error::Io(_) => "io",
         }
     }

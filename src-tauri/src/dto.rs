@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use freemail_core::backup::BackupSummary;
 use freemail_core::export::Exported;
 use freemail_core::imap::check::{ConnTestReport, ConnTestStep};
 use freemail_core::imap::conn::Stage;
@@ -13,7 +14,7 @@ use freemail_core::model::{
 use freemail_core::proxy::ProxyRoute;
 use freemail_core::service::{
     AccountEdit, AccountSecrets, DomainCount, ImapConfigInput, ImportChoice, ImportOptions, ImportPick,
-    ImportPreview, PreviewRow, ServerCount,
+    ImportPreview, PreviewRow, RestoreReport, ServerCount,
 };
 use serde::{Deserialize, Serialize};
 
@@ -690,6 +691,50 @@ impl From<ConnTestReport> for ConnTestReportDto {
             steps: report.steps.into_iter().map(Into::into).collect(),
             error: report.error,
             folders: report.folders,
+        }
+    }
+}
+
+// ---------- 备份与恢复 ----------
+
+/// 生成备份的结果。保存对话框里选了取消时 `saved` 为假，其余字段为空。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSaveDto {
+    pub saved: bool,
+    pub path: Option<String>,
+    pub bytes: u64,
+    pub summary: Option<BackupSummary>,
+    /// 本机已经解不开、原样放进备份的值的个数
+    pub unreadable: u64,
+}
+
+/// 选中的备份文件：界面只拿到编号，恢复时凭编号找回路径。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedBackupDto {
+    pub id: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// 恢复的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResultDto {
+    pub summary: BackupSummary,
+    pub pre_restore_dir: String,
+    pub unreadable: u64,
+    pub local_api_disabled: bool,
+}
+
+impl From<RestoreReport> for RestoreResultDto {
+    fn from(report: RestoreReport) -> Self {
+        Self {
+            summary: report.summary,
+            pre_restore_dir: report.pre_restore_dir.display().to_string(),
+            unreadable: report.unreadable,
+            local_api_disabled: report.local_api_disabled,
         }
     }
 }

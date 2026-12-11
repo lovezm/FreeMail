@@ -13,7 +13,7 @@ use crate::receive::MailRow;
 use crate::secrets::Sealed;
 use crate::{Error, Result};
 
-const TARGET_CONTEXT: &[u8] = b"freemail:forward-target:1";
+pub(super) const TARGET_CONTEXT: &[u8] = b"freemail:forward-target:1";
 /// 等着发的超过这么久就不发了：程序关着、网络一直不通的时候，过时的验证码发出去也没用。
 pub(crate) const PENDING_TTL_MS: i64 = 60 * 60 * 1000;
 /// 结束了的投递记录留这么久。它只用来去重，而一天以前的邮件本来就不会再被选中。

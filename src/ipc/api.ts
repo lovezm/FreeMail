@@ -7,6 +7,10 @@ import type {
   AccountSecrets,
   AccountUpdateResult,
   AliasInput,
+  BackupEstimate,
+  BackupInspect,
+  BackupProgress,
+  BackupSaveResult,
   ConnTestReport,
   ExportCopyResult,
   ExportSaveResult,
@@ -35,6 +39,7 @@ import type {
   MsLoginFinishedEvent,
   MsLoginStartOptions,
   OutgoingMail,
+  PickedBackup,
   ProxyEntry,
   ProxyImportReport,
   ProxyRoute,
@@ -48,6 +53,7 @@ import type {
   ReceiveSettings,
   SeenOutcome,
   ReadAllOutcome,
+  RestoreResult,
   ServerDto,
   ServerInput,
   ServerSaveResult,
@@ -75,6 +81,8 @@ export interface ApiEvents {
   "mail://open": { mail: MailRow | null };
   /** 转发规则有增删改，或者后台发了转发、规则的最近结果变了 */
   "forward://changed": null;
+  /** 备份、校验或恢复的进度 */
+  "backup://progress": BackupProgress;
 }
 
 export interface Api {
@@ -82,6 +90,22 @@ export interface Api {
   appVersion(): Promise<string>;
   checkAppUpdate(): Promise<UpdateCheckResult>;
   openAppReleases(): Promise<void>;
+
+  // ---------- 整库备份与恢复 ----------
+  /** 估算备份大小和上次备份的时间 */
+  backupEstimate(): Promise<BackupEstimate>;
+  /** 先查密码规则，再弹保存对话框并生成备份；选了取消时 saved 为 false。进度走 backup://progress */
+  backupCreate(password: string, includeMail: boolean): Promise<BackupSaveResult>;
+  /** 取消正在进行的备份、校验或恢复；恢复到了替换那一步就不能再取消 */
+  backupCancel(): Promise<void>;
+  /** 弹出选择对话框选一个备份文件；用户取消时返回 null */
+  backupPick(): Promise<PickedBackup | null>;
+  /** 核对密码并把整份备份解一遍校验（不落盘），返回概要 */
+  backupInspect(id: string, password: string): Promise<BackupInspect>;
+  /** 用选中的备份整库替换当前数据。expectedCreatedAt 是确认前看到的创建时间 */
+  backupRestore(id: string, password: string, expectedCreatedAt: number): Promise<RestoreResult>;
+  /** 恢复完成后重启程序 */
+  appRestart(): Promise<void>;
 
   // ---------- 别名簿（本机的对应关系，不在服务商那里创建或修改别名） ----------
   aliasList(): Promise<MailAlias[]>;

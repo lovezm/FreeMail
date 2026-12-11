@@ -93,7 +93,8 @@ pub async fn apply(state: &Arc<AppState>, changed: Changed) -> LocalApiStatus {
     }
     let status = match state.core.local_api_settings() {
         Err(error) => LocalApiStatus { error: Some(error.to_string()), ..Default::default() },
-        Ok(settings) if !settings.enabled => LocalApiStatus::default(),
+        // 正在恢复备份时不开：恢复成功后要重启，失败时恢复流程会再调一次
+        Ok(settings) if !settings.enabled || state.backup.restoring() => LocalApiStatus::default(),
         Ok(settings) => match listen(&settings).await {
             Err(error) => LocalApiStatus { error: Some(error), ..Default::default() },
             Ok(listeners) => {
@@ -269,8 +270,19 @@ async fn answer(context: &Context, request: Request<Incoming>) -> Response<Full<
     response
 }
 
+/// 停止监听，等监听任务退出，状态记为未运行。设置不动。恢复备份前调用。
+pub async fn stop(state: &Arc<AppState>) {
+    let server = &state.local_api;
+    let mut running = server.running.lock().await;
+    if let Some(old) = running.take() {
+        let _ = old.stop.send(true);
+        let _ = old.task.await;
+    }
+    *server.status.lock().unwrap_or_else(|e| e.into_inner()) = LocalApiStatus::default();
+}
+
 /// 通知界面：账号的未读数和邮件列表可能变了。
-fn notifier(app: &AppHandle) -> Changed {
+pub(crate) fn notifier(app: &AppHandle) -> Changed {
     let app = app.clone();
     Arc::new(move || {
         let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());

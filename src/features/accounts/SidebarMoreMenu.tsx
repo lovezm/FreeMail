@@ -1,6 +1,6 @@
 import { useId, useRef, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AtSign, Command, Ellipsis, Keyboard, Network, Plug, Send, Server } from "lucide-react";
+import { AtSign, Command, DatabaseBackup, Ellipsis, Keyboard, Network, Plug, Send, Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -17,7 +17,7 @@ const PALETTE = shortcutDef("palette");
 const HELP = shortcutDef("help");
 
 /**
- * 侧栏顶部的「更多」：邮局服务器管理、别名簿、本地 API 服务、转发规则、代理池，以及命令面板和快捷键说明。
+ * 侧栏顶部的「更多」：邮局服务器管理、别名簿、本地 API 服务、转发规则、代理池、备份与恢复，以及命令面板和快捷键说明。
  * 本地 API 的运行记号和转发失败的红点合到按钮上一个圆点里，不打开菜单也看得到；本地 API 没运行的原因写在菜单项下面，
  * 转发那一项下面只提示有规则没发成，具体原因在转发规则窗口里每条规则的结果上。
  */
@@ -80,6 +80,9 @@ export function SidebarMoreMenu({ triggerRef }: { triggerRef: RefObject<HTMLButt
       </DropdownMenuItem>
       <DropdownMenuItem data-more-item="proxyPool" onSelect={later(() => useUi.getState().openProxyPool())}>
         <Network />{t("proxy.pool.title")}
+      </DropdownMenuItem>
+      <DropdownMenuItem data-more-item="backup" onSelect={later(() => useUi.getState().openBackup())}>
+        <DatabaseBackup />{t("backup.title")}
       </DropdownMenuItem>
       <DropdownMenuSeparator />
       <DropdownMenuItem data-more-item="palette" aria-keyshortcuts={ariaShortcut(PALETTE, isMac)} onSelect={later(() => useUi.getState().openPalette())}>

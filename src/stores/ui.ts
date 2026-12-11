@@ -84,6 +84,8 @@ interface UiState {
   aliasBook: AliasBookOptions | null;
   /** 收发设置窗口；邮件列表顶部的按钮和命令面板都能打开它 */
   receiveSettingsOpen: boolean;
+  /** 备份与恢复窗口；侧栏的「更多」菜单和命令面板都能打开它 */
+  backupOpen: boolean;
   /** 命令面板 */
   paletteOpen: boolean;
   /** 键盘快捷键说明窗口 */
@@ -137,6 +139,8 @@ interface UiState {
   closeAliasBook(): void;
   openReceiveSettings(): void;
   closeReceiveSettings(): void;
+  openBackup(): void;
+  closeBackup(): void;
   openPalette(): void;
   closePalette(): void;
   openShortcutHelp(): void;
@@ -178,6 +182,7 @@ export const useUi = create<UiState>()(
       serverManagerOpen: false,
       aliasBook: null,
       receiveSettingsOpen: false,
+      backupOpen: false,
       paletteOpen: false,
       shortcutHelpOpen: false,
       collapsedGroups: [],
@@ -285,6 +290,8 @@ export const useUi = create<UiState>()(
       closeAliasBook: () => set({ aliasBook: null }),
       openReceiveSettings: () => set({ receiveSettingsOpen: true }),
       closeReceiveSettings: () => set({ receiveSettingsOpen: false }),
+      openBackup: () => set({ backupOpen: true }),
+      closeBackup: () => set({ backupOpen: false }),
       openPalette: () => set({ paletteOpen: true }),
       closePalette: () => set({ paletteOpen: false }),
       openShortcutHelp: () => set({ shortcutHelpOpen: true }),

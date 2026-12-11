@@ -87,7 +87,10 @@ pub fn start(app: &AppHandle, state: Arc<AppState>) {
     let signal = state.core.forward_signal();
     tauri::async_runtime::spawn(async move {
         loop {
-            if let Err(error) = state.core.forward_dispatch().await {
+            // 正在恢复备份：不发，重启后按新的库重新开始
+            if !state.backup.restoring()
+                && let Err(error) = state.core.forward_dispatch().await
+            {
                 eprintln!("发送新邮件转发时出错：{}", error.code());
             }
             tokio::select! {

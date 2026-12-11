@@ -1273,6 +1273,10 @@
         "title": "收发设置",
         "keywords": "设置 并发 默认代理 自动收取 间隔 通知 托盘 只收最近 settings"
       },
+      "openBackup": {
+        "title": "备份与恢复",
+        "keywords": "备份 恢复 导出 导入 迁移 换电脑 重装 backup restore migrate"
+      },
       "showShortcuts": {
         "title": "键盘快捷键",
         "keywords": "快捷键 按键 帮助 查看键盘快捷键 keyboard shortcuts help"
@@ -1317,5 +1321,102 @@
     "noCode": "这封邮件里没有认出验证码",
     "noScope": "当前范围里没有邮箱",
     "receiveBusy": "正在收取，等这一轮结束"
+  },
+  "backup": {
+    "title": "备份与恢复",
+    "intro": "把账号、凭据和设置加密存成一个文件，换电脑或重装以后用它恢复。",
+    "tabsLabel": "备份或恢复",
+    "tabs": {
+      "backup": "备份",
+      "restore": "恢复"
+    },
+    "includes": "包含：账号与凭据、分组、邮局、代理池、别名簿、转发规则、本地 API 和收发设置。不包含栏宽、分组折叠这些本机界面偏好。",
+    "includeMail": "包含已缓存的邮件",
+    "includeMailHint": "约 {{size}}，{{count}} 封；不包含时约 {{small}}，恢复后邮件需要重新收取",
+    "estimating": "正在估算大小…",
+    "estimateFailed": "估算大小失败：{{reason}}",
+    "estimate": "预计约 {{size}}",
+    "password": "备份密码",
+    "passwordAgain": "再输一次",
+    "showPassword": "显示密码",
+    "hidePassword": "隐藏密码",
+    "tooShort": "至少 10 个字符",
+    "mismatch": "两次输入的密码不一致",
+    "blank": "不能全是空白",
+    "strengthLabel": "密码强度：{{level}}",
+    "strength": {
+      "0": "太短",
+      "1": "弱",
+      "2": "一般",
+      "3": "强"
+    },
+    "weakHint": "可以用几个词连成一句话，又长又好记",
+    "spaceHint": "密码首尾有空格，恢复时也要原样输入",
+    "forgetWarning": "忘记备份密码就无法恢复，FreeMail 也找不回。",
+    "create": "选择位置并生成备份",
+    "cancel": "取消",
+    "cancelling": "正在取消…",
+    "cancelled": "已取消，没有生成文件",
+    "preparing": "正在准备…",
+    "progressCount": "已处理 {{done}} / 共 {{total}}",
+    "phase": {
+      "snapshot": "正在拍数据库快照",
+      "prepare": "正在加密凭据和设置",
+      "compact": "正在压实快照",
+      "write": "正在写入备份文件",
+      "verify": "正在校验备份文件",
+      "drain": "正在等本轮收取结束",
+      "decrypt": "正在解密备份文件",
+      "upgrade": "正在升级数据库结构",
+      "check": "正在检查数据完整性",
+      "replace": "正在替换当前数据"
+    },
+    "done": "备份已生成",
+    "savedTo": "保存在 {{path}}（{{size}}）",
+    "unreadable": "有 {{count}} 项数据本机已无法解密，已原样放进备份，恢复后同样无法使用",
+    "lastBackup": "上次备份：{{time}}",
+    "neverBackedUp": "还没有备份过",
+    "again": "再生成一份",
+    "restore": {
+      "intro": "用备份文件替换当前的全部数据。恢复之前会先读取并校验整份备份。",
+      "pick": "选择备份文件",
+      "change": "换一个",
+      "password": "备份密码",
+      "read": "读取备份",
+      "readCancelled": "已取消读取",
+      "errors": {
+        "password": "备份密码不正确，注意区分大小写；忘记密码就无法恢复",
+        "corrupt": "这个备份文件已损坏或被改动过，无法恢复，请换一份备份"
+      },
+      "summary": "备份概要",
+      "createdAt": "备份时间",
+      "appVersion": "程序版本",
+      "dbVersion": "数据库版本",
+      "dbVersionValue": "第 {{version}} 版",
+      "willUpgrade": "第 {{version}} 版，恢复时会自动升级到第 {{current}} 版",
+      "accounts": "账号",
+      "groups": "分组",
+      "servers": "邮局",
+      "proxies": "代理",
+      "aliases": "别名",
+      "forwardRules": "转发规则",
+      "mails": "邮件",
+      "mailsIncluded": "含 {{count}} 封",
+      "mailsExcluded": "不含，恢复后需重新收取",
+      "next": "恢复这份备份",
+      "confirmTitle": "确认恢复",
+      "confirmText": "恢复会替换当前全部数据：现有的 {{current}} 个账号、邮件和设置都会被备份里的内容取代。恢复前的数据会自动另存一份到程序数据目录下的 pre-restore-时间 文件夹。",
+      "confirmCheck": "我明白恢复会替换当前全部数据",
+      "confirm": "确认恢复",
+      "noCancel": "正在替换，不能再取消",
+      "cancelled": "已取消恢复，当前数据没有改动",
+      "done": "恢复完成",
+      "preRestore": "恢复前的数据已另存到：",
+      "localApiOff": "本地 API 服务已关闭，需要时在侧栏「更多」菜单的「本地 API 服务」里重新开启。",
+      "unreadable": "备份里有 {{count}} 项数据在原机器上就已无法解密，恢复后同样无法使用",
+      "restartHint": "重启以后才会用上恢复的数据；在这之前其他操作都不可用。",
+      "restart": "立即重启",
+      "restarting": "正在重启…"
+    }
   }
 }

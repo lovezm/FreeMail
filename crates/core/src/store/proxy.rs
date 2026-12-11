@@ -11,7 +11,7 @@ use crate::receive::DefaultRoute;
 use crate::secrets::Sealed;
 use crate::{Error, Result};
 
-const PROXY_CONTEXT: &[u8] = b"freemail:proxy:1";
+pub(super) const PROXY_CONTEXT: &[u8] = b"freemail:proxy:1";
 const PROXY_NOTE_MAX_CHARS: usize = 64;
 
 /// "这个邮箱现在是从代理池分配的"。`a` 是 accounts，`g` 是它左连接的 groups，

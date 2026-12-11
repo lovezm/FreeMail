@@ -15,3 +15,9 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# 备份密码的密钥派生（Argon2id，64 MiB）在未优化的开发和测试构建下要好几秒，单独开优化；正式构建不受影响
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

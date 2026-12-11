@@ -1,6 +1,7 @@
 //! FreeMail 桌面外壳。这里只做三件事：启动、把核心库的操作注册成命令、把进度推给界面。
 
 mod auto_receive;
+mod backup;
 mod commands;
 mod mail_clipboard;
 mod translation;
@@ -53,9 +54,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 设置里开了「留在托盘」时，关主窗口只是把它藏起来，程序接着在后台收取
+            // 设置里开了「留在托盘」时，关主窗口只是把它藏起来，程序接着在后台收取。
+            // 恢复完备份、等着重启时不藏：留在托盘里的程序数据库只读、后台全停，没有意义
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
+                && !window.app_handle().state::<std::sync::Arc<AppState>>().backup.restored()
                 && auto_receive::keeps_in_tray(window.app_handle())
             {
                 api.prevent_close();
@@ -63,6 +66,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            backup::backup_estimate,
+            backup::backup_create,
+            backup::backup_cancel,
+            backup::backup_pick,
+            backup::backup_inspect,
+            backup::backup_restore,
+            backup::app_restart,
             updates::check_app_update,
             updates::open_app_releases,
             receive::receive_start,

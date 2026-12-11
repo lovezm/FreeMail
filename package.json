@@ -12,6 +12,7 @@
     "test:commands": "node --test tests/commands.test.mjs",
     "test:aliases": "node --test tests/aliases.test.mjs",
     "test:import": "node --test tests/import-parse.test.mjs",
+    "test:backup": "node --test tests/backup.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

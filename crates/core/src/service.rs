@@ -2,6 +2,9 @@
 //! 界面层（Tauri 外壳）只调用这里的方法。
 
 mod alias;
+mod backup;
+#[cfg(test)]
+mod backup_tests;
 mod forward;
 #[cfg(test)]
 mod forward_tests;
@@ -17,6 +20,7 @@ pub use importing::{
     DomainCount, ImportChoice, ImportInserted, ImportOptions, ImportPick, ImportPreview, PreviewRow, RowKind,
     RowStatus, ServerCount,
 };
+pub use backup::{BackupInspect, BackupOptions, BackupReport, RestoreReport};
 pub use receiving::SeenOutcome;
 pub use token_status::TokenStatus;
 
@@ -124,6 +128,8 @@ impl Core {
     pub fn open(data_dir: &Path, key_store: &dyn KeyStore) -> Result<Self> {
         let cipher = Cipher::load_or_create(key_store)?;
         let store = Arc::new(Store::open(&data_dir.join("freemail.db"), cipher)?);
+        // 上次备份或恢复到一半时退出留下的工作目录
+        backup::sweep_stale_work_dirs(data_dir);
         let http: Arc<dyn HttpClient> = Arc::new(ReqwestClient::new()?);
         let tester = Arc::new(LiveTester::new(http.clone()));
         Ok(Self::with_parts(store, http, tester))

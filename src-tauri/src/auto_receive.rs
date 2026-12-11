@@ -109,6 +109,10 @@ pub fn start(app: &AppHandle, state: Arc<AppState>) {
                 _ = state.auto.wake.notified() => {}
             }
             pause = TICK;
+            // 正在恢复备份：这期间不收，重启后按新的库重新开始
+            if state.backup.restoring() {
+                continue;
+            }
             let forced = state.auto.forced.swap(false, Ordering::Relaxed);
             let settings = match state.core.receive_settings() {
                 Ok(settings) => settings,
@@ -340,6 +344,10 @@ fn place_tray(app: &AppHandle, settings: &ReceiveSettings) -> tauri::Result<()> 
 /// 托盘菜单里的暂停或恢复：改的就是收发设置里的总开关，界面上看到的是同一个。
 fn toggle_auto_receive(app: &AppHandle) {
     let state = app.state::<Arc<AppState>>();
+    // 正在恢复备份时数据库不再写入
+    if state.backup.restoring() {
+        return;
+    }
     let saved = state.core.receive_settings().and_then(|mut settings| {
         settings.auto_receive = !settings.auto_receive;
         state.core.save_receive_settings(settings)

@@ -13,9 +13,9 @@ use crate::secrets::Sealed;
 use crate::verification::{self, Verification};
 use crate::{Error, Result};
 
-const SETTINGS_CONTEXT: &[u8] = b"freemail:receive-settings:1";
+pub(super) const SETTINGS_CONTEXT: &[u8] = b"freemail:receive-settings:1";
 
-fn body_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
+pub(super) fn body_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
     // 长度前缀避免文件夹名与远端标识发生分隔符歧义。
     format!(
         "mail-body:{account_id}:{}:{folder}{remote_id}",
@@ -25,14 +25,14 @@ fn body_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
 }
 
 // 与旧文本、其他账号、文件夹、远端标识及收取端点作密码学上的区分。
-fn content_context(account_id: i64, folder: &str, remote: &str, source: &str) -> Vec<u8> {
+pub(super) fn content_context(account_id: i64, folder: &str, remote: &str, source: &str) -> Vec<u8> {
     let mut ctx = format!("mail-content-v2:{}:{source}:", source.len()).into_bytes();
     ctx.extend(body_context(account_id, folder, remote));
     ctx
 }
 
 /// 识别结果的关联数据：和账号、文件夹、远端标识绑在一起，挪到别的邮件上解不开。
-fn verification_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
+pub(super) fn verification_context(account_id: i64, folder: &str, remote_id: &str) -> Vec<u8> {
     let mut ctx = b"mail-verification:1:".to_vec();
     ctx.extend(body_context(account_id, folder, remote_id));
     ctx

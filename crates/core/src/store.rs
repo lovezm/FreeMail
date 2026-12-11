@@ -2,6 +2,7 @@
 
 mod mail;
 mod alias;
+pub(crate) mod backup;
 pub(crate) mod forward;
 mod proxy;
 
@@ -43,6 +44,11 @@ const MIGRATIONS: &[Migration] = &[
 enum Migration {
     Schema(&'static str),
     SchemaAndProviders(&'static str),
+}
+
+/// 当前程序认识的数据库结构版本，即升级脚本的个数。备份文件里记的就是它。
+pub fn schema_version() -> usize {
+    MIGRATIONS.len()
 }
 
 const PROVIDERS_JSON: &str = include_str!("../../../shared/mail-providers.json");

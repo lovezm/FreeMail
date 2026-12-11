@@ -690,3 +690,63 @@ export interface MailQuery {
   /** 只看认出了验证码或验证链接的 */
   verification: boolean;
 }
+
+// ---------- 整库备份与恢复 ----------
+
+/** 备份、校验、恢复的阶段：拍快照、换钥、压实、写文件、校验、解密、升级、检查、替换 */
+export type BackupPhase = "snapshot" | "prepare" | "compact" | "write" | "verify" | "drain" | "decrypt" | "upgrade" | "check" | "replace";
+export interface BackupProgress { phase: BackupPhase; done: number; total: number }
+/** 生成备份前的估算 */
+export interface BackupEstimate {
+  accounts: number;
+  mails: number;
+  /** 整个数据库实际占用的字节数 */
+  totalBytes: number;
+  /** 其中邮件缓存占的字节数；不含邮件时约为 totalBytes - mailBytes */
+  mailBytes: number;
+  /** 上次生成备份的时间；恢复过的库里是所恢复那份备份的生成时间 */
+  lastBackupAt: number | null;
+}
+/** 备份文件头里的概要，没有密码看不到 */
+export interface BackupSummary {
+  format: number;
+  appVersion: string;
+  dbVersion: number;
+  createdAt: number;
+  includesMail: boolean;
+  accounts: number;
+  groups: number;
+  servers: number;
+  proxies: number;
+  aliases: number;
+  forwardRules: number;
+  mails: number;
+  payloadLen: number;
+}
+export interface BackupSaveResult {
+  /** 保存对话框里选了取消时为 false，其余字段为空 */
+  saved: boolean;
+  path: string | null;
+  bytes: number;
+  summary: BackupSummary | null;
+  /** 本机已经解不开、原样放进备份的值的个数 */
+  unreadable: number;
+}
+/** 选中的备份文件。界面只拿到编号，恢复时凭编号找回文件 */
+export interface PickedBackup { id: string; name: string; bytes: number }
+export interface BackupInspect {
+  summary: BackupSummary;
+  /** 当前程序的数据库版本：备份比它旧时恢复会自动升级 */
+  currentDbVersion: number;
+  /** 当前库里的账号数，恢复后都会被备份里的内容取代 */
+  currentAccounts: number;
+}
+export interface RestoreResult {
+  summary: BackupSummary;
+  /** 恢复前的数据另存在这个目录里 */
+  preRestoreDir: string;
+  /** 备份里就已经解不开的值的个数 */
+  unreadable: number;
+  /** 备份里本地 API 是开着的，恢复时关掉了 */
+  localApiDisabled: boolean;
+}

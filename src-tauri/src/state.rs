@@ -33,6 +33,8 @@ pub const EVENT_RECEIVE_SETTINGS_CHANGED: &str = "receive://settings";
 pub const EVENT_MAIL_OPEN: &str = "mail://open";
 /// 转发规则有增删改，或者后台发了转发、规则的最近结果变了
 pub const EVENT_FORWARD_CHANGED: &str = "forward://changed";
+/// 备份、校验或恢复的进度
+pub const EVENT_BACKUP_PROGRESS: &str = "backup://progress";
 
 pub struct AppState {
     pub core: Core,
@@ -41,6 +43,8 @@ pub struct AppState {
     pub(crate) local_api: crate::local_api::Server,
     /// 后台自动收取：叫醒定时任务的开关，和发出去的通知各自对应哪封邮件
     pub(crate) auto: crate::auto_receive::AutoReceive,
+    /// 整库备份与恢复：正在跑的任务、选中的文件、恢复期间挡住后台任务的开关
+    pub(crate) backup: crate::backup::BackupState,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
@@ -55,6 +59,7 @@ impl AppState {
             receive_job: Mutex::new(None),
             local_api: Default::default(),
             auto: Default::default(),
+            backup: Default::default(),
             probing: Mutex::new(HashSet::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),
@@ -110,6 +115,16 @@ pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> S
 
     let job = job_id.clone();
     tauri::async_runtime::spawn(async move {
+        // 正在恢复备份：不再动数据库，清掉标记直接结束
+        if state.backup.restoring() {
+            let mut probing = state.probing.lock().unwrap();
+            for id in &ids {
+                probing.remove(id);
+            }
+            drop(probing);
+            let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+            return;
+        }
         let total = ids.len();
         let mut done = 0;
         let mut ok = 0;

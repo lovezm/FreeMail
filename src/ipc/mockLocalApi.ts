@@ -37,12 +37,14 @@ function statusOf(settings: LocalApiSettings): LocalApiStatus {
   return { running: true, address: `${settings.host.includes(":") ? `[${settings.host}]` : settings.host}:${settings.port}`, error: null };
 }
 
-export function createMockLocalApi(): Pick<Api, "localApiState" | "localApiSave" | "localApiNewKey" | "localApiToken"> {
+/** 另外给出 enabled()：设置里是不是开着。模拟的备份生成时记下它（真实的备份里带着这份设置） */
+export function createMockLocalApi(): Pick<Api, "localApiState" | "localApiSave" | "localApiNewKey" | "localApiToken"> & { enabled(): boolean } {
   let settings: LocalApiSettings = { enabled: false, host: "0.0.0.0", port: 18765, auth: "token", key: newKey() };
   const state = (): LocalApiState => ({ settings: { ...settings }, status: statusOf(settings) });
   // 地址里带 ?localApiFail=1 时，开头两次读取设置失败（侧栏按钮一次、打开窗口一次），用来看窗口的出错和重试
   let failures = new URLSearchParams(location.search).get("localApiFail") === "1" ? 2 : 0;
   return {
+    enabled: () => settings.enabled,
     async localApiState() {
       if (failures > 0) { failures -= 1; throw { code: "db", message: "模拟：读取本地 API 设置失败" } satisfies AppError; }
       return state();

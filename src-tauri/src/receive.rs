@@ -26,6 +26,10 @@ pub fn backfill_verifications(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn_blocking(move || {
         let mut batches = 0usize;
         loop {
+            // 正在恢复备份：等着。恢复完成会重启，重启后接着补；恢复失败或取消不会重启，这里接着补
+            if !state.backup.wait_out_restore() {
+                break;
+            }
             match state.core.scan_verifications(BACKFILL_BATCH) {
                 Ok(0) => break,
                 Ok(_) => {
@@ -75,8 +79,16 @@ fn job(state: &AppState) -> MutexGuard<'_, Option<ReceiveJob>> {
     state.receive_job.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 占住收取任务的位置。同一时间只跑一批：已有任务在跑时不占，返回 `busy`。
+/// 有收取任务正在跑。恢复备份前据此等这一轮结束。
+pub(crate) fn is_running(state: &AppState) -> bool {
+    job(state).as_ref().is_some_and(|j| j.running)
+}
+
+/// 占住收取任务的位置。同一时间只跑一批：已有任务在跑时不占，返回 `busy`。恢复备份期间也不占。
 pub(crate) fn claim(state: &AppState, total: usize, mode: ReceiveMode, auto: bool) -> CommandResult<ReceiveJob> {
+    if state.backup.restoring() {
+        return Err(AppError::new("busy", "正在恢复备份，请等恢复完成"));
+    }
     let snapshot = ReceiveJob {
         id: state.next_id("receive"),
         mode,

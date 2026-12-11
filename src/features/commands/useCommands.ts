@@ -16,7 +16,8 @@ export type CommandId =
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
   | "filterUnread" | "filterToday" | "filterVerification" | "filterClear" | "focusMailSearch" | "focusAccountSearch"
   | "addAccount" | "addMicrosoft" | "importAccounts" | "createGroup"
-  | "openServers" | "openAliases" | "openLocalApi" | "openForward" | "openProxyPool" | "openReceiveSettings" | "showShortcuts";
+  | "openServers" | "openAliases" | "openLocalApi" | "openForward" | "openProxyPool" | "openReceiveSettings" | "openBackup"
+  | "showShortcuts";
 
 export interface Command {
   id: CommandId;
@@ -106,6 +107,7 @@ export function useCommands(): Command[] {
       { ...item("openForward"), section: "manage", run: () => ui.openForward() },
       { ...item("openProxyPool"), section: "manage", run: () => ui.openProxyPool() },
       { ...item("openReceiveSettings"), section: "manage", run: () => ui.openReceiveSettings() },
+      { ...item("openBackup"), section: "manage", run: () => ui.openBackup() },
       { ...item("showShortcuts"), section: "manage", shortcut: "help", run: () => ui.openShortcutHelp() },
     );
     return list;

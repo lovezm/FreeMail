@@ -27,6 +27,7 @@ const ServerManager = lazy(() => import("@/features/servers/ServerManager").then
 const LocalApiDialog = lazy(() => import("@/features/local-api/LocalApiDialog").then((m) => ({ default: m.LocalApiDialog })));
 const ForwardRulesDialog = lazy(() => import("@/features/forward/ForwardRulesDialog").then((m) => ({ default: m.ForwardRulesDialog })));
 const AliasBookDialog = lazy(() => import("@/features/aliases/AliasBook").then((m) => ({ default: m.AliasBookDialog })));
+const BackupDialog = lazy(() => import("@/features/backup/BackupDialog").then((m) => ({ default: m.BackupDialog })));
 
 /**
  * 顶部一排按钮按侧栏内容宽度收放：「新建分组」「更多」「添加账号」三个，窄时收紧间距、"添加账号"只留图标。
@@ -67,6 +68,7 @@ export function AccountSidebar() {
   const localApiOpen = useUi((state) => state.localApiOpen);
   const forwardOpen = useUi((state) => state.forwardOpen);
   const aliasBook = useUi((state) => state.aliasBook);
+  const backupOpen = useUi((state) => state.backupOpen);
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
   const counts = useMemo(() => {
@@ -267,6 +269,9 @@ export function AccountSidebar() {
       </Suspense>}
       {aliasBook && <Suspense fallback={null}>
         <AliasBookDialog options={aliasBook} onClose={() => useUi.getState().closeAliasBook()} onReturnFocus={returnToMore} />
+      </Suspense>}
+      {backupOpen && <Suspense fallback={null}>
+        <BackupDialog onClose={() => useUi.getState().closeBackup()} onReturnFocus={returnToMore} />
       </Suspense>}
     </div>
   );

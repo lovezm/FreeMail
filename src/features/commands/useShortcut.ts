@@ -28,12 +28,13 @@ function areaOf(target: Element | null): Area {
 }
 
 /**
- * 按需加载的窗口（命令面板、快捷键说明、邮局服务器管理、本地 API、转发规则、别名簿）已经打开、界面可能还在加载。
+ * 按需加载的窗口（命令面板、快捷键说明、邮局服务器管理、本地 API、转发规则、别名簿、备份与恢复）已经打开、界面可能还在加载。
  * 分块还没到时 React 还会把显示推迟三百毫秒左右，这段时间按的键也是给它们的，不能落到邮件列表上
  */
 function lazyWindowOpen(): boolean {
   const ui = useUi.getState();
-  return ui.paletteOpen || ui.shortcutHelpOpen || ui.serverManagerOpen || ui.localApiOpen || ui.forwardOpen || ui.aliasBook !== null;
+  return ui.paletteOpen || ui.shortcutHelpOpen || ui.serverManagerOpen || ui.localApiOpen || ui.forwardOpen || ui.aliasBook !== null
+    || ui.backupOpen;
 }
 
 function contextOf(event: KeyboardEvent): KeyContext {

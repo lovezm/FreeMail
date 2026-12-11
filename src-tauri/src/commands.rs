@@ -23,7 +23,7 @@ use crate::dto::{
 };
 use crate::state::{
     AppState, EVENT_ACCOUNTS_CHANGED, EVENT_GROUPS_CHANGED, EVENT_MS_LOGIN_FINISHED,
-    EVENT_SERVERS_CHANGED, start_probe_job,
+    EVENT_RECEIVE_CHANGED, EVENT_SERVERS_CHANGED, start_probe_job,
 };
 
 type Shared<'a> = State<'a, Arc<AppState>>;
@@ -97,6 +97,10 @@ pub async fn account_list(state: Shared<'_>) -> CommandResult<Vec<AccountDto>> {
 #[tauri::command]
 pub async fn account_remove(app: AppHandle, state: Shared<'_>, ids: Vec<i64>) -> CommandResult<()> {
     state.core.remove_accounts(&ids)?;
+    // 收取失败名单里不再留着删掉的账号：编号会被新加的账号重复使用
+    if crate::receive::forget_accounts(&state, &ids) {
+        let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
+    }
     let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
     // 邮局的"被多少账号使用"跟着变了
     let _ = app.emit(EVENT_SERVERS_CHANGED, ());
@@ -114,6 +118,14 @@ pub async fn account_reprobe(
     }
     let job_id = start_probe_job(app, state.inner().clone(), ids);
     Ok(JobStarted { job_id })
+}
+
+/// 叫停一个通道检测任务：还没开始测的账号不再测，正在测的测完。没测的账号状态不变；新导入的账号仍是新账号，
+/// 下次启动会自动补测。编号不认识时什么也不做。
+#[tauri::command]
+pub async fn probe_cancel(state: Shared<'_>, job_id: String) -> CommandResult<()> {
+    state.cancel_probe(&job_id);
+    Ok(())
 }
 
 #[tauri::command]

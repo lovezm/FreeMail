@@ -31,6 +31,7 @@ pub use token_status::TokenStatus;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -459,8 +460,6 @@ impl Core {
         .await
     }
 
-    /// 并发探测多个账号，同时进行的不超过 `concurrency` 个。
-    /// 每完成一个调用一次 `on_done`。已被删除的账号直接跳过。
     /// 探测一个账号。探测本身出了错（凭据解不开、该走代理却没有可用的代理）也如实记到账号上，
     /// 不往外报：账号已经存下了，调用方要的是它现在的状态。
     async fn probe_or_record(&self, id: i64) -> ProbeOutcome {
@@ -478,29 +477,48 @@ impl Core {
         }
     }
 
+    /// 并发探测多个账号，同时进行的不超过 `concurrency` 个。
+    /// 每完成一个调用一次 `on_done`。已被删除的账号直接跳过。
+    ///
+    /// `cancel` 是叫停的开关，轮到一个账号时看一次：已经叫停就不再探测它，它的状态不变（新账号仍是新账号）。
+    /// 正在探测的照常测完。返回因叫停跳过了几个；已被删除的不算在内。
     pub async fn probe_many(
         &self,
         ids: Vec<i64>,
         concurrency: usize,
+        cancel: &AtomicBool,
         mut on_done: impl FnMut(ProbeReport),
-    ) {
-        let mut reports = futures::stream::iter(ids)
+    ) -> usize {
+        enum Step {
+            Done(ProbeReport),
+            Skipped,
+            Gone,
+        }
+        let mut steps = futures::stream::iter(ids)
             .map(|id| async move {
-                let email = self.store.get_account(id).ok()?.email;
+                // 先看账号还在不在，再看开关：探测期间被删掉的账号不算进跳过的数目
+                let Ok(account) = self.store.get_account(id) else { return Step::Gone };
+                if cancel.load(Ordering::SeqCst) {
+                    return Step::Skipped;
+                }
                 let outcome = self.probe_or_record(id).await;
-                Some(ProbeReport {
+                Step::Done(ProbeReport {
                     account_id: id,
-                    email,
+                    email: account.email,
                     outcome,
                 })
             })
             .buffer_unordered(concurrency.max(1));
 
-        while let Some(report) = reports.next().await {
-            if let Some(report) = report {
-                on_done(report);
+        let mut skipped = 0;
+        while let Some(step) = steps.next().await {
+            match step {
+                Step::Done(report) => on_done(report),
+                Step::Skipped => skipped += 1,
+                Step::Gone => {}
             }
         }
+        skipped
     }
 
     // ---------- 单个自定义账号 ----------
@@ -1008,8 +1026,9 @@ mod tests {
         // 混入一个不存在的编号，应当被跳过
         let mut targets = ids.clone();
         targets.push(9999);
-        core.probe_many(targets, 3, |report| reports.push(report)).await;
+        let skipped = core.probe_many(targets, 3, &AtomicBool::new(false), |report| reports.push(report)).await;
 
+        assert_eq!(skipped, 0, "没叫停时一个都不跳过，删掉的账号也不算跳过");
         assert_eq!(reports.len(), 7);
         assert!(reports.iter().all(|r| r.outcome == ProbeOutcome {
             channel: Some(Channel::Imap),
@@ -1024,6 +1043,33 @@ mod tests {
                 Some("ROTATED")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn 批量探测叫停后不再开工且删掉的账号不算跳过() {
+        let (core, store, _) = core_with(FakeTester::default());
+        let text: Vec<_> = (0..7).map(|i| four_part(&format!("u{i}@outlook.com"), "p")).collect();
+        let ids = core.import_insert(&text.join("\n"), &AUTO).unwrap().added;
+        let mut targets = ids.clone();
+        targets.push(9999);
+
+        let cancel = AtomicBool::new(false);
+        let mut reports = Vec::new();
+        // 并发 1：测完第一个就叫停，后面的都不再探测
+        let skipped = core
+            .probe_many(targets, 1, &cancel, |report| {
+                reports.push(report);
+                cancel.store(true, Ordering::SeqCst);
+            })
+            .await;
+
+        assert_eq!(reports.len(), 1, "叫停前开工的那个照常汇报");
+        assert_eq!(reports[0].account_id, ids[0]);
+        assert_eq!(skipped, 6, "跳过 6 个，不存在的编号不算");
+        for id in &ids[1..] {
+            assert_eq!(store.get_account(*id).unwrap().state, AccountState::New, "跳过的账号状态不变");
+        }
+        assert_eq!(store.get_account(ids[0]).unwrap().state, AccountState::Ok);
     }
 
     #[tokio::test]

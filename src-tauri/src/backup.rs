@@ -2,7 +2,7 @@
 //! 恢复期间挡住后台任务、恢复后重启。真正的备份和恢复在核心库的 `service/backup.rs`。
 //!
 //! 恢复的正确性靠数据库这一层兜底：替换前后一直拿着唯一那条连接的锁，替换完成后连接改成只读，
-//! 残留的写入都会失败。这里再主动停掉本地 API、等收取这一轮结束、让后台任务跳过，免得白跑网络、报一堆错。
+//! 残留的写入都会失败。这里再主动停掉本地 API、叫停收取并等正在收的收完、让后台任务跳过，免得白跑网络、报一堆错。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::dto::{AppError, BackupSaveDto, PickedBackupDto, RestoreResultDto};
-use crate::state::{AppState, EVENT_BACKUP_PROGRESS};
+use crate::state::{AppState, EVENT_BACKUP_PROGRESS, EVENT_RECEIVE_CHANGED};
 
 type Shared<'a> = State<'a, Arc<AppState>>;
 type CommandResult<T> = Result<T, AppError>;
@@ -266,7 +266,7 @@ async fn restore_failed(app: &AppHandle, state: &Arc<AppState>, job: JobGuard<'_
     error
 }
 
-/// 用选中的备份整库替换当前数据。先停本地 API、等收取这一轮结束（期间告诉界面在等什么，也能取消），
+/// 用选中的备份整库替换当前数据。先停本地 API、叫停收取并等正在收的收完（期间告诉界面在等什么，也能取消），
 /// 后台任务从此跳过；失败或取消时放开后台任务、按原设置重新开启本地 API。成功后只能重启。
 #[tauri::command]
 pub async fn backup_restore(
@@ -280,8 +280,12 @@ pub async fn backup_restore(
     let path = state.backup.picked(&id)?;
     let job = state.backup.claim()?;
     state.backup.restoring.store(true, Ordering::SeqCst);
-    // 先设恢复标记再叫停等验证码：那边是在同一把锁里查标记、登记的，两边不会错过对方
+    // 先设恢复标记再叫停等验证码和收取：那两边都是在同一把锁里查标记、登记的，两边不会错过对方
     crate::watch::halt(state.inner(), Halt::Restoring);
+    // 还没开始收的邮箱不再收，正在收的收完；下面的排空循环等的就是它们
+    if crate::receive::stop(&state, None) {
+        let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
+    }
     crate::local_api::stop(state.inner()).await;
     // 手动、自动收取占着任务位；等验证码发出的收取另有登记
     let receiving = |state: &AppState| crate::receive::is_running(state) || crate::watch::is_fetching(state);
@@ -322,7 +326,7 @@ pub async fn app_restart(app: AppHandle, state: Shared<'_>) -> CommandResult<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freemail_core::receive::ReceiveMode;
+    use freemail_core::receive::{ReceiveFolders, ReceiveMode};
 
     #[test]
     fn 选中编号对不上时报错() {
@@ -381,12 +385,14 @@ mod tests {
     fn 恢复期间收取不能开始() {
         let dir = tempfile::tempdir().unwrap();
         let app = AppState::open(dir.path(), "freemail-backup-test").unwrap();
-        assert!(crate::receive::claim(&app, 1, ReceiveMode::Sync, false).is_ok());
+        assert!(crate::receive::claim(&app, 1, ReceiveMode::Sync, ReceiveFolders::Incoming, false).is_ok());
         assert!(crate::receive::is_running(&app));
         let dir = tempfile::tempdir().unwrap();
         let app = AppState::open(dir.path(), "freemail-backup-test").unwrap();
         app.backup.restoring.store(true, Ordering::SeqCst);
-        let Err(refused) = crate::receive::claim(&app, 1, ReceiveMode::Sync, true) else { panic!("恢复期间不应占住收取") };
+        let Err(refused) = crate::receive::claim(&app, 1, ReceiveMode::Sync, ReceiveFolders::Incoming, true) else {
+            panic!("恢复期间不应占住收取")
+        };
         assert_eq!((refused.code.as_str(), refused.message.as_str()), ("busy", "正在恢复备份，请等恢复完成"));
         assert!(!crate::receive::is_running(&app));
     }

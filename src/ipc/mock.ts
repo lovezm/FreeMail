@@ -5,6 +5,8 @@
 //   ?empty=1     以零账号、零分组启动；保留默认邮局，与新建数据库一致
 //   ?fail=0.5    随机失败的概率（0 到 1），默认 0.2；fail=1 表示必定失败，fail=0 表示从不失败
 //               （“保存为文件”时模拟用户点取消，用的也是这个概率）
+//   ?probeMs=400 每个账号的通道检测固定用这么久（毫秒）；不给时按账号数随机 60 到 560 毫秒
+//   ?receiveMs=1200 每个邮箱收取用多久（毫秒），缺省 420，见 mockReceive.ts
 //
 // 另外有几个固定的触发方式，方便稳定复现错误态：
 //   · 服务器地址包含 "timeout" 或 "bad"：连接这一步失败
@@ -61,6 +63,7 @@ function numberParam(name: string, fallback: number): number {
 }
 
 const FAIL_RATE = Math.min(1, Math.max(0, numberParam("fail", 0.2)));
+const PROBE_MS = Math.max(0, numberParam("probeMs", 0));
 const SEED_COUNT = params.get("empty") === "1" ? 0 : Math.max(0, Math.floor(numberParam("count", 42)));
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -509,11 +512,16 @@ function applyProbe(account: MockAccount, outcome: ProbeOutcome): void {
   if (!authFailed && account.provider === "microsoft") account.channel = null;
 }
 
+/** 进行中的模拟探测任务，值是叫停标记。和后端一样：叫停以后没开始测的不再测，正在测的测完 */
+const probeJobs = new Map<string, { cancelled: boolean }>();
+
 /** 启动一个模拟探测任务：把账号标为探测中，然后逐个延时出结果并发出进度事件。 */
 function startProbeJob(ids: number[]): string {
   const jobId = uid("probe");
   const total = ids.length;
   const fast = total > 30;
+  const control = { cancelled: false };
+  probeJobs.set(jobId, control);
   for (const id of ids) {
     const account = accounts.find((a) => a.id === id);
     if (account) account.probing = true;
@@ -523,8 +531,20 @@ function startProbeJob(ids: number[]): string {
     let done = 0;
     let ok = 0;
     let failed = 0;
-    for (const id of ids) {
-      await sleep(fast ? between(60, 160) : between(220, 560));
+    let stopped = 0;
+    for (const [index, id] of ids.entries()) {
+      // 叫停了：剩下的不再测，状态不变，清掉探测中的标记
+      if (control.cancelled) {
+        for (const rest of ids.slice(index)) {
+          const account = accounts.find((a) => a.id === rest);
+          if (!account) continue;
+          account.probing = false;
+          stopped += 1;
+        }
+        emit("accounts://changed", null);
+        break;
+      }
+      await sleep(PROBE_MS > 0 ? PROBE_MS : fast ? between(60, 160) : between(220, 560));
       const account = accounts.find((a) => a.id === id);
       done += 1;
       // 探测途中被删除的账号：记为失败，保证进度能走完。
@@ -558,7 +578,8 @@ function startProbeJob(ids: number[]): string {
       });
       emit("accounts://changed", null);
     }
-    emit("probe://finished", { jobId, total, ok, failed });
+    probeJobs.delete(jobId);
+    emit("probe://finished", { jobId, total, ok, failed, stopped });
     emit("accounts://changed", null);
   })();
 
@@ -1072,7 +1093,7 @@ const forward = createMockForward(() => accounts, () => groups, () => proxyHosts
 const { hosts: proxyHosts, ...proxyApi } = createMockProxy(() => accounts, () => groups, () => mockApi.receiveSettings().then((settings) => settings.proxyPool),
   (what) => emit(what === "accounts" ? "accounts://changed" : "groups://changed", null), () => forward.proxyIdsInUse());
 
-const { mailRows, attachmentStore, deliverCode, ...receiveApi } = createMockReceive(() => accounts, id => {
+const { mailRows, attachmentStore, deliverCode, haltReceive, forgetAccounts: forgetFailures, ...receiveApi } = createMockReceive(() => accounts, id => {
   const account = accounts.find(a => a.id === id);
   if (account?.provider !== "microsoft" || !account.refreshToken) return;
   if ((tokenStatuses.get(account)?.accessExpiresAt ?? 0) <= Date.now() + 300_000) simulateExchange(account, false);
@@ -1089,6 +1110,7 @@ const { enabled: localApiEnabled, ...localApi } = createMockLocalApi();
 const backup = createMockBackup({
   accounts: () => accounts.length, mails: () => mailRows().length, emit, localApiEnabled,
   receiving: async () => (await receiveApi.receiveStatus())?.running ?? false,
+  stopReceiving: haltReceive,
 });
 
 export const mockApi: Api = {
@@ -1118,6 +1140,8 @@ export const mockApi: Api = {
     const doomed = new Set(ids);
     accounts = accounts.filter((account) => !doomed.has(account.id));
     aliasBook.forget(doomed);
+    // 和后端一样：收取失败名单里不再留着删掉的账号
+    if (forgetFailures(doomed)) emit("receive://changed", null);
     emit("accounts://changed", null);
     emit("servers://changed", null);
   },
@@ -1129,6 +1153,11 @@ export const mockApi: Api = {
     const jobId = startProbeJob(targets.map((account) => account.id));
     emit("accounts://changed", null);
     return { jobId };
+  },
+
+  async probeCancel(jobId) {
+    const job = probeJobs.get(jobId);
+    if (job) job.cancelled = true;
   },
 
   async accountUpdate(id, edit) {

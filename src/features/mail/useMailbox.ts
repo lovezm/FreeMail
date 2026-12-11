@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { create } from "zustand";
 import { ACCOUNTS_KEY, useAccounts } from "@/hooks/useAccounts";
-import { api, type AccountDto, type MailPage, type MailRow, type MailScope, type MailFolder, type ReceiveFolders, type ReceiveJob, type ReceiveMode } from "@/ipc";
+import { api, type AccountDto, type MailPage, type MailRow, type MailScope, type MailFolder, type ReceiveFolders, type ReceiveMode, type ReceiveStatus } from "@/ipc";
 import { showError } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
 import { NO_SEARCH, type MailSearch } from "./mailSearch";
@@ -62,7 +62,7 @@ export function openMailFromNotice(qc: QueryClient, mail: MailRow | null) {
 }
 
 export function useJobStatus() {
-  return useQuery({ queryKey: ["receive-status"], queryFn: api.receiveStatus,
+  return useQuery<ReceiveStatus | null>({ queryKey: ["receive-status"], queryFn: api.receiveStatus,
     refetchInterval: (q) => q.state.status === "error" ? 5000 : q.state.data?.running ? 800 : false,
     refetchOnWindowFocus: "always", refetchOnMount: "always", refetchIntervalInBackground: true });
 }
@@ -76,7 +76,8 @@ export function useStartReceive() {
     mutationFn: ({ scope, folders, mode = "sync" }: { scope: MailScope; folders: ReceiveFolders; mode?: ReceiveMode }) => api.receiveStart(scope, folders, mode),
     // 旧的状态查询可能比开始命令更晚返回；丢弃旧结果。
     onMutate: () => qc.cancelQueries({ queryKey: ["receive-status"] }),
-    onSuccess: (job) => { qc.setQueryData<ReceiveJob>(["receive-status"], job); },
+    // 后端交回的是占位以后的整份状态：被换下来的手动任务可能刚并进上次手动收取
+    onSuccess: (status) => { qc.setQueryData<ReceiveStatus>(["receive-status"], status); },
     onError: (e) => { showError(e); void qc.invalidateQueries({ queryKey: ["receive-status"] }); },
   });
   return { pending, start: start.mutate };
@@ -94,7 +95,24 @@ const NO_ACCOUNTS: AccountDto[] = [];
 
 /** 正在收取：开始命令还没回来，或者后台任务还在跑。按点下的当下判断，不用渲染时的旧值 */
 function receiveBusy(qc: QueryClient): boolean {
-  return qc.isMutating({ mutationKey: ["start-receive"] }) > 0 || !!qc.getQueryData<ReceiveJob>(["receive-status"])?.running;
+  return qc.isMutating({ mutationKey: ["start-receive"] }) > 0 || !!qc.getQueryData<ReceiveStatus>(["receive-status"])?.running;
+}
+
+/**
+ * 叫停编号是 `jobId` 的收取：还没开始的邮箱不再收，正在收的收完。列表上方的「停止」和命令面板共用。
+ * 编号对不上（已经换了一轮）时后端什么也不做。
+ */
+export function stopReceive(qc: QueryClient, jobId: string) {
+  void (async () => {
+    // 旧的状态查询可能比叫停命令更晚返回；丢弃旧结果
+    await qc.cancelQueries({ queryKey: ["receive-status"] });
+    try {
+      qc.setQueryData<ReceiveStatus | null>(["receive-status"], await api.receiveCancel(jobId));
+    } catch (error) {
+      showError(error);
+      void qc.invalidateQueries({ queryKey: ["receive-status"] });
+    }
+  })();
 }
 
 /**
@@ -115,7 +133,7 @@ export function useReceiveCurrent() {
   const folders: ReceiveFolders = folder === "sent" ? "sent" : "incoming";
   const disabled = !members.length || running || status.isPending;
   return {
-    scope, folder, members, folders, running, disabled,
+    scope, folder, members, folders, running, disabled, job: status.data ?? null,
     receive: (mode: ReceiveMode = "sync") => start({ scope, folders, mode }),
     // 提示里的按钮可能过了好几秒才点：那时再看一次是不是正在收
     receiveIncoming: () => {

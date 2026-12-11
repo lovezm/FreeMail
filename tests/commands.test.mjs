@@ -161,7 +161,7 @@ test("每个快捷键和命令的文案都写了", () => {
     assert.ok(zh.shortcuts.items[def.id], "缺少快捷键说明：" + def.id);
     assert.ok(zh.shortcuts.groups[def.group], "缺少分组名：" + def.group);
   }
-  const commands = ["receiveCurrent", "receiveAll", "readAll", "copyLatestCode", "watchCode", "watchCancel", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
+  const commands = ["receiveCurrent", "receiveAll", "stopReceive", "readAll", "copyLatestCode", "watchCode", "watchCancel", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
     "filterUnread", "filterToday", "filterLast15m", "filterLast1h", "filterLast7d", "filterVerification", "filterAttachments", "filterClear", "focusMailSearch", "focusAccountSearch",
     "addAccount", "addMicrosoft", "importAccounts", "createGroup", "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
   for (const id of commands) {
@@ -203,6 +203,7 @@ test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对�
     [zh.mail.search.attachments, ["filterAttachments"]], ["附件", ["filterAttachments"]],
     ["最新验证码", ["copyLatestCode"]], [zh.mail.latestCode.button, ["copyLatestCode"]], [zh.shortcuts.items.mailCopyLatestCode, ["copyLatestCode"]],
     ["等验证码", ["watchCode"]], [zh.mail.watch.menu, ["watchCode"]], ["otp", ["copyLatestCode", "watchCode"]], ["取消等待", ["watchCancel"]],
+    ["停止收取", ["stopReceive"]], ["中止收取", ["stopReceive"]], ["停止收信", ["stopReceive"]], ["stop receive", ["stopReceive"]],
     ["最近一小时", ["filterLast1h"]], ["15 分钟", ["filterLast15m"]], ["一周", ["filterLast7d"]], ["今天", ["filterToday"]],
     [zh.mail.search.period.short["1h"], ["filterLast1h"]], [zh.mail.search.period.short["15m"], ["filterLast15m"]], [zh.mail.search.period.short["7d"], ["filterLast7d"]],
     // 时间下拉按钮上写的「时间」能找到全部四条时段命令

@@ -47,7 +47,7 @@ fn dovecot_server(domains: &[&str]) -> MailServerInput {
 
 async fn probe_all(core: &Core, ids: Vec<i64>) -> Vec<(String, AccountState, Option<String>)> {
     let mut results = Vec::new();
-    core.probe_many(ids, 4, |report| {
+    core.probe_many(ids, 4, &std::sync::atomic::AtomicBool::new(false), |report| {
         results.push((report.email, report.outcome.state, report.outcome.error));
     })
     .await;

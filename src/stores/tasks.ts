@@ -5,7 +5,8 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import i18n from "@/i18n";
-import type { ImportRunResult, ProbeFinishedEvent, ProbeProgressEvent } from "@/ipc";
+import { api, type ImportRunResult, type ProbeFinishedEvent, type ProbeProgressEvent } from "@/ipc";
+import { showError } from "@/lib/errors";
 import type { ImportEncoding } from "@/features/add-account/importFile";
 import { useUi } from "./ui";
 
@@ -18,6 +19,10 @@ export interface ProbeJob {
   /** 逐条结果，按到达顺序 */
   results: ProbeProgressEvent[];
   finished: boolean;
+  /** 已经叫停，等正在测的测完 */
+  stopping: boolean;
+  /** 叫停后没有检测的账号数；它们状态不变，新导入的账号仍是新账号，下次启动会自动补测 */
+  stopped: number;
 }
 
 /** 已结束的任务最多保留几个，避免长时间运行后无限增长 */
@@ -43,6 +48,10 @@ interface TasksState {
   registerJob(jobId: string, total: number): void;
   handleProgress(event: ProbeProgressEvent): void;
   handleFinished(event: ProbeFinishedEvent): void;
+  /** 叫停一个检测任务：还没开始测的不再测，正在测的测完 */
+  stopJob(jobId: string): void;
+  /** 叫停所有进行中的检测任务 */
+  stopAll(): void;
 
   setImportText(text: string): void;
   setImportResult(result: ImportRunResult | null): void;
@@ -69,7 +78,7 @@ export interface ImportFileInfo {
 const DEFAULT_IMPORT_SETTINGS: ImportSettings = { groupId: null, serverId: null, updateExisting: false, probe: true };
 
 function emptyJob(jobId: string, total: number): ProbeJob {
-  return { jobId, total, done: 0, ok: 0, failed: 0, results: [], finished: false };
+  return { jobId, total, done: 0, ok: 0, failed: 0, results: [], finished: false, stopping: false, stopped: 0 };
 }
 
 function pruneFinished(jobs: Record<string, ProbeJob>, keepJobId: string | null): Record<string, ProbeJob> {
@@ -114,13 +123,15 @@ export const useTasks = create<TasksState>()((set, get) => ({
     const { importResult } = get();
     set((state) => {
       const job = state.jobs[event.jobId] ?? emptyJob(event.jobId, event.total);
+      const stopped = event.stopped;
       const next: ProbeJob = {
         ...job,
         total: event.total,
-        done: event.total,
+        done: event.total - stopped,
         ok: event.ok,
         failed: event.failed,
         finished: true,
+        stopped,
       };
       return { jobs: pruneFinished({ ...state.jobs, [event.jobId]: next }, importResult?.jobId ?? null) };
     });
@@ -129,9 +140,33 @@ export const useTasks = create<TasksState>()((set, get) => ({
     const { addDialog } = useUi.getState();
     const watching = addDialog.open && addDialog.tab === "import" && importResult?.jobId === event.jobId;
     if (watching) return;
+    if (event.stopped > 0) {
+      toast.info(i18n.t("probe.toastStopped"), {
+        description: i18n.t("probe.toastStoppedSummary", { ok: event.ok, failed: event.failed, stopped: event.stopped }) + i18n.t("probe.stoppedHint"),
+      });
+      return;
+    }
     const description = i18n.t("probe.toastSummary", { ok: event.ok, failed: event.failed });
     if (event.failed > 0) toast.warning(i18n.t("probe.toastDone"), { description });
     else toast.success(i18n.t("probe.toastDone"), { description });
+  },
+
+  stopJob: (jobId) => {
+    const job = get().jobs[jobId];
+    if (!job || job.finished || job.stopping) return;
+    const mark = (stopping: boolean) => set((state) => {
+      const current = state.jobs[jobId];
+      return current && !current.finished ? { jobs: { ...state.jobs, [jobId]: { ...current, stopping } } } : state;
+    });
+    mark(true);
+    api.probeCancel(jobId).catch((error) => {
+      mark(false);
+      showError(error);
+    });
+  },
+
+  stopAll: () => {
+    for (const job of Object.values(get().jobs)) if (!job.finished) get().stopJob(job.jobId);
   },
 
   setImportText: (text) => set({ importText: text }),
@@ -153,6 +188,8 @@ export interface ProbeActivity {
   running: number;
   done: number;
   total: number;
+  /** 进行中的任务都已经叫停，在等正在测的测完 */
+  stopping: boolean;
 }
 
 /** 把所有进行中的任务合并成一个“正在检测 N/M” */
@@ -160,11 +197,13 @@ export function selectProbeActivity(jobs: Record<string, ProbeJob>): ProbeActivi
   let running = 0;
   let done = 0;
   let total = 0;
+  let stopping = 0;
   for (const job of Object.values(jobs)) {
     if (job.finished) continue;
     running += 1;
     done += job.done;
     total += job.total;
+    if (job.stopping) stopping += 1;
   }
-  return { running, done, total };
+  return { running, done, total, stopping: running > 0 && stopping === running };
 }

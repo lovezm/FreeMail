@@ -217,7 +217,7 @@ async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSetting
     };
     // 只收新邮件。每个邮箱隔一阵（程序刚开时马上）照常对一次账，同步已读和服务器上的删除；
     // 其余的轮次只找新邮件，间隔设得很短也不费流量
-    if receive::claim(state, targets.len(), ReceiveMode::Sync, true).is_err() {
+    if receive::claim(state, targets.len(), ReceiveMode::Sync, ReceiveFolders::Incoming, true).is_err() {
         return Round::Busy;
     }
     let _ = app.emit(EVENT_RECEIVE_CHANGED, ());

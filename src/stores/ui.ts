@@ -57,8 +57,8 @@ interface UiState {
   selectedIds: ReadonlySet<number>;
   /** Shift 连选的起点 */
   anchorId: number | null;
-  /** 希望侧栏滚动到并显示出来的账号，侧栏处理后清空 */
-  revealId: number | null;
+  /** 希望侧栏滚动到并显示出来的账号（选中的那几个），侧栏处理后清空 */
+  revealIds: number[] | null;
 
   addDialog: { open: boolean; tab: AddAccountTab };
   /** 等待二次确认的删除目标；null 表示没有待确认的删除 */
@@ -106,6 +106,11 @@ interface UiState {
   /** 账号列表变化后，清掉已经不存在的选择 */
   pruneSelection(existingIds: ReadonlySet<number>): void;
   reveal(id: number): void;
+  /**
+   * 在侧栏选中这些账号并定位到它们：挡住它们的搜索和筛选清掉、所在的分组展开、滚到第一个。
+   * 侧栏只认还在的账号；一个都不在时一直等着（新加的账号可能还没出现在列表里）
+   */
+  revealAccounts(ids: readonly number[]): void;
   clearReveal(): void;
 
   openAddDialog(tab?: AddAccountTab): void;
@@ -167,7 +172,7 @@ export const useUi = create<UiState>()(
       groupMailbox: null,
       selectedIds: EMPTY_SELECTION,
       anchorId: null,
-      revealId: null,
+      revealIds: null,
       addDialog: { open: false, tab: "imap" },
       removeTarget: null,
       noteTargets: null,
@@ -243,8 +248,14 @@ export const useUi = create<UiState>()(
         });
       },
 
-      reveal: (id) => set({ scope: id, groupMailbox: null, selectedIds: new Set([id]), anchorId: id, revealId: id }),
-      clearReveal: () => set({ revealId: null }),
+      reveal: (id) => get().revealAccounts([id]),
+      revealAccounts: (ids) => {
+        const unique = [...new Set(ids)];
+        if (!unique.length) return;
+        const next = new Set(unique);
+        set({ selectedIds: next, anchorId: unique[0], groupMailbox: null, scope: scopeAfter(next, get().scope), revealIds: unique });
+      },
+      clearReveal: () => set({ revealIds: null }),
 
       openAddDialog: (tab = "imap") => set({ addDialog: { open: true, tab } }),
       setAddDialogTab: (tab) => set((state) => ({ addDialog: { ...state.addDialog, tab } })),

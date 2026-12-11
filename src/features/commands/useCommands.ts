@@ -8,14 +8,14 @@ import { useGroups } from "@/hooks/useGroups";
 import { accountLabel } from "@/lib/account";
 import { useUi } from "@/stores/ui";
 import { searching, type MailSearch } from "@/features/mail/mailSearch";
-import { useMarkAllRead, useReader, useReceiveCurrent, useStartReceive } from "@/features/mail/useMailbox";
+import { stopReceive, useMarkAllRead, useReader, useReceiveCurrent, useStartReceive } from "@/features/mail/useMailbox";
 import { watchBlock } from "@/features/mail/codeWatch";
 import { cancelWatch, useWatchStatus } from "@/features/mail/useCodeWatch";
 import type { ShortcutId } from "./shortcuts";
 import { triggerShortcut } from "./useShortcut";
 
 export type CommandId =
-  | "receiveCurrent" | "receiveAll" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel"
+  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
   | "filterUnread" | "filterToday" | "filterLast15m" | "filterLast1h" | "filterLast7d" | "filterVerification" | "filterAttachments" | "filterClear"
   | "focusMailSearch" | "focusAccountSearch"
@@ -56,7 +56,7 @@ const PERIOD_COMMANDS = [["filterToday", "today"], ["filterLast15m", "15m"], ["f
 
 export function useCommands(): Command[] {
   const { t } = useTranslation();
-  const { scope, folder, folders, members, running } = useReceiveCurrent();
+  const { scope, folder, folders, members, running, job } = useReceiveCurrent();
   const { start } = useStartReceive();
   const { markAllRead } = useMarkAllRead();
   const accounts = useAccounts().data;
@@ -91,6 +91,8 @@ export function useCommands(): Command[] {
       disabled: running ? t("commands.disabled.running") : !accounts?.length ? t("commands.disabled.noAccounts") : null,
       run: () => start({ scope: { kind: "all" }, folders: "incoming", mode: "sync" }),
     });
+    // 正在收取、还没叫停时才列出：还没开始的邮箱不再收，正在收的收完
+    if (job?.running && !job.stopping) list.push({ ...item("stopReceive"), section: "mail", run: () => stopReceive(qc, job.id) });
     list.push({
       ...item("readAll"), section: "mail",
       disabled: folder === "sent" ? t("commands.disabled.sentFolder") : filtering ? t("commands.disabled.filtering")
@@ -141,5 +143,5 @@ export function useCommands(): Command[] {
       { ...item("showShortcuts"), section: "manage", shortcut: "help", run: () => ui.openShortcutHelp() },
     );
     return list;
-  }, [t, scope, folder, folders, members, running, start, markAllRead, accounts, groups, search, recipient, qc, watching]);
+  }, [t, scope, folder, folders, members, running, job, start, markAllRead, accounts, groups, search, recipient, qc, watching]);
 }

@@ -15,7 +15,7 @@ import { aliasVia, recipientOptions } from "@/features/aliases/aliasMatch";
 import { FOUND_KEY, useAliases } from "@/features/aliases/useAliases";
 import { useAccounts, ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
-import { api, type AccountDto, type MailAlias, type MailFolder, type MailQuery, type MailScope, type MailRow, type ReceiveJob } from "@/ipc";
+import { api, type AccountDto, type MailAlias, type MailFolder, type MailQuery, type MailScope, type MailRow } from "@/ipc";
 import { accountLabel, statusOf } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { errorMessage } from "@/lib/errors";
@@ -27,6 +27,7 @@ import { onlyPeriod, sinceFor, toMailQuery } from "./mailSearch";
 import { MailTime } from "./MailTime";
 import { copyLatestCode, copyMailCode, RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
+import { ReceiveStrips } from "./ReceiveJobStrip";
 import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent, useStartReceive } from "./useMailbox";
 import { CodeWatchStrip } from "./CodeWatchStrip";
 import { WATCH_SECONDS, watchBlock, type WatchBlock } from "./codeWatch";
@@ -39,7 +40,6 @@ import { useClockValue } from "@/hooks/useMinuteClock";
 
 const NO_MAIL: MailRow[] = [];
 const PAGE_SIZE = 50;
-const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
 /** 邮件列表容器上写明可以用的键，读屏能读出来 */
 const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailCopyLatestCode", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
 /** 复制最新验证码的按键，按平台写，例如 ⇧C 或 Shift+C */
@@ -190,32 +190,11 @@ export function MessageListPane() {
       </select>
     </label>}
     <MailSearchBar />
-    {job && <JobStrip key={job.id} job={job} />}
+    {job && <ReceiveStrips status={job} />}
     <CodeWatchStrip />
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
     <MailList key={listKey} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => useUi.getState().closeReceiveSettings()} onReturnFocus={() => settingsButton.current?.focus()} />}
-  </div>;
-}
-
-function JobStrip({ job }: { job: ReceiveJob }) {
-  const { t } = useTranslation();
-  const [show, setShow] = useState(false);
-  return <div className="shrink-0 border-b bg-primary/[0.035] px-3 py-2 text-[11px]">
-    <div className="flex items-center justify-between gap-2" role="status">
-      {/* 状态文字单独成一个元素：现有的验收脚本按"收信结束"整段匹配 */}
-      <span className="flex items-center gap-1.5 font-medium" data-job={job.auto ? "auto" : "manual"}>
-        <span>{t(job.auto ? (job.running ? "mail.autoRunning" : "mail.autoCompleted") : (job.running ? "mail.globalRunning" : "mail.completed"))}</span>
-        <span className="rounded border px-1 py-px text-[10px] font-normal text-muted-foreground">{t("mail.modeLabel." + job.mode)}</span>
-        {/* 自动收取是在背后跑的，结束以后写上时间，一眼看得出上次是什么时候收的 */}
-        {job.auto && job.finishedAt !== null && <time className="text-[10px] font-normal text-muted-foreground tabular-nums">{t("mail.finishedAt", { time: timeFormat.format(job.finishedAt) })}</time>}</span>
-      <span className="text-muted-foreground tabular-nums">{t("mail.progress", { done: job.done, total: job.total, messages: job.messages })}</span>
-    </div>
-    {job.running && <progress aria-label={t("mail.globalRunning")} value={job.done} max={Math.max(1, job.total)} className="mt-1 h-1 w-full accent-primary" />}
-    {job.failed > 0 && <div className="mt-1 text-destructive">
-      <button type="button" aria-expanded={show} onClick={() => setShow(!show)} className="flex items-center gap-1 underline underline-offset-2"><TriangleAlert className="size-3" />{t("mail.failed", { count: job.failed })}</button>
-      {show && <ul className="mt-1 max-h-28 space-y-1 overflow-auto select-text">{job.errors.map((e) => <li key={e.accountId} className="break-words"><bdi>{e.email}</bdi> · {e.message}</li>)}</ul>}
-    </div>}
   </div>;
 }
 

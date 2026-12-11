@@ -515,6 +515,8 @@ export interface ProbeFinishedEvent {
   total: number;
   ok: number;
   failed: number;
+  /** 叫停后没有检测的账号数；它们状态不变，新导入的账号仍是新账号，下次启动会自动补测 */
+  stopped: number;
 }
 
 // ---------- 微软登录 ----------
@@ -642,20 +644,36 @@ export interface SeenOutcome {
 export interface ReadAllOutcome extends SeenOutcome {
   marked: number;
 }
+/** 收取失败的一个邮箱。code 是错误类别（auth、network、invalid、protocol 等），界面据此分组 */
+export interface ReceiveFailure { accountId: number; email: string; code: string; message: string }
 export interface ReceiveJob {
   id: string;
   mode: ReceiveMode;
+  /** 收的是来信还是已发送；只重收失败的邮箱时照这一次的来 */
+  folders: ReceiveFolders;
   /** 是后台自动收取发起的，不是在界面上点的 */
   auto: boolean;
   total: number;
+  /** 收完的邮箱数（含失败的），不含叫停后没收的 */
   done: number;
   failed: number;
+  /** 正在收的邮箱数 */
+  active: number;
+  /** 叫停时还没开始、这一轮不再收的邮箱数 */
+  stopped: number;
+  /** 已经叫停；还在跑时表示在等正在收的收完 */
+  stopping: boolean;
   messages: number;
   running: boolean;
   /** 结束的时刻（毫秒时间戳）；还在跑时为 null */
   finishedAt: number | null;
-  errors: { accountId: number; email: string; message: string }[];
+  errors: ReceiveFailure[];
 }
+/**
+ * 收取状态：当前任务，另带上次手动收取的失败名单。结束了、有失败的手动任务被下一次收取换下来时并进名单；
+ * 之后手动收取真正收过的邮箱和删掉的账号从名单里去掉，去空了为 null。只在本次运行内保留
+ */
+export type ReceiveStatus = ReceiveJob & { lastManual: ReceiveJob | null };
 /** 邮件头里的一个收件地址。delivered 是邮件头记录的实际投递地址，只用于匹配，不在界面显示。 */
 export interface MailRecipient { name: string; address: string; kind: "to" | "cc" | "delivered" }
 export interface MailRow {

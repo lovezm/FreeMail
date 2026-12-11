@@ -63,7 +63,7 @@ export function AccountSidebar() {
   const scope = useUi((state) => state.scope);
   const groupMailbox = useUi((state) => state.groupMailbox);
   const selectedCount = useUi((state) => state.selectedIds.size);
-  const revealId = useUi((state) => state.revealId);
+  const revealIds = useUi((state) => state.revealIds);
   const openAddDialog = useUi((state) => state.openAddDialog);
   const localApiOpen = useUi((state) => state.localApiOpen);
   const forwardOpen = useUi((state) => state.forwardOpen);
@@ -96,23 +96,25 @@ export function AccountSidebar() {
 
   // 即使筛选结果为空、列表已经卸载，也要清除看不见的选择。
   useEffect(() => {
-    const { selectedIds, selectMany, revealId } = useUi.getState();
-    if (!data || selectedIds.size === 0 || revealId !== null) return;
+    const { selectedIds, selectMany, revealIds } = useUi.getState();
+    if (!data || selectedIds.size === 0 || revealIds !== null) return;
     const visibleIds = new Set(visible.map((account) => account.id));
     const kept = [...selectedIds].filter((id) => visibleIds.has(id));
     if (kept.length !== selectedIds.size) selectMany(kept);
   }, [visible, data]);
 
-  // 要定位的账号被当前的搜索或筛选挡住了：先把它们清掉
+  // 要定位的账号有被当前的搜索或筛选挡住的：先把条件清掉。一个都还不在列表里时等着（新加的账号还没刷新出来）
   useEffect(() => {
-    if (revealId === null) return;
-    const exists = accounts.some((account) => account.id === revealId);
-    const shown = visible.some((account) => account.id === revealId);
-    if (exists && !shown) {
+    if (revealIds === null) return;
+    const known = new Set(accounts.map((account) => account.id));
+    const wanted = revealIds.filter((id) => known.has(id));
+    if (!wanted.length) return;
+    const shown = new Set(visible.map((account) => account.id));
+    if (wanted.some((id) => !shown.has(id))) {
       setQuery("");
       setFilter("all");
     }
-  }, [revealId, accounts, visible]);
+  }, [revealIds, accounts, visible]);
 
   // ⌘F（其他平台 Ctrl+F）聚焦搜索框；搜索框不在（还在加载、没有账号）时不拦按键
   useShortcut("accountSearch", () => {

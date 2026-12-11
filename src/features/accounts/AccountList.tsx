@@ -36,7 +36,7 @@ type MenuTarget = { kind: "blank" } | { kind: "accounts" } | { kind: "group"; gr
 export function AccountList({ accounts, allAccounts, groups, filtering }: AccountListProps) {
   const { t } = useTranslation();
   const selectedIds = useUi((state) => state.selectedIds);
-  const revealId = useUi((state) => state.revealId);
+  const revealIds = useUi((state) => state.revealIds);
   const openAccountEditor = useUi((state) => state.openAccountEditor);
   const savedCollapsed = useUi((state) => state.collapsedGroups);
   // 查询结果默认展开；只在当前筛选视图里折叠，不覆盖普通视图的折叠偏好。
@@ -108,30 +108,39 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
   // 折叠分组后清掉不可见的选择，避免对看不见的账号执行快捷操作
   useEffect(() => {
     const { selectedIds: current, selectMany } = useUi.getState();
-    if (current.size === 0 || useUi.getState().revealId !== null) return;
+    if (current.size === 0 || useUi.getState().revealIds !== null) return;
     const visible = new Set(orderedIds);
     const kept = [...current].filter((id) => visible.has(id));
     if (kept.length !== current.size) selectMany(kept);
   }, [orderedIds]);
 
-  // 新添加或刚登录成功的账号：滚动到它；它所在的分组折叠着就先展开
+  // 要定位的账号（新添加的、刚登录成功的、从失败名单选中的一批）：所在的分组折叠着就先展开，
+  // 全部露出来以后滚到最靠前的那个。还不在的账号不等；一个都不在时等着（新加的账号可能还没刷新出来）
   useEffect(() => {
-    if (revealId === null) return;
-    const index = rowIndexById.get(revealId);
-    if (index === undefined) {
-      const account = accounts.find((item) => item.id === revealId);
-      if (account) {
-        const known = groups.some((group) => group.id === account.groupId);
-        const key = groupKey(known ? account.groupId : null);
-        if (!filtering) useUi.getState().setGroupCollapsed(key, false);
-        else setFilteredCollapsed((old) => old.includes(key) ? old.filter((item) => item !== key) : old);
+    if (revealIds === null) return;
+    const known = new Set(allAccounts.map((account) => account.id));
+    const wanted = revealIds.filter((id) => known.has(id));
+    if (!wanted.length) return;
+    const hidden = wanted.filter((id) => !rowIndexById.has(id));
+    if (hidden.length) {
+      const listed = new Map(accounts.map((account) => [account.id, account]));
+      const keys = new Set<string>();
+      for (const id of hidden) {
+        const account = listed.get(id);
+        // 不在当前列表里的是被搜索或筛选挡住了：侧栏清掉条件以后，列表会重新挂载
+        if (!account) continue;
+        const grouped = groups.some((group) => group.id === account.groupId);
+        keys.add(groupKey(grouped ? account.groupId : null));
       }
+      if (!filtering) for (const key of keys) useUi.getState().setGroupCollapsed(key, false);
+      else if (keys.size) setFilteredCollapsed((old) => old.some((key) => keys.has(key)) ? old.filter((key) => !keys.has(key)) : old);
       return;
     }
-    virtualizer.scrollToIndex(index, { align: "center" });
-    cursorRef.current = revealId;
+    const first = wanted.reduce((best, id) => rowIndexById.get(id)! < rowIndexById.get(best)! ? id : best);
+    virtualizer.scrollToIndex(rowIndexById.get(first)!, { align: "center" });
+    cursorRef.current = first;
     useUi.getState().clearReveal();
-  }, [revealId, rowIndexById, accounts, groups, filtering, virtualizer]);
+  }, [revealIds, rowIndexById, accounts, allAccounts, groups, filtering, virtualizer]);
 
   const handleClick = useCallback((event: MouseEvent, account: AccountDto) => {
     const ui = useUi.getState();

@@ -26,6 +26,7 @@ export const tauriApi: Api = {
 
   receiveStart: (scope, folders, mode) => invoke("receive_start", { scope, folders, mode: mode ?? null }),
   receiveStatus: () => invoke("receive_status"),
+  receiveCancel: (jobId) => invoke("receive_cancel", { jobId }),
   receiveSettings: () => invoke("receive_settings"),
   receiveSettingsSave: (settings) => invoke("receive_settings_save", { settings }),
   async copySensitive(text) {
@@ -75,6 +76,7 @@ export const tauriApi: Api = {
   accountList: () => invoke("account_list"),
   accountRemove: (ids) => invoke("account_remove", { ids }),
   accountReprobe: (ids) => invoke("account_reprobe", { ids }),
+  probeCancel: (jobId) => invoke("probe_cancel", { jobId }),
   accountUpdate: (id, edit) => invoke("account_update", { id, edit }),
   accountSecrets: (id) => invoke("account_secrets", { id }),
   accountTokenStatus: (id) => invoke("account_token_status", { id }),

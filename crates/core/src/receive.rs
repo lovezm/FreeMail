@@ -520,9 +520,13 @@ pub(crate) fn plan_sync(
 }
 
 /// 账号是并发粒度；单账号内按文件夹/页顺序处理。只有取得位置才启动工作任务。
+///
+/// `cancel` 是叫停的开关，取得位置时看一次：已经叫停的账号不再开工，以 `Error::Cancelled` 汇报，
+/// 所以 `work` 自己不得返回这个错误。已经开工的照常收完并汇报，不在中途打断写库。
 pub async fn run_accounts<T, F, Fut, Report>(
     items: Vec<T>,
     limit: usize,
+    cancel: &std::sync::atomic::AtomicBool,
     work: F,
     mut report: Report,
 ) where
@@ -532,13 +536,18 @@ pub async fn run_accounts<T, F, Fut, Report>(
     Report: FnMut(T, crate::Result<()>),
 {
     use futures::StreamExt;
+    use std::sync::atomic::Ordering;
     let mut running = futures::stream::iter(items)
         .map(|item| {
-            let handle = tokio::spawn(work(item.clone()));
+            // 这个闭包在腾出位置、轮到这个账号时才调用
+            let handle = (!cancel.load(Ordering::SeqCst)).then(|| tokio::spawn(work(item.clone())));
             async move {
-                let result = handle
-                    .await
-                    .unwrap_or_else(|_| Err(crate::Error::Protocol("账号收取任务意外结束".into())));
+                let result = match handle {
+                    Some(handle) => handle
+                        .await
+                        .unwrap_or_else(|_| Err(crate::Error::Protocol("账号收取任务意外结束".into()))),
+                    None => Err(crate::Error::Cancelled),
+                };
                 (item, result)
             }
         })
@@ -746,6 +755,7 @@ mod tests {
             run_accounts(
                 (0..64).collect(),
                 limit,
+                &std::sync::atomic::AtomicBool::new(false),
                 |n| {
                     let active = active.clone();
                     let peak = peak.clone();
@@ -768,5 +778,65 @@ mod tests {
             assert_eq!(result.iter().filter(|(_, ok)| !ok).count(), 1);
             assert_eq!(peak.load(Ordering::SeqCst), limit);
         }
+    }
+
+    /// 跑一批 10 个、并发 3 的收取，叫停的时机由 `drive` 决定。返回开工次数和每个账号的汇报结果。
+    async fn run_with_stop(
+        cancel: &std::sync::atomic::AtomicBool,
+        gate: Arc<tokio::sync::Semaphore>,
+        started: Arc<AtomicUsize>,
+        drive: impl std::future::Future<Output = ()>,
+    ) -> Vec<(usize, Result<(), &'static str>)> {
+        let mut reports = Vec::new();
+        let run = run_accounts(
+            (0..10).collect(),
+            3,
+            cancel,
+            |n: usize| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let gate = gate.clone();
+                async move {
+                    let _permit = gate.acquire().await.unwrap();
+                    if n == 1 { Err(crate::Error::NotFound) } else { Ok(()) }
+                }
+            },
+            |n, r: crate::Result<()>| reports.push((n, r.map_err(|e| e.code()))),
+        );
+        tokio::join!(run, drive);
+        reports.sort_by_key(|(n, _)| *n);
+        reports
+    }
+
+    #[tokio::test]
+    async fn 叫停以后排着的账号不再开工已开工的照常汇报() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let drive = {
+            let (gate, started, cancel) = (gate.clone(), started.clone(), &cancel);
+            async move {
+                // 三个位置都占上以后叫停，再放行正在收的三个
+                while started.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+                cancel.store(true, Ordering::SeqCst);
+                gate.add_permits(3);
+            }
+        };
+        let reports = run_with_stop(&cancel, gate, started.clone(), drive).await;
+        assert_eq!(started.load(Ordering::SeqCst), 3, "叫停以后不再开工");
+        assert_eq!(reports.len(), 10, "每个账号都有汇报");
+        assert_eq!(&reports[..3], &[(0, Ok(())), (1, Err("not_found")), (2, Ok(()))], "已开工的照常收完，失败照常报");
+        assert!(reports[3..].iter().all(|(_, r)| *r == Err("cancelled")), "没开工的以叫停汇报：{reports:?}");
+    }
+
+    #[tokio::test]
+    async fn 一开始就叫停时一个都不开工() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let started = Arc::new(AtomicUsize::new(0));
+        let reports = run_with_stop(&cancel, Arc::new(tokio::sync::Semaphore::new(10)), started.clone(), async {}).await;
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(reports.len(), 10);
+        assert!(reports.iter().all(|(_, r)| *r == Err("cancelled")));
     }
 }

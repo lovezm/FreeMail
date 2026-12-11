@@ -1,11 +1,40 @@
 // 浏览器演示只生成本地示例邮件，不连接任何邮箱，也不持久化代理凭据。
+//
+// 地址栏参数：?receiveMs=毫秒 每个邮箱收取用多久，缺省 420；验收停止收取时调长一些，好在中途点停止。
+//
+// 验收脚本可以 import("/src/ipc/mockReceive.ts") 拿到 mockReceiveControl：
+//   · failWith({ 邮箱编号: { code, message } })：这些邮箱收取时按指定的类别和原因失败，一直生效到 reset；
+//     多次调用会合并。code 和后端的错误类别一样（auth、network、invalid、protocol 等）
+//   · reset()：都回到默认
+//   没有指定时按邮箱状态推出失败：需要重新授权的算 auth；连接出错的，原因里有"超时、解析、连接"的算 network，其余算 protocol
+// 控制状态放在全局对象上：开发服务器热更新过这个文件以后，验收脚本拿到的可能是另一份模块，状态仍要是同一份。
 import { publicMailUrl } from "@/lib/mailUrl";
 import { recipientMatches } from "@/features/aliases/aliasMatch";
 import type { Api, ApiEvents } from "./api";
 import type { MockAttachmentStore } from "./mockAttachments";
-import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings } from "./types";
+import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFailure, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings, ReceiveStatus } from "./types";
 
-type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "unread" | "fresh" | "autoReceive">;
+type Owner = Pick<AccountDto, "id" | "email" | "groupId" | "state" | "lastError" | "unread" | "fresh" | "autoReceive">;
+type Failure = Pick<ReceiveFailure, "code" | "message">;
+
+interface Control { failures: Record<number, Failure> }
+const shared = globalThis as { __freemailReceiveControl?: Control };
+const control: Control = shared.__freemailReceiveControl ??= { failures: {} };
+
+export const mockReceiveControl = {
+  failWith(map: Record<number, Failure>) { control.failures = { ...control.failures, ...map }; },
+  reset() { control.failures = {}; },
+};
+
+/** 这个邮箱这次收取会不会失败、按哪一类失败。和真实程序一样，原因原样交给界面 */
+function failureOf(a: Owner): Failure | null {
+  const forced = control.failures[a.id];
+  if (forced) return { ...forced };
+  const message = a.lastError || "示例账号连接失败，请检查登录状态";
+  if (a.state === "auth_required") return { code: "auth", message };
+  if (a.state === "error") return { code: /超时|解析|连接/.test(a.lastError ?? "") ? "network" : "protocol", message };
+  return null;
+}
 type Emit = <K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]) => void;
 /** 给一个邮箱收下一封未读验证码邮件；邮箱不在了返回 null */
 export type DeliverCode = (ownerId: number, opts?: { receivedAt?: number; recipient?: string | null }) => MailRow | null;
@@ -83,7 +112,7 @@ function demoAttachments(slot: number): DemoAttachments {
  * `deliverCode`：给一个邮箱收下一封刚到的未读验证码邮件（等验证码的模拟用它），收件人默认是邮箱本身。
  */
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => MailAlias[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore; deliverCode: DeliverCode } {
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveCancel" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore; deliverCode: DeliverCode; haltReceive(): void; forgetAccounts(ids: Iterable<number>): boolean } {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
@@ -94,7 +123,41 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   // 投递地址都是邮箱本身。这两个位置和别名、抄送的位置都不重叠；不带参数时示例邮件和原来一样
   const found = new URLSearchParams(location.search).get("found") === "1";
   const refilled = new Set<string>();
+  // 每个邮箱收取用多久
+  const receiveMs = Math.max(0, Number(new URLSearchParams(location.search).get("receiveMs")) || 420);
   let job: ReceiveJob | null = null;
+  // 当前任务的叫停开关，每次开始换一个新的
+  let halt = { stop: false };
+  // 上次手动收取的失败名单，和后端同一条规则：结束了、有失败的手动任务被下一次收取换下来时并进来；
+  // 之后手动收取真正收过的邮箱（叫停没开工的不算）、删掉的账号从名单里去掉，去空了为 null；自动收取不动它
+  let lastManual: ReceiveJob | null = null;
+  const status = (): ReceiveStatus | null => job ? structuredClone({ ...job, lastManual }) : null;
+  /** 从一个任务的失败名单里去掉这些账号，失败数跟着变；返回去掉了没有 */
+  const dropFailures = (target: ReceiveJob, gone: (id: number) => boolean) => {
+    const before = target.errors.length;
+    target.errors = target.errors.filter((e) => !gone(e.accountId));
+    target.failed = target.errors.length;
+    return target.errors.length !== before;
+  };
+  const dropLastManual = (gone: (id: number) => boolean) => {
+    if (!lastManual) return false;
+    const changed = dropFailures(lastManual, gone);
+    if (!lastManual.errors.length) lastManual = null;
+    return changed;
+  };
+  /** 较新的手动任务并进留着的名单：同一个邮箱以新记录为准，旧的排在前面；名单用新任务的编号、文件夹和收取方式 */
+  const mergeFailures = (kept: ReceiveJob, newer: ReceiveJob): ReceiveJob => {
+    const ids = new Set(newer.errors.map((e) => e.accountId));
+    const errors = [...kept.errors.filter((e) => !ids.has(e.accountId)), ...structuredClone(newer.errors)];
+    return { ...structuredClone(newer), errors, failed: errors.length };
+  };
+  /** 叫停当前任务：编号对得上（不给编号时不看）、在跑、还没在停才起作用 */
+  const stop = (jobId: string | null) => {
+    if (!job?.running || job.stopping || (jobId !== null && job.id !== jobId)) return;
+    job.stopping = true;
+    halt.stop = true;
+    emit("receive://changed", null);
+  };
   // 自动收取一共来过几封新邮件，用来给它们编号
   let arrivals = 0;
   const rows = new Map<number, MailRow>();
@@ -179,9 +242,20 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     receiveSettingsSave: async (s) => {
       if (!Number.isInteger(s.autoIntervalMinutes) || s.autoIntervalMinutes < 1 || s.autoIntervalMinutes > 1440) throw new Error("自动收取的间隔必须在 1 分钟到 24 小时之间");
       if (!Number.isInteger(s.historyDays) || s.historyDays < 0 || s.historyDays > 36500) throw new Error("只收最近多少天的邮件：请填 0（不限）到 36500 之间");
-      settings = { ...s }; return { ...s };
+      settings = { ...s };
+      // 真实程序里托盘切换设置时发这个事件；浏览器里没有托盘，验收脚本直接改设置时靠它让界面上别处跟着刷新
+      emit("receive://settings", null);
+      return { ...s };
     },
-    receiveStatus: async () => job ? structuredClone(job) : null,
+    receiveStatus: async () => status(),
+    receiveCancel: async (jobId) => { stop(jobId); return status(); },
+    haltReceive: () => stop(null),
+    // 删掉了这些账号：两份失败名单里都去掉，返回名单变了没有
+    forgetAccounts: (ids) => {
+      const gone = new Set(ids);
+      const inCurrent = !!job && dropFailures(job, (id) => gone.has(id));
+      return dropLastManual((id) => gone.has(id)) || inCurrent;
+    },
     mailSend: async (draft) => {
       const a = getAccounts().find((a) => a.id === draft.accountId);
       if (!a || a.email !== draft.expectedFrom) throw new Error("发件账号已变更，请重新选择");
@@ -192,7 +266,9 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       if (job?.running) throw new Error("已有收信任务正在进行");
       const targets = members(scope);
       if (!targets.length) throw new Error("所选范围没有账号");
-      return structuredClone(begin(targets, folders, mode, false).current);
+      begin(targets, folders, mode, false);
+      // 和后端一样交回占位以后的整份状态
+      return status()!;
     },
     mailList: async (scope, folder, offset, limit, recipient, query) => {
       const owners = new Set(members(scope).map((a) => a.id));
@@ -276,18 +352,32 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   };
   /** 开始收一批邮箱，返回任务和它结束的时刻。`auto` 表示这是后台自动收取的一轮。 */
   function begin(targets: Owner[], folders: ReceiveFolders, mode: ReceiveMode, auto: boolean) {
-    const current: ReceiveJob = { id: crypto.randomUUID(), mode, auto, total: targets.length, done: 0, failed: 0, messages: 0, running: true, finishedAt: null, errors: [] };
+    const current: ReceiveJob = { id: crypto.randomUUID(), mode, folders, auto, total: targets.length, done: 0, failed: 0, active: 0, stopped: 0, stopping: false, messages: 0, running: true, finishedAt: null, errors: [] };
+    const replaced = job;
+    // 换下来的是结束了、有失败的手动任务：名单并进上次手动收取，不管这次是手动还是自动
+    if (replaced && !replaced.auto && !replaced.running && replaced.failed > 0) lastManual = lastManual ? mergeFailures(lastManual, replaced) : structuredClone(replaced);
     job = current;
+    const flag = halt = { stop: false };
     let next = 0;
     async function worker() {
       while (next < targets.length) {
+        // 叫停以后排着的不再开工，记成这一轮没收的；正在收的照常收完
+        if (flag.stop) {
+          current.stopped += targets.length - next;
+          next = targets.length;
+          break;
+        }
         const a = targets[next++];
+        current.active++;
         // 这个邮箱这一轮新到的（不含第一次收取的积压），收完交给转发规则
         const arrived: number[] = [];
-        await new Promise((r) => setTimeout(r, 420));
-        if (a.state === "auth_required" || a.state === "error") {
+        await new Promise((r) => setTimeout(r, receiveMs));
+        const failed = failureOf(a);
+        // 手动收取真正收过这个邮箱：从上次手动收取的名单里去掉，再失败的记在这一次上
+        if (!auto) dropLastManual((id) => id === a.id);
+        if (failed) {
           current.failed++;
-          current.errors.push({ accountId: a.id, email: a.email, message: "示例账号连接失败，请检查登录状态" });
+          current.errors.push({ accountId: a.id, email: a.email, ...failed });
         } else {
           onReceiveAuthorized(a.id);
           if (folders === "sent") for (const m of sent.filter((m) => m.accountId === a.id)) {
@@ -349,7 +439,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             if (folders !== "sent" && i % 3 !== 0) a.unread++;
           }
         }
-        if (auto && a.state !== "auth_required" && a.state !== "error") {
+        if (auto && !failed) {
           // 自动收取的每一轮给每个邮箱来一封刚到的新邮件，单数次的带验证码
           const id = a.id * 1000 + 500 + ++arrivals;
           const code = arrivals % 2 ? String(100000 + (id * 7919) % 900000) : null;
@@ -361,13 +451,14 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
         }
         if (arrived.length) onArrived(arrived.flatMap((id) => rows.get(id) ?? []));
         // 第一次收完才开始算新邮件
-        if (a.state !== "auth_required" && a.state !== "error") counting.add(a.id);
+        if (!failed) counting.add(a.id);
         recount(a);
+        current.active--;
         current.done++;
       }
     }
     const finished = Promise.all(Array.from({ length: Math.min(settings.concurrency, targets.length) }, worker)).then(() => {
-      current.running = false; current.finishedAt = Date.now();
+      current.running = false; current.active = 0; current.finishedAt = Date.now();
     });
     return { current, finished };
   }

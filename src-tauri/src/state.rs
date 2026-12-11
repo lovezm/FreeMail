@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use freemail_core::Error;
@@ -42,7 +42,8 @@ pub const EVENT_MAIL_WATCH: &str = "mail://watch";
 
 pub struct AppState {
     pub core: Core,
-    pub(crate) receive_job: Mutex<Option<crate::receive::ReceiveJob>>,
+    /// 手动和自动收取的任务、叫停开关、上次手动收取的失败名单
+    pub(crate) receive: Mutex<crate::receive::ReceiveSlot>,
     /// 本地 API 服务：监听任务和运行状态
     pub(crate) local_api: crate::local_api::Server,
     /// 后台自动收取：叫醒定时任务的开关，和发出去的通知各自对应哪封邮件
@@ -55,6 +56,8 @@ pub struct AppState {
     pub(crate) code_watch: crate::watch::WatchState,
     /// 正在探测中的账号
     probing: Mutex<HashSet<i64>>,
+    /// 进行中的探测任务，值是叫停开关
+    probe_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// 进行中的浏览器登录，值是用来取消它的开关
     logins: Mutex<HashMap<String, oneshot::Sender<()>>>,
     sequence: AtomicU64,
@@ -64,13 +67,14 @@ impl AppState {
     pub fn open(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             core: open_core(data_dir, keychain_service)?,
-            receive_job: Mutex::new(None),
+            receive: Default::default(),
             local_api: Default::default(),
             auto: Default::default(),
             backup: Default::default(),
             attachments: Default::default(),
             code_watch: Default::default(),
             probing: Mutex::new(HashSet::new()),
+            probe_jobs: Mutex::new(HashMap::new()),
             logins: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),
         }))
@@ -93,6 +97,29 @@ impl AppState {
     pub fn take_login(&self, flow_id: &str) -> Option<oneshot::Sender<()>> {
         self.logins.lock().unwrap().remove(flow_id)
     }
+
+    /// 登记一个探测任务，返回它的叫停开关。
+    fn register_probe(&self, job_id: &str) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        lock(&self.probe_jobs).insert(job_id.to_string(), cancel.clone());
+        cancel
+    }
+
+    /// 叫停一个探测任务：还没开始测的账号不再测，正在测的测完。编号不认识（已经结束）时什么也不做。
+    pub fn cancel_probe(&self, job_id: &str) {
+        if let Some(cancel) = lock(&self.probe_jobs).get(job_id) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// 探测任务结束后注销。
+    fn finish_probe(&self, job_id: &str) {
+        lock(&self.probe_jobs).remove(job_id);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 决定主密钥放在哪里，然后打开核心库。
@@ -120,6 +147,7 @@ fn open_core(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<C
 /// 在后台探测一批账号的通道。立即返回任务号，进度通过事件推给界面。
 pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> String {
     let job_id = state.next_id("probe");
+    let cancel = state.register_probe(&job_id);
     state.probing.lock().unwrap().extend(ids.iter().copied());
     let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
 
@@ -127,6 +155,7 @@ pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> S
     tauri::async_runtime::spawn(async move {
         // 正在恢复备份：不再动数据库，清掉标记直接结束
         if state.backup.restoring() {
+            state.finish_probe(&job);
             let mut probing = state.probing.lock().unwrap();
             for id in &ids {
                 probing.remove(id);
@@ -140,9 +169,10 @@ pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> S
         let mut ok = 0;
         let mut last_refresh = Instant::now();
 
-        state
+        // 叫停以后没测的账号跳过，状态不变；新导入的账号仍是新账号，下次启动会自动补测
+        let stopped = state
             .core
-            .probe_many(ids.clone(), PROBE_CONCURRENCY, |report| {
+            .probe_many(ids.clone(), PROBE_CONCURRENCY, &cancel, |report| {
                 done += 1;
                 if report.outcome.is_ok() {
                     ok += 1;
@@ -170,7 +200,8 @@ pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> S
             })
             .await;
 
-        // 探测期间被删除的账号不会有汇报，这里统一清掉标记
+        state.finish_probe(&job);
+        // 探测期间被删除的账号、叫停后跳过的账号不会有汇报，这里统一清掉标记
         {
             let mut probing = state.probing.lock().unwrap();
             for id in &ids {
@@ -184,10 +215,34 @@ pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> S
                 total,
                 ok,
                 failed: done - ok,
+                stopped,
             },
         );
         let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
     });
 
     job_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 探测任务按编号叫停结束后注销() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path(), "freemail-probe-test").unwrap();
+        let first = state.register_probe("probe-1");
+        let second = state.register_probe("probe-2");
+        state.cancel_probe("probe-9");
+        assert!(!first.load(Ordering::SeqCst) && !second.load(Ordering::SeqCst), "不认识的编号什么也不做");
+        state.cancel_probe("probe-1");
+        assert!(first.load(Ordering::SeqCst), "叫停编号对得上的那个");
+        assert!(!second.load(Ordering::SeqCst), "别的任务照常");
+        state.finish_probe("probe-2");
+        state.cancel_probe("probe-2");
+        assert!(!second.load(Ordering::SeqCst), "结束注销以后再叫停不起作用");
+        state.finish_probe("probe-1");
+        assert!(lock(&state.probe_jobs).is_empty(), "结束的任务都注销了");
+    }
 }

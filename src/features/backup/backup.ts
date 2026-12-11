@@ -10,7 +10,7 @@ export const BACKUP_PHASES: readonly BackupPhase[] = ["snapshot", "prepare", "co
 
 /** 进度按字节算的阶段；其余按条数（换钥、检查）或步数（升级、替换）算 */
 const BYTE_PHASES: ReadonlySet<BackupPhase> = new Set(["snapshot", "compact", "write", "verify", "decrypt"]);
-/** 只是在等、没有进度可报的阶段（恢复前等本轮收取结束）：进度条留空，不显示数字 */
+/** 只是在等、没有进度可报的阶段（恢复前叫停收取、等正在收的收完）：进度条留空，不显示数字 */
 const WAIT_PHASES: ReadonlySet<BackupPhase> = new Set(["drain"]);
 
 export const phaseKey = (phase: BackupPhase) => `backup.phase.${phase}`;

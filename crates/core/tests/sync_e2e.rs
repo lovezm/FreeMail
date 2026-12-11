@@ -155,7 +155,7 @@ impl Local {
             .unwrap()
             .added;
         let mut failures = Vec::new();
-        core.probe_many(added.clone(), 1, |report| {
+        core.probe_many(added.clone(), 1, &std::sync::atomic::AtomicBool::new(false), |report| {
             if let Some(error) = report.outcome.error {
                 failures.push(error);
             }

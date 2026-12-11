@@ -551,6 +551,8 @@ pub struct ProbeFinishedEvent {
     pub total: usize,
     pub ok: usize,
     pub failed: usize,
+    /// 叫停后没有测的账号数；它们状态不变，新导入的账号仍是新账号，下次启动会自动补测
+    pub stopped: usize,
 }
 
 // ---------- 微软登录 ----------

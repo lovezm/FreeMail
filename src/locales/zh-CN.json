@@ -159,6 +159,45 @@
     "autoRunning": "正在自动收取",
     "autoCompleted": "自动收取结束",
     "finishedAt": "{{time}} 结束",
+    "stop": {
+      "button": "停止",
+      "title": "还没开始的邮箱不再收，正在收的收完再停",
+      "stopping": "正在停止",
+      "waiting": "正在停止，等 {{count}} 个邮箱收完",
+      "stoppedTitle": "收信已停止",
+      "autoStoppedTitle": "自动收取已停止",
+      "left": "还有 {{count}} 个邮箱没收",
+      "autoNext": "下一轮按间隔照常收取"
+    },
+    "lastManual": "上次手动收取",
+    "dismiss": "关掉",
+    "failures": {
+      "retry": "只重收这些（{{count}}）",
+      "retryBusy": "正在收取，等这一次结束再重收",
+      "allGone": "这些邮箱都已删除，没有可以重收的",
+      "reveal": "在侧栏选中",
+      "copy": "复制名单",
+      "copied": "已复制 {{count}} 个邮箱的失败原因",
+      "copyFailed": "复制名单失败",
+      "groupReveal": "选中",
+      "groupCopy": "复制",
+      "revealGroup": "在侧栏选中「{{kind}}」这一组",
+      "copyGroup": "复制「{{kind}}」这一组的名单",
+      "gone": "（已删除）",
+      "kind": {
+        "auth": "账号授权失效",
+        "network": "网络或代理",
+        "settings": "设置不全",
+        "server": "服务器或协议",
+        "other": "其他"
+      },
+      "hint": {
+        "auth": "密码改过或授权过期了。微软邮箱右键「重新登录」，其他邮箱在「编辑账号与凭据」里换上新的密码或授权码。",
+        "network": "连不上服务器。检查网络和代理（收发设置里的默认代理，或在邮箱上右键单独设置），改好后再重收。",
+        "settings": "邮箱或代理的设置不完整，比如分到的代理池里没有代理。在「编辑账号与凭据」或「收发设置」里补齐后再重收。",
+        "server": "服务器拒绝了请求或返回了意外的内容，多半是那边暂时的问题，稍后再重收；一直失败就检查这个邮箱的服务器设置。"
+      }
+    },
     "auto": {
       "enable": "自动收取",
       "enableHint": "程序开着时隔一段时间收一次新邮件，只收开了自动收取的邮箱：在邮箱或分组上点右键打开。",
@@ -677,7 +716,13 @@
   "probe": {
     "running": "正在检测通道",
     "toastDone": "通道检测完成",
-    "toastSummary": "{{ok}} 个成功，{{failed}} 个失败"
+    "toastSummary": "{{ok}} 个成功，{{failed}} 个失败",
+    "stop": "停止",
+    "stopTitle": "还没开始检测的账号不再检测，正在检测的测完再停",
+    "stopping": "正在停止检测",
+    "toastStopped": "已停止检测",
+    "toastStoppedSummary": "{{ok}} 个成功，{{failed}} 个失败，{{stopped}} 个未检测。",
+    "stoppedHint": "没检测的账号保持原来的状态，可稍后右键「重新检测通道」；新导入的账号，程序下次启动时也会自动补测。"
   },
   "msLogin": {
     "idleTitle": "使用微软账号登录",
@@ -932,7 +977,12 @@
       "unmatched": "找不到邮局 {{count}} 个",
       "notProbed": "没有测试连接，账号标为未检测",
       "probeNow": "现在测试",
-      "probeFailed": "无法开始测试"
+      "probeFailed": "无法开始测试",
+      "stop": "停止检测",
+      "stopping": "正在停止…",
+      "stopped": "已停止检测",
+      "stoppedCount": "未检测",
+      "stoppedHint": "{{count}} 个账号没有检测。可稍后右键「重新检测通道」，程序下次启动也会自动补测；如果是代理不对，先改好代理再检测。"
     }
   },
   "serverManager": {
@@ -1329,6 +1379,10 @@
         "title": "收取全部邮箱",
         "keywords": "收取 收信 全部 所有 刷新 同步 收取邮件 fetch receive sync all"
       },
+      "stopReceive": {
+        "title": "停止收取",
+        "keywords": "停止 收取 收信 中止 取消 结束 停止收信 中止收取 stop cancel abort receive"
+      },
       "readAll": {
         "title": "全部标为已读",
         "keywords": "已读 未读 清零 全部已读 mark read all"
@@ -1541,7 +1595,7 @@
       "compact": "正在压实快照",
       "write": "正在写入备份文件",
       "verify": "正在校验备份文件",
-      "drain": "正在等本轮收取结束",
+      "drain": "正在停止收取，等正在收的邮箱收完",
       "decrypt": "正在解密备份文件",
       "upgrade": "正在升级数据库结构",
       "check": "正在检查数据完整性",

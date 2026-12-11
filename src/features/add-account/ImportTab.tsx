@@ -367,6 +367,9 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
   const ok = job?.ok ?? 0;
   const failed = job?.failed ?? 0;
   const results = job?.results;
+  /** 叫停后没有检测的账号数 */
+  const stopped = finished ? (job?.stopped ?? 0) : 0;
+  const stopping = !finished && job?.stopping === true;
 
   const shown = useMemo(() => {
     const all = results ?? [];
@@ -409,7 +412,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
           <span
             className={cn(
               "mt-0.5 grid size-8 shrink-0 place-items-center rounded-full",
-              nothing || unprobed
+              nothing || unprobed || stopped > 0
                 ? "bg-foreground/[0.07] text-muted-foreground"
                 : finished
                   ? failed > 0
@@ -418,7 +421,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                   : "bg-primary/10 text-primary",
             )}
           >
-            {nothing || unprobed ? (
+            {nothing || unprobed || stopped > 0 ? (
               <Info className="size-4" />
             ) : finished ? (
               <Check className="size-4" strokeWidth={2.5} />
@@ -435,7 +438,7 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                   : unprobed
                     ? t("import.progress.notProbed")
                     : finished
-                      ? t("import.progress.finished")
+                      ? t(stopped > 0 ? "import.progress.stopped" : "import.progress.finished")
                       : t("import.progress.running")}
             </h3>
             <p className="mt-0.5 text-[12.5px] text-muted-foreground" data-import-summary>
@@ -446,6 +449,14 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
             <Button size="sm" disabled={starting} onClick={() => void probeNow()}>
               {starting && <Loader2 data-icon="inline-start" className="animate-spin" />}
               {t("import.progress.probeNow")}
+            </Button>
+          )}
+          {/* 只停还没开始测的；正在测的测完，没测的仍是未检测 */}
+          {!finished && job && (
+            <Button size="sm" variant="outline" data-import-stop disabled={stopping}
+              title={t("probe.stopTitle")} onClick={() => useTasks.getState().stopJob(job.jobId)}>
+              {stopping && <Loader2 data-icon="inline-start" className="animate-spin" />}
+              {t(stopping ? "import.progress.stopping" : "import.progress.stop")}
             </Button>
           )}
         </div>
@@ -473,6 +484,13 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                   {t("import.progress.failed")}
                   <span className="font-mono font-medium text-foreground tabular-nums">{failed}</span>
                 </span>
+                {stopped > 0 && (
+                  <span className="flex items-center gap-1.5 text-muted-foreground">
+                    <span className="size-1.5 rounded-full bg-foreground/30" />
+                    {t("import.progress.stoppedCount")}
+                    <span className="font-mono font-medium text-foreground tabular-nums" data-import-stopped>{stopped}</span>
+                  </span>
+                )}
 
                 <div className="ml-auto flex items-center gap-0.5 rounded-md bg-foreground/[0.06] p-0.5">
                   {(["all", "failed"] as const).map((key) => (
@@ -492,6 +510,11 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                   ))}
                 </div>
               </div>
+              {stopped > 0 && (
+                <p className="mt-2 text-[12px] leading-relaxed text-muted-foreground" data-import-stopped-hint>
+                  {t("import.progress.stoppedHint", { count: stopped })}
+                </p>
+              )}
             </div>
 
             <div

@@ -4,7 +4,7 @@
 // 正常生成（进度阶段、完成后的路径和上次备份时间、有解不开的数据时的提示、运行中按 Esc 不关窗口）；
 // 恢复时密码错误（焦点回到密码框并选中原来的密码）、文件损坏、更新版本、不是备份四种报错（前两种文案不同），
 // 读取中取消的说明，旧版本备份的概要写明会自动升级、切到备份栏再切回来概要还在，
-// 确认框不勾选不能恢复，等本轮收取结束时取消（说明当前数据没有改动、账号数不变、焦点回到确认框），
+// 确认框不勾选不能恢复，叫停收取、等正在收的收完时取消（说明当前数据没有改动、账号数不变、焦点回到确认框），
 // 恢复这一步才报的错（确认后文件被换掉），恢复的进度、完成页的恢复前副本和本地 API 已关闭、完成后 Esc 关不掉窗口、立即重启；
 // 重启后再生成一份并恢复它：同版本不经过升级阶段，本地 API 本来就关着时不提示，有解不开的数据时提示条数。
 // 保存和选择文件的系统对话框、真实的重启只有桌面程序里才有，这里由模拟数据代替（src/ipc/mockBackup.ts）。
@@ -302,13 +302,13 @@ async (p) => {
   await dialog.getByRole("button", { name: "恢复这份备份" }).click();
   assert(await confirm.isDisabled(), "返回再进来要重新勾选");
 
-  at("恢复：等本轮收取结束时取消");
+  at("恢复：等正在收的收完时取消");
   await control("receivingFor", 8000);
   await agree.check();
   await confirm.click();
   await progress.waitFor();
-  await until(async () => (await progress.getAttribute("data-backup-progress").catch(() => null)) === "drain", "先等本轮收取结束");
-  eq(await dialog.locator("[data-backup-phase]").innerText(), "正在等本轮收取结束", "等收取时的阶段文字");
+  await until(async () => (await progress.getAttribute("data-backup-progress").catch(() => null)) === "drain", "先叫停收取、等正在收的收完");
+  eq(await dialog.locator("[data-backup-phase]").innerText(), "正在停止收取，等正在收的邮箱收完", "等收取时的阶段文字");
   eq(await progress.getByText("已处理", { exact: false }).count(), 0, "等收取时不显示数字");
   await dialog.getByRole("button", { name: "取消", exact: true }).click();
   const restoreCancelled = dialog.locator('[data-backup-cancelled="restore"]');

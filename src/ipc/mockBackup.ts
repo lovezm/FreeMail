@@ -109,6 +109,8 @@ export function createMockBackup(deps: {
   localApiEnabled(): boolean;
   /** 有没有收取正在进行：恢复前要等它结束 */
   receiving(): Promise<boolean>;
+  /** 叫停正在进行的收取：没开始的邮箱不再收，正在收的收完 */
+  stopReceiving(): void;
 }): Pick<Api,
   "backupEstimate" | "backupCreate" | "backupCancel" | "backupPick" | "backupInspect" | "backupRestore" | "appRestart"> {
   let lastBackupAt: number | null = null;
@@ -234,7 +236,8 @@ export function createMockBackup(deps: {
       const target = file(id);
       const job = claim();
       try {
-        // 和外壳一样：先等正在进行的这一轮收取结束，告诉界面在等什么，期间也能取消
+        // 和外壳一样：先叫停正在进行的收取、等正在收的收完，告诉界面在等什么，期间也能取消
+        deps.stopReceiving();
         const heldUntil = Date.now() + take("receivingMs");
         const receiving = async () => Date.now() < heldUntil || await deps.receiving();
         if (await receiving()) {

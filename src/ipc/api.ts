@@ -53,9 +53,9 @@ import type {
   ProbeFinishedEvent,
   ProbeProgressEvent,
   ReceiveFolders,
-  ReceiveJob,
   ReceiveMode,
   ReceiveSettings,
+  ReceiveStatus,
   SeenOutcome,
   ReadAllOutcome,
   RestoreResult,
@@ -128,9 +128,11 @@ export interface Api {
   /** 在自动发现里忽略这个地址（只对这个邮箱），或者恢复 */
   aliasDismiss(accountId: number, address: string, dismissed: boolean): Promise<void>;
 
-  /** mode 不传时为全量 */
-  receiveStart(scope: MailScope, folders: ReceiveFolders, mode?: ReceiveMode): Promise<ReceiveJob>;
-  receiveStatus(): Promise<ReceiveJob | null>;
+  /** mode 不传时为全量。返回占位以后的整份状态：被换下来的手动任务可能刚并进上次手动收取 */
+  receiveStart(scope: MailScope, folders: ReceiveFolders, mode?: ReceiveMode): Promise<ReceiveStatus>;
+  receiveStatus(): Promise<ReceiveStatus | null>;
+  /** 叫停编号对得上的那次收取：还没开始的邮箱不再收，正在收的收完。返回最新的状态 */
+  receiveCancel(jobId: string): Promise<ReceiveStatus | null>;
   receiveSettings(): Promise<ReceiveSettings>;
   receiveSettingsSave(settings: ReceiveSettings): Promise<ReceiveSettings>;
   /**
@@ -194,6 +196,8 @@ export interface Api {
   accountRemove(ids: number[]): Promise<void>;
   /** 重新探测通道，返回任务号，进度走 probe:// 事件 */
   accountReprobe(ids: number[]): Promise<{ jobId: string }>;
+  /** 叫停一个通道检测任务：还没开始测的不再测，正在测的测完；结果走 probe://finished 的 stopped */
+  probeCancel(jobId: string): Promise<void>;
   /** 编辑账号。改动需要重新验证登录时，结果里带着随即启动的探测任务号 */
   accountUpdate(id: number, edit: AccountEdit): Promise<AccountUpdateResult>;
   /** 取账号凭据的明文。只在用户主动打开账号编辑器等明确的凭据查看操作中调用 */

@@ -32,7 +32,10 @@ use tokio::time::Instant;
 
 use crate::alias::Via;
 use crate::model::{Account, AccountState, now_ms};
-use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted};
+use crate::receive::{
+    FolderKind, FolderView, MailFilter, MailRow, MailScope, ReceiveFolders, RecipientKind, Wanted, address_part,
+    normalize_sender_address,
+};
 use crate::secrets::{hex, unhex};
 use crate::service::watch::{WAIT_LOOKBACK_MS, WAIT_POLL, WAIT_TICK};
 use crate::service::{Core, ListState};
@@ -246,6 +249,11 @@ impl Query {
         self.0.iter().find(|(key, _)| key == name).map(|(_, value)| value.trim()).filter(|value| !value.is_empty())
     }
 
+    /// 有参数名和 `name` 只差大小写（英文字母）、又不是它本身的。读接口不拒绝不认识的参数，写错大小写会悄悄变成不筛选
+    fn miscased(&self, name: &str) -> bool {
+        self.0.iter().any(|(key, _)| key != name && key.eq_ignore_ascii_case(name))
+    }
+
     fn number(
         &self,
         name: &str,
@@ -334,14 +342,6 @@ fn find_mailbox(core: &Core, email: &str) -> Result<Option<Mailbox>> {
         .map(|(account, found)| Mailbox { account, alias: found.recipient, via: found.via }))
 }
 
-/// "名字 <地址>" 里的地址；本来就只有地址时原样返回。
-fn address_of(display: &str) -> &str {
-    match display.trim().strip_suffix('>').and_then(|rest| rest.rsplit_once('<')) {
-        Some((_, address)) => address.trim(),
-        None => display.trim(),
-    }
-}
-
 fn mail_json(row: &MailRow) -> Value {
     let list = |kind: RecipientKind| match &row.recipients {
         // 升级前收下来的旧邮件还不知道收件人
@@ -359,7 +359,9 @@ fn mail_json(row: &MailRow) -> Value {
         "folder": match row.kind { FolderKind::Inbox => "inbox", FolderKind::Junk => "junk", FolderKind::Sent => "sent" },
         "subject": row.subject,
         "from": row.sender,
-        "fromAddress": address_of(&row.sender),
+        // "名字 <地址>" 里的地址；本来就只有地址时原样返回。只拆不校验，取值和以前一样：
+        // 发件人是纯地址或规范的「名字 <地址>」时原样传回 fromAddress 参数能找到这封，只有名字或写法不规范时不一定
+        "fromAddress": address_part(&row.sender),
         "to": list(RecipientKind::To),
         "cc": list(RecipientKind::Cc),
         "date": date,
@@ -851,9 +853,25 @@ impl LocalApi {
                     (_, Some("link")) => Some(Wanted::Link),
                     _ => return Ok(bad("has 只能是 code 或 link")),
                 };
+                // 读接口不拒绝未知参数，写成 fromaddress 会悄悄变成不筛选：单独拦下。
+                // 这几项都在收取和等待之前查，写错时马上报错，不先去收取、也不占等待名额；报错不回显请求里的值
+                if query.miscased("fromAddress") {
+                    return Ok(bad("参数名是 fromAddress，大小写要一致"));
+                }
+                // 查询串里的加号按惯例是空格，地址里不会有空格：和 email 参数一样换回来（bounce+xxx@ 这类地址）
+                let from_address = query.get("fromAddress").map(|text| text.replace(' ', "+"));
+                if let Some(address) = &from_address {
+                    if query.get("from").is_some() {
+                        return Ok(bad("from 和 fromAddress 不能同时用"));
+                    }
+                    if normalize_sender_address(address).is_none() {
+                        return Ok(bad("fromAddress 要是一个完整的发件地址，例如 no-reply@example.com"));
+                    }
+                }
                 let mut filter = MailFilter {
                     recipient: alias,
                     sender: query.get("from"),
+                    sender_address: from_address.as_deref(),
                     subject: query.get("subject"),
                     after: since,
                     newer_than: None,

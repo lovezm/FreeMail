@@ -1,5 +1,6 @@
 // 快捷键分发器：组件用 useShortcut 往一张表里登记处理函数，窗口上只挂一个 keydown 监听。
 // 同一个快捷键有好几个处理者时，后登记的优先；命令面板用 triggerShortcut 直接调用。
+// 以「HTML 排版」显示的正文在框架里，那里的按键到不了窗口：正文自己监听，交给 dispatchShortcut 并说明区域是阅读窗格。
 
 import { useEffect, useRef } from "react";
 import { isMac } from "@/lib/platform";
@@ -37,22 +38,30 @@ function lazyWindowOpen(): boolean {
     || ui.backupOpen || ui.selectByListOpen;
 }
 
-function contextOf(event: KeyboardEvent): KeyContext {
-  const target = event.target instanceof Element ? event.target : null;
+/**
+ * 这次按键的情形。给了 `area` 时直接用它，而且不算打字：正文框架里的元素属于另一个页面环境，
+ * instanceof Element 判断恒为假；正文的白名单里也没有能打字的元素。对话框和菜单照旧看主页面
+ */
+function contextOf(event: KeyboardEvent, area?: Area): KeyContext {
+  const target = !area && event.target instanceof Element ? event.target : null;
   return {
     composing: event.isComposing || event.keyCode === 229,
     // 有对话框、确认框或菜单开着时一概不管：按键是给它们的
     overlay: lazyWindowOpen() || !!document.querySelector("[role=dialog],[role=alertdialog],[role=menu]"),
     typing: !!target && isTypingTarget(target.tagName, target instanceof HTMLInputElement ? target.type : "", target instanceof HTMLElement && target.isContentEditable),
-    area: areaOf(target),
+    area: area ?? areaOf(target),
     repeat: event.repeat,
   };
 }
 
-function onKeyDown(event: KeyboardEvent) {
+/**
+ * 把一次按键交给登记的处理函数。窗口上的监听和 HTML 正文框架里的监听都走这里；
+ * 正文里的按键给出 `area`（阅读窗格），因为框架里的焦点从主页面看不出在哪个区域
+ */
+export function dispatchShortcut(event: KeyboardEvent, area?: Area): void {
   // 已经被处理过的按键不再管。React 根节点上的处理先于这里执行，账号列表处理过的方向键、Delete 都在这里跳过
   if (event.defaultPrevented) return;
-  const ctx = contextOf(event);
+  const ctx = contextOf(event, area);
   const match = matchShortcut(event, isMac, ctx.area);
   if (!match) return;
   // 面板还在加载时再按 ⌘K：把它关掉，和面板出来以后再按一次一样（面板出来以后由它自己处理，到不了这里）
@@ -79,7 +88,7 @@ export function useShortcut(id: ShortcutId, handler: ShortcutHandler, enabled = 
     registry.set(id, stack);
     if (!listening) {
       listening = true;
-      window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("keydown", (event) => dispatchShortcut(event));
     }
     return () => {
       const current = registry.get(id);

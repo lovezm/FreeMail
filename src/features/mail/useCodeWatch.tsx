@@ -100,8 +100,9 @@ export function openFoundMail(qc: QueryClient, mail: MailRow) {
     openMailFromNotice(qc, mail);
     return;
   }
+  // 等到以后打开的算点开：照旧立刻标已读
   useReader.setState((s) => ({ folder: "all", recipient: null, search: NO_SEARCH, cleared: s.cleared + 1, jumps: s.jumps + 1,
-    selected: { scope: JSON.stringify([scope, "all"]), row: mail } }));
+    selected: { scope: JSON.stringify([scope, "all"]), row: mail, by: "pointer" } }));
   // 列表要重新取：手里的旧结果还没有这封新邮件
   void qc.resetQueries({ queryKey: ["mail-list"] });
   void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });

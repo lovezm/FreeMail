@@ -18,13 +18,16 @@ export interface MailSearch {
   attachments: boolean;
   /** 批量筛选的收件地址，小写、不重复 */
   addresses: string[];
+  /** 只看这个发件地址发来的（右键菜单或阅读窗格里的「只看这个发件人」）；已校验、英文字母小写。不按发件人筛选时是 null */
+  from: string | null;
 }
-export const NO_SEARCH: MailSearch = { text: "", unread: false, period: null, verification: false, attachments: false, addresses: [] };
+export const NO_SEARCH: MailSearch = { text: "", unread: false, period: null, verification: false, attachments: false, addresses: [], from: null };
 /** 一次最多按这么多个收件地址筛选，和后端的上限一致 */
 export const ADDRESS_LIMIT = 5000;
 
 export function searching(search: MailSearch): boolean {
-  return !!search.text.trim() || search.unread || search.period !== null || search.verification || search.attachments || search.addresses.length > 0;
+  return !!search.text.trim() || search.unread || search.period !== null || search.verification || search.attachments || search.addresses.length > 0
+    || search.from !== null;
 }
 
 /**
@@ -40,12 +43,13 @@ export function sinceFor(period: MailPeriod | null, now: number): number | null 
 /** 换成列表命令的参数；没有任何条件时是 null。`since` 是用 sinceFor 按 search.period 算好的起点，不按时间筛选时忽略 */
 export function toMailQuery(search: MailSearch, since: number | null): MailQuery | null {
   if (!searching(search)) return null;
-  return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.period ? since : null, verification: search.verification, attachments: search.attachments };
+  return { text: search.text.trim(), addresses: search.addresses, unread: search.unread, since: search.period ? since : null, verification: search.verification, attachments: search.attachments,
+    from: search.from };
 }
 
 /** 只按时间筛选、没有别的条件。这时列表为空，说明要讲时间，并给一个只放开时间的按钮 */
 export function onlyPeriod(query: MailQuery): boolean {
-  return query.since !== null && !query.text && !query.addresses.length && !query.unread && !query.verification && !query.attachments;
+  return query.since !== null && !query.text && !query.addresses.length && !query.unread && !query.verification && !query.attachments && !query.from;
 }
 
 const LOCAL = /[a-z0-9._%+-]/i;

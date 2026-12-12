@@ -232,13 +232,23 @@ pub(crate) fn rfc3339(ms: i64) -> Option<String> {
 }
 
 /// "显示名 <地址>"；没有显示名或显示名就是地址时只给地址，没有地址时只给显示名。
+///
+/// 地址不合格（为空，或者带空白、尖括号这类，见 `normalize_sender_address`）时，名字和地址里的半角尖括号一律换成全角，
+/// 外面也用全角尖括号括起来：存下来的发件人里不会出现「 <…>」，按发件人找信、本地 API 的 `fromAddress` 都不会把
+/// 名字里写的地址（`From: "Support <no-reply@example.org>"`）或拆坏的地址（`Name <a@evil.example <no-reply@example.org>>`）
+/// 认成发件地址。地址合格时照旧，名字里有尖括号也不要紧：最后一段就是真实地址
 pub(crate) fn display_address(name: &str, address: &str) -> String {
-    match (name.trim(), address.trim()) {
-        (name, addr) if !name.is_empty() && !addr.is_empty() && name != addr => {
-            format!("{name} <{addr}>")
-        }
-        (name, "") => name.to_owned(),
-        (_, addr) => addr.to_owned(),
+    let (name, address) = (name.trim(), address.trim());
+    let (name, addr, open, close) = if normalize_sender_address(address).is_some() {
+        (name.to_owned(), address.to_owned(), '<', '>')
+    } else {
+        let quiet = |text: &str| text.replace('<', "＜").replace('>', "＞");
+        (quiet(name), quiet(address), '＜', '＞')
+    };
+    match (name, addr) {
+        (name, addr) if !name.is_empty() && !addr.is_empty() && name != addr => format!("{name} {open}{addr}{close}"),
+        (name, addr) if addr.is_empty() => name,
+        (_, addr) => addr,
     }
 }
 
@@ -326,8 +336,11 @@ pub struct MailFilter<'a> {
     /// 邮件头里有这个收件地址（收件人、抄送或投递地址，不分大小写）：完整地址连同它的加号变体，
     /// 或者 `*@域名` 这个域名下的任何地址。旧缓存不知道收件人，不会被选中。
     pub recipient: Option<&'a str>,
-    /// 发件人里有这段文字（英文字母不分大小写）
+    /// 发件人里有这段文字（英文字母不分大小写）。包含匹配，也查名字
     pub sender: Option<&'a str>,
+    /// 发件地址正好是它：发件人是这个纯地址，或者是「名字 <这个地址>」；英文字母不分大小写，不看名字。
+    /// 写法不合格时查询报错，见 `normalize_sender_address`
+    pub sender_address: Option<&'a str>,
     /// 主题里有这段文字（英文字母不分大小写）
     pub subject: Option<&'a str>,
     /// 邮件时间晚于这个毫秒时间戳
@@ -359,6 +372,8 @@ pub struct MailQuery {
     pub verification: bool,
     /// 只要有附件的
     pub attachments: bool,
+    /// 只看发件地址正好是它的（界面上的「只看这个发件人」）；null 是不筛选
+    pub from: Option<String>,
 }
 
 impl MailQuery {
@@ -373,9 +388,79 @@ impl MailQuery {
             after: self.since.map(|since| since.saturating_sub(1)),
             has: self.verification.then_some(Wanted::Any),
             attachments: self.attachments,
+            // 原样交给查询，由 mail_search 统一校验
+            sender_address: self.from.as_deref(),
             ..MailFilter::default()
         }
     }
+}
+
+/// 发件地址最多这么多个字（按字符算）。地址本身的上限是 254 个字节，这里放宽一些，只挡住离谱的输入
+pub const SENDER_ADDRESS_MAX: usize = 320;
+
+/// 格式字符：软连字符、零宽字符、方向控制符、字节序标记、标签字符等。前端 src/lib/mailAddress.ts 用同一张表
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// 按发件地址找信时的统一校验，界面、本地 API 都经过这里。
+///
+/// 先查原文：有控制字符或格式字符就不认（先查再去空白，前后端的空白规则才一致）；
+/// 然后去掉两边空白；超过 320 个字、含空白或尖括号、@ 不是恰好一个、@ 某一边为空，都不认。
+/// 合格时返回只把英文字母转成小写的结果，和数据库自带只转英文字母的 lower 对得上。
+/// 前端 src/lib/mailAddress.ts 的 normalizeSenderAddress 规则逐条相同，两边共用 tests/fixtures/sender-address-cases.json
+pub fn normalize_sender_address(text: &str) -> Option<String> {
+    if text.chars().any(|c| c.is_control() || is_format_char(c)) {
+        return None;
+    }
+    let text = text.trim();
+    if text.chars().count() > SENDER_ADDRESS_MAX
+        || text.chars().any(|c| c.is_whitespace() || c == '<' || c == '>')
+    {
+        return None;
+    }
+    let (local, domain) = text.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    Some(text.to_ascii_lowercase())
+}
+
+/// 存下来的发件人里的地址部分：两边去掉空白后以 > 结尾时，取最后一个 < 之后的部分再去两边空白；
+/// 否则取去掉两边空白的整段。只拆不校验，和以前的取值一样。本地 API 应答里的 fromAddress 就是它，
+/// 所以它不一定能原样传回去找信：只有名字时是名字原样，写法不规范（比如尖括号里带空白）时也查不到
+pub(crate) fn address_part(display: &str) -> &str {
+    match display.trim().strip_suffix('>').and_then(|rest| rest.rsplit_once('<')) {
+        Some((_, address)) => address.trim(),
+        None => display.trim(),
+    }
+}
+
+/// 存下来的发件人里能用来按发件人找信的地址；只有名字或写法不规范时为空。
+///
+/// 判定和查询条件逐字对应（见 store/mail.rs 的 `mail_search`），只看原文、不去空白：整段本身就是合格地址，
+/// 或者以「 <合格地址>」结尾（< 前面正好一个半角空格，尖括号里不带空白）。所以凡是取得到地址的，按它找信一定找得到这封。
+/// 前端 src/lib/mailAddress.ts 的 senderAddress 规则相同
+pub fn sender_address(display: &str) -> Option<String> {
+    // 合格、而且不用去空白：只差英文字母大小写
+    let exact = |text: &str| normalize_sender_address(text).filter(|address| *address == text.to_ascii_lowercase());
+    exact(display).or_else(|| exact(display.strip_suffix('>')?.rsplit_once(" <")?.1))
 }
 
 #[derive(Debug, Serialize)]
@@ -654,12 +739,62 @@ mod tests {
     }
 
     #[test]
+    fn 发件地址的提取和校验与界面共用样例() {
+        // 每条样例给出存下来的发件人（sender，先拆出地址再校验）或者查询值（input，直接校验）之一
+        #[derive(serde::Deserialize)]
+        struct Case {
+            sender: Option<String>,
+            input: Option<String>,
+            address: Option<String>,
+            note: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            cases: Vec<Case>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../../tests/fixtures/sender-address-cases.json")).unwrap();
+        assert!(fixture.cases.len() >= 30);
+        for case in fixture.cases {
+            let got = match (&case.sender, &case.input) {
+                (Some(sender), None) => sender_address(sender),
+                (None, Some(input)) => normalize_sender_address(input),
+                _ => panic!("{}：sender 和 input 要恰好给一个", case.note),
+            };
+            assert_eq!(got, case.address, "{}", case.note);
+        }
+        // 本地 API 应答里的 fromAddress 只拆不校验：只有名字时是名字原样
+        assert_eq!(address_part("  只有名字 "), "只有名字");
+        assert_eq!(address_part("Name < a@b.test >"), "a@b.test");
+        assert_eq!(address_part("a <b@c.test> <d@e.test>"), "d@e.test");
+        // 拆得出来不等于找得到：这种写法按地址查不回这封，所以 sender_address 不给
+        assert_eq!(sender_address("Name < a@b.test >"), None);
+        assert_eq!(sender_address("a <b@c.test> <d@e.test>").as_deref(), Some("d@e.test"));
+    }
+
+    #[test]
     fn 显示名和地址拼成一个字符串() {
         assert_eq!(display_address("张三", "a@example.test"), "张三 <a@example.test>");
         assert_eq!(display_address("", "a@example.test"), "a@example.test");
         assert_eq!(display_address("a@example.test", "a@example.test"), "a@example.test");
         assert_eq!(display_address("只有名字", ""), "只有名字");
         assert_eq!(display_address("", ""), "");
+        // 地址合格：名字里有尖括号也照旧拼，最后一段就是真实地址
+        let real = display_address("Support <no-reply@example.org>", "evil@phish.example");
+        assert_eq!(real, "Support <no-reply@example.org> <evil@phish.example>");
+        assert_eq!(sender_address(&real).as_deref(), Some("evil@phish.example"));
+        // 没有地址、名字本身写成「名字 <地址>」：尖括号换成全角，认不出地址
+        let named = display_address("Support <no-reply@example.org>", "");
+        assert_eq!(named, "Support ＜no-reply@example.org＞");
+        assert_eq!(sender_address(&named), None);
+        // 地址拆坏了、里面又套着一个地址：名字和地址里的尖括号都换掉，外面也用全角括起来
+        let broken = display_address("Name >", "a@evil.example <no-reply@example.org");
+        assert_eq!(broken, "Name ＞ ＜a@evil.example ＜no-reply@example.org＞");
+        assert_eq!(sender_address(&broken), None);
+        assert_eq!(sender_address(&display_address("", "a@evil.example <no-reply@example.org")), None);
+        // 地址不合格但没有尖括号：内容不变，只是外面换成全角
+        assert_eq!(display_address("Bob", "bob@@example.test"), "Bob ＜bob@@example.test＞");
+        assert_eq!(display_address("", "bob@@example.test"), "bob@@example.test");
     }
 
     #[test]

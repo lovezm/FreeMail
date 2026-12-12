@@ -7,7 +7,7 @@ use crate::alias::AddressMatch;
 use crate::model::{Account, now_ms};
 use crate::receive::{
     FetchedMail, FolderKind, FolderState, FolderView, LocalState, MailContent, MailFilter, MailLocator, MailPage, MailRow,
-    MailScope, ReceiveFolders, ReceiveSettings, SyncPlan, Wanted,
+    MailScope, ReceiveFolders, ReceiveSettings, SyncPlan, Wanted, normalize_sender_address,
 };
 use crate::secrets::Sealed;
 use crate::verification::{self, Verification};
@@ -461,6 +461,15 @@ impl Store {
                 Some(serde_json::json!(terms).to_string())
             }
         };
+        // 发件地址：看原文校验（不先去空白，和界面的判断一致），只写空白等于不筛选。报错不回显请求里的值。
+        // 下面的条件（发件人整个等于这个地址，或者以「 <这个地址>」结尾）和 receive::sender_address 逐字对应，改一边要改另一边
+        let sender_address = match filter.sender_address {
+            Some(text) if !text.trim().is_empty() => Some(
+                normalize_sender_address(text)
+                    .ok_or_else(|| Error::Invalid("发件地址格式不对，要是一个完整的邮箱地址".into()))?,
+            ),
+            _ => None,
+        };
         let addresses: BTreeSet<String> =
             filter.addresses.iter().map(|address| address.trim().to_lowercase()).filter(|address| !address.is_empty()).collect();
         if addresses.len() > SEARCH_ADDRESSES {
@@ -482,7 +491,10 @@ impl Store {
                                        WHERE r.mail_id = m.id AND instr(lower(r.address), term.value) > 0)))
               AND (?9 IS NULL OR lower(a.email) IN (SELECT value FROM json_each(?9))
                      OR m.id IN (SELECT mail_id FROM mail_recipients WHERE address IN (SELECT value FROM json_each(?9))))
-              AND (?10 IS NULL OR m.seen = 0){}",
+              AND (?10 IS NULL OR m.seen = 0)
+              AND (?12 IS NULL OR lower(m.sender) = ?12
+                     OR (length(m.sender) >= length(?12) + 3
+                         AND substr(lower(m.sender), -(length(?12) + 3)) = ' <' || ?12 || '>')){}",
             // 条件只由布尔值决定、是写死的文字，没有注入的可能；直接写进去才用得上"有附件"的部分索引
             if filter.attachments { " AND m.attachment_count > 0" } else { "" }
         );
@@ -492,12 +504,25 @@ impl Store {
             let conn = self.conn();
             total = conn.query_row(
                 &format!("SELECT count(*){base}"),
-                params![arg, recipient, sender, subject, filter.after, filter.newer_than, has, terms, addresses, unseen, recipient_like],
+                params![
+                    arg,
+                    recipient,
+                    sender,
+                    subject,
+                    filter.after,
+                    filter.newer_than,
+                    has,
+                    terms,
+                    addresses,
+                    unseen,
+                    recipient_like,
+                    sender_address
+                ],
                 |r| r.get(0),
             )?;
             let sql = format!(
                 "SELECT {MAIL_ROW_COLUMNS}{base}
-                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?12 OFFSET ?13"
+                 ORDER BY m.received_at DESC,m.id DESC LIMIT ?13 OFFSET ?14"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             sealed = stmt
@@ -514,6 +539,7 @@ impl Store {
                         addresses,
                         unseen,
                         recipient_like,
+                        sender_address,
                         limit as i64,
                         i64::try_from(offset).unwrap_or(i64::MAX)
                     ],
@@ -2193,7 +2219,7 @@ mod tests {
         assert_eq!(find(MailQuery { verification: true, ..Default::default() }.filter(None))?, ["4"]);
         assert_eq!(find(MailQuery::default().filter(None))?.len(), 5);
         // 界面发来的就是这个样子；字段名对不上时报错，而不是悄悄不筛选
-        let sent = r#"{"text":"github","addresses":["alias-two@icloud.test"],"unread":false,"since":30,"verification":false}"#;
+        let sent = r#"{"text":"github","addresses":["alias-two@icloud.test"],"unread":false,"since":30,"verification":false,"from":null}"#;
         let query: MailQuery = serde_json::from_str(sent).unwrap();
         assert_eq!(find(query.filter(None))?, ["3"]);
         assert!(serde_json::from_str::<MailQuery>(r#"{"text":"github","onlyUnread":true}"#).is_err());
@@ -2210,6 +2236,74 @@ mod tests {
         let many: Vec<String> = (0..=SEARCH_ADDRESSES).map(|n| format!("u{n}@example.test")).collect();
         assert!(invalid(MailFilter { addresses: &many, ..Default::default() }));
         assert!(!invalid(MailFilter { addresses: &many[1..], ..Default::default() }));
+        Ok(())
+    }
+
+    #[test]
+    fn 按发件地址精确筛选只认真实地址() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "owner@example.test");
+        // 主题就是 uid，用它指代每一封
+        let mail = |uid: &str, stamp: i64, sender: &str| FetchedMail { sender: sender.into(), ..message(FolderKind::Inbox, uid, stamp) };
+        db.save_mail_page(&a, "r", "fixture", &[
+            mail("plain", 10, "a@x.test"),
+            mail("upper", 20, "AA@x.test"),
+            mail("named", 30, "Alice <A@X.test>"),
+            // 冒充写法：名字写成 a@x.test，真实地址是 evil@phish.test
+            mail("spoof", 40, "a@x.test <evil@phish.test>"),
+            // 旧格式：名字为空，长度正好是地址加三
+            mail("legacy", 50, " <a@x.test>"),
+            mail("suffix", 60, "Name <xa@x.test>"),
+            mail("other", 70, "b@x.test"),
+            FetchedMail { seen: true, ..mail("seen", 80, "Alice Again <a@x.test>") },
+            // 只有名字、名字本身写成「名字 <地址>」：收信时经 display_address 把尖括号换成全角，不会被当成这个地址
+            mail("ambiguous", 90, &crate::receive::display_address("Support <a@x.test>", "")),
+        ])?;
+        let names = |page: MailPage| page.items.into_iter().map(|r| r.subject).collect::<Vec<_>>();
+        let find = |filter: MailFilter| -> Result<Vec<String>> {
+            Ok(names(db.mail_search(&MailScope::All, FolderView::All, &filter, 0, 20)?))
+        };
+        let from = |address| MailFilter { sender_address: Some(address), ..Default::default() };
+        let real = ["seen", "legacy", "named", "plain"];
+
+        // 纯地址、「名字 <地址>」、旧格式都算；aa@、xa@ 只是后缀相同，冒充写法的名字里有它也不算
+        assert_eq!(find(from("a@x.test"))?, real);
+        // 写法：大写和两边空白不影响
+        assert_eq!(find(from("  A@X.TEST "))?, real);
+        // 冒充那封按它的真实地址找得到
+        assert_eq!(find(from("evil@phish.test"))?, ["spoof"]);
+        assert_eq!(find(from("aa@x.test"))?, ["upper"]);
+        assert_eq!(find(from("nobody@x.test"))?, Vec::<String>::new());
+        // 只写空白等于不筛选
+        assert_eq!(find(from("   "))?.len(), 9);
+        // 包含匹配的 sender 照旧也查名字：冒充那封、xa@ 那封都混进来
+        assert_eq!(find(MailFilter { sender: Some("a@x.test"), ..Default::default() })?.len(), 8);
+
+        // 不合格的地址直接报错，不悄悄当成不筛选；报错里不带请求的值
+        for wrong in ["a@b@x.test", "a\u{202e}@x.test", "a@x.test\u{85}", "name a@x.test", "<a@x.test>", "x.test", "a@"] {
+            match find(from(wrong)) {
+                Err(Error::Invalid(message)) => assert!(!message.contains("x.test"), "{message}"),
+                other => panic!("{wrong:?} 应报参数错误：{other:?}"),
+            }
+        }
+        let long = format!("{}@x.test", "a".repeat(crate::receive::SENDER_ADDRESS_MAX - 6));
+        assert!(matches!(find(from(&long)), Err(Error::Invalid(_))));
+        assert_eq!(find(from(&long[1..]))?, Vec::<String>::new());
+
+        // 和别的条件叠加
+        assert_eq!(find(MailFilter { text: Some("named"), ..from("a@x.test") })?, ["named"]);
+        assert_eq!(find(MailFilter { unseen: true, ..from("a@x.test") })?, ["legacy", "named", "plain"]);
+        // 分页和总数：锁住第 13、14 个参数（LIMIT、OFFSET）的编号
+        let page = db.mail_search(&MailScope::All, FolderView::All, &from("a@x.test"), 1, 1)?;
+        assert_eq!((page.total, names(page)), (4, vec!["legacy".to_string()]));
+        let page = db.mail_search(&MailScope::All, FolderView::All, &from("a@x.test"), 2, 2)?;
+        assert_eq!((page.total, names(page)), (4, vec!["named".to_string(), "plain".to_string()]));
+
+        // 界面传来的条件：from 是 null 或者不写都是不筛选
+        let query: MailQuery = serde_json::from_str(r#"{"from":"A@X.test"}"#).unwrap();
+        assert_eq!(find(query.filter(None))?, real);
+        let query: MailQuery = serde_json::from_str(r#"{"from":null}"#).unwrap();
+        assert_eq!(find(query.filter(None))?.len(), 9);
         Ok(())
     }
 

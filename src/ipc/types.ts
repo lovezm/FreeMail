@@ -803,6 +803,8 @@ export interface MailQuery {
   verification: boolean;
   /** 只看有附件的（不含只有内嵌图片的） */
   attachments: boolean;
+  /** 只看发件地址正好是它的（已校验、英文字母小写）；不按发件人筛选时是 null */
+  from: string | null;
 }
 
 // ---------- 整库备份与恢复 ----------

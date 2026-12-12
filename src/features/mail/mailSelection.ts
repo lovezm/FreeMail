@@ -2,8 +2,33 @@
 export interface MailSelection {
   ids: ReadonlySet<number>;
   anchor: number | null;
+  /**
+   * 这份勾选只是点开一封时顺带勾上的那一封（不带修饰键点一行会顺带勾上它，原有行为），不是用户主动勾的。
+   * 换一封读时跟着清掉（见 followReading）；翻页拦不拦、键盘操作作用于哪几封都不把它算作勾选（见 chosenMarks）
+   */
+  opened?: boolean;
 }
 export const emptyMailSelection = (): MailSelection => ({ ids: new Set(), anchor: null });
+const NO_MARKS: ReadonlySet<number> = new Set();
+
+/** 不带修饰键点一封：打开它，顺带勾上它，Shift 连选的起点也是它 */
+export function openedMail(id: number): MailSelection {
+  return { ids: new Set([id]), anchor: id, opened: true };
+}
+
+/**
+ * 正在读的换了一封（J、K、走过页尾或页首翻页、删掉以后接着打开下一封）：
+ * 勾选只是点开上一封时顺带勾上的，就清掉它，Shift 连选的起点换成正在读的这封；用户主动勾的原样留着
+ */
+export function followReading(prev: MailSelection, reading: number | null): MailSelection {
+  if (!prev.opened || (reading !== null && prev.ids.has(reading))) return prev;
+  return { ids: new Set(), anchor: reading };
+}
+
+/** 用户主动勾的那些：点开时顺带勾上的那一封不算 */
+export function chosenMarks(selection: MailSelection): ReadonlySet<number> {
+  return selection.opened ? NO_MARKS : selection.ids;
+}
 
 export function pickMail(prev: MailSelection, page: readonly number[], id: number,
   toggle: boolean, range: boolean): MailSelection {
@@ -24,7 +49,8 @@ export function pickMail(prev: MailSelection, page: readonly number[], id: numbe
 export function pruneMailSelection(prev: MailSelection, visible: ReadonlySet<number>): MailSelection {
   const ids = new Set([...prev.ids].filter(id => visible.has(id)));
   const anchor = prev.anchor !== null && visible.has(prev.anchor) ? prev.anchor : null;
-  return ids.size === prev.ids.size && anchor === prev.anchor ? prev : { ids, anchor };
+  // 顺带勾选的标记留着：剔除的是别的邮件时，剩下的仍是点开时顺带勾上的那一封
+  return ids.size === prev.ids.size && anchor === prev.anchor ? prev : { ...prev, ids, anchor };
 }
 
 /** 菜单打开时冻结两套目标。即使右键位于选区外，也不选中它，不更改原选区。 */
@@ -34,12 +60,25 @@ export function mailMenuSnapshot<T extends { id: number }>(row: T, page: readonl
 
 // 下面几个给键盘操作用：J、K 移动的光标，以及 U、Delete 作用于哪几封。
 
-/** 从 from 往前或往后走一步，停在首尾。from 不在本页时，往下从第一行开始，往上从最后一行开始；本页没有邮件时是 null */
-export function stepCursor(pageIds: readonly number[], from: number | null, step: 1 | -1): number | null {
+/** J、K 走一步的结果：本页的某一封；走过首尾时是要翻页的方向；本页没有邮件时是 null */
+export type CursorStep = { id: number } | { edge: 1 | -1 } | null;
+
+/**
+ * 从 from 往前或往后走一步；走过最后一行或第一行时返回 { edge }。
+ * from 不在本页、但给了 lastAt（上一次所在的行号）时，从那个位置接着走：
+ * 往下取 lastAt 这一行（原来那封消失后，后面的补了上来），往上取 lastAt - 1；越界同样返回 { edge }。
+ * from 和 lastAt 都没有时，往下从第一行开始，往上从最后一行开始。
+ */
+export function stepMail(pageIds: readonly number[], from: number | null, step: 1 | -1, lastAt: number | null = null): CursorStep {
   if (!pageIds.length) return null;
-  const at = from === null ? -1 : pageIds.indexOf(from);
-  if (at < 0) return step > 0 ? pageIds[0] : pageIds[pageIds.length - 1];
-  return pageIds[Math.min(pageIds.length - 1, Math.max(0, at + step))];
+  const found = from === null ? -1 : pageIds.indexOf(from);
+  let at: number;
+  if (found >= 0) at = found + step;
+  else if (lastAt !== null) at = step > 0 ? lastAt : lastAt - 1;
+  else at = step > 0 ? 0 : pageIds.length - 1;
+  if (at < 0) return { edge: -1 };
+  if (at >= pageIds.length) return { edge: 1 };
+  return { id: pageIds[at] };
 }
 
 /** 当前邮件：焦点所在的那一行优先，其次是阅读窗格里开着的那封；都必须在本页 */

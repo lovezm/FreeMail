@@ -6,6 +6,7 @@ import i18n from "@/i18n";
 import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { api } from "@/ipc";
 import type { AccountDto } from "@/ipc";
+import { copyText } from "@/lib/clipboard";
 import { showError } from "@/lib/errors";
 import { useMsLogin } from "@/stores/msLogin";
 import { useTasks } from "@/stores/tasks";
@@ -45,12 +46,7 @@ export function switchAccountToGraph(account: AccountDto): void {
 
 export async function copyEmails(accounts: AccountDto[]): Promise<void> {
   const text = accounts.map((account) => account.email).join("\n");
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success(i18n.t("accounts.copied", { count: accounts.length }));
-  } catch (error) {
-    showError(error, i18n.t("accounts.copyFailed"));
-  }
+  await copyText(text, i18n.t("accounts.copied", { count: accounts.length }), i18n.t("accounts.copyFailed"));
 }
 
 /** 给一批邮箱打开或关掉后台自动收取。 */

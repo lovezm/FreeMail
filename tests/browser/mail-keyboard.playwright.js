@@ -1,5 +1,7 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
-// 覆盖：R 收取当前邮箱；J、K、方向键在邮件列表里移动，回车打开，焦点不在列表时从正在读的那封接着走，到页尾停住；
+// 覆盖：R 收取当前邮箱；J、K、方向键在邮件列表里移动并直接打开（按住不放只挪焦点，松开后才打开停下的那封、只读一次正文），
+// 焦点不在列表时从正在读的那封接着走；走过页尾翻到下一页并打开第一封、走过页首翻回上一页并打开最后一封，
+// 按住不放时到页尾停住，本页有勾选时不翻页并提示；
 // U 标为已读或未读（勾了多封时一起变；焦点在阅读窗格里时作用于正在读的那封，标回未读后不会又被自动标成已读；
 // 勾了别的邮件、焦点停在列表容器上时作用于勾选的那几封，这是 macOS 上点复选框以后的情形）；C 复制验证码、没有验证码时的提示；
 // Shift+C 复制当前范围最新的验证码（按 C 复制过的同样算复制过、提示之前复制过；只看当前文件夹、已发送改查来信、尊重搜索条件；
@@ -7,9 +9,12 @@
 // 复制过的标签变淡；没有选中邮件时按 C 提示按 Shift+C；在侧栏点了邮箱以后直接按也行；命令面板、工具条按钮；搜索框里不触发）；
 // Delete 和 Backspace 仅本地删除（先确认、默认焦点在取消、确认框开着时再按不重复弹、取消后焦点回到这一行、删完焦点落到原位置的下一封、
 // 勾了两封时列两封；删完以后列表没刷新出来、焦点去了搜索框，刷新好了也不抢回来）；焦点在侧栏的按钮上按 Delete 不删邮件；
+// 删掉正在读的那封以后接着打开下一封（键盘删、右键删，删的是本页最后一封时往上找）；
+// 点开一封会顺带勾上它，按 J 换一封读以后顺带的勾选清掉：一路按 J 走过页尾照样翻页，焦点离开列表（页面上、正文框架里）时
+// U、Delete 作用于正在读的那封，主动勾的勾选照旧留着；
+// 焦点在 HTML 正文的框架里时 J、K、U、Delete 照样起作用，⌘A / Ctrl+A 仍归正文，合成的按键不算；
 // 在搜索框和侧栏搜索框里打字不触发、组字时不触发、右键菜单和窗口开着时不触发；/ 聚焦邮件搜索框；? 打开快捷键说明；
 // R 在空分组里和正在收取时的提示。
-// 焦点在 HTML 正文的框架里时快捷键不起作用，这里验不到；真实程序里的点验由维护者完成。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-keyboard open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=mail-keyboard run-code --filename=tests/browser/mail-keyboard.playwright.js
@@ -79,32 +84,113 @@ async (p) => {
   at("列表导航与打开");
   const ids = await pageIds();
   assert(ids.length === 50, "第一页应有 50 封：" + ids.length);
+  const subjectOf = id => button(id).locator("span.block").first().innerText();
+  const heading = () => p.locator("article h2").innerText().catch(() => "");
+  // 阅读窗格打开的是这一封：这一行标出来、正文标题对上
+  const opened = async (id, what) => {
+    const subject = await subjectOf(id);
+    await until(async () => await button(id).getAttribute("aria-pressed") === "true" && await heading() === subject, what + "：应打开邮件 " + id, 5000);
+  };
+  const pageText = text => p.locator("footer").getByText(text, { exact: true });
   await p.locator("main").click({ position: { x: 40, y: 200 } });
   await toBody();
   await p.keyboard.press("j");
   await focusIs(ids[0], "按 j 从第一封开始");
+  await opened(ids[0], "按 j 直接打开");
   await p.keyboard.press("j");
   await focusIs(ids[1], "再按 j");
+  await opened(ids[1], "再按 j 打开下一封");
   await p.keyboard.press("k");
   await focusIs(ids[0], "按 k");
+  await opened(ids[0], "按 k 打开上一封");
   await p.keyboard.press("ArrowDown");
   await focusIs(ids[1], "邮件列表里按方向键");
+  await opened(ids[1], "方向键同样直接打开");
   await p.keyboard.press("Enter");
-  const subject = await button(ids[1]).locator("span.block").first().innerText();
-  await until(async () => (await p.locator("article h2").innerText().catch(() => "")) === subject, "回车打开这封");
-  assert(await button(ids[1]).getAttribute("aria-pressed") === "true", "打开的这一行应标出来");
+  await opened(ids[1], "回车打开这封");
   await p.locator("article h2").click();
   await toBody();
   await p.keyboard.press("j");
   await focusIs(ids[2], "焦点不在列表时从正在读的那封往下走");
-  for (let n = 0; n < 55; n++) await p.keyboard.press("j");
-  await focusIs(ids[ids.length - 1], "到页尾停住，不自动翻页");
-  assert(await p.getByText("1 / 2", { exact: true }).count() === 1, "不应翻到下一页");
+  await opened(ids[2], "焦点不在列表时也直接打开");
+
+  // 按住不放：焦点跟着走，阅读窗格先不变；松开以后只打开停下的那封，正文只读一次
+  await p.evaluate(async () => {
+    const { api } = await import("/src/ipc/index.ts");
+    window.__contentCalls = [];
+    window.__realMailContent ??= api.mailContent;
+    api.mailContent = (id) => { window.__contentCalls.push(id); return window.__realMailContent(id); };
+  });
+  await p.evaluate(() => { for (let n = 0; n < 5; n++) document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "j", repeat: true, bubbles: true, cancelable: true })); });
+  assert(await focusedMail() === ids[7], "按住时焦点跟着走：" + await focusedMail());
+  assert(await button(ids[2]).getAttribute("aria-pressed") === "true" && await button(ids[7]).getAttribute("aria-pressed") === "false", "按住时阅读窗格先不换");
+  await p.waitForTimeout(400);
+  await opened(ids[7], "松开以后打开停下的那封");
+  const contentCalls = await p.evaluate(() => window.__contentCalls);
+  assert(contentCalls.length === 1 && contentCalls[0] === ids[7], "连按翻过的不读正文，只读停下的那封：" + contentCalls.join("、"));
+  await p.evaluate(async () => { const { api } = await import("/src/ipc/index.ts"); api.mailContent = window.__realMailContent; });
+
+  // 走到本页最后一封：按住不放时到页尾停住；本页有勾选时不翻页
+  const last = ids[ids.length - 1];
+  await button(last).focus();
+  await p.keyboard.press("Enter");
+  await opened(last, "打开本页最后一封");
+  await p.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "j", repeat: true, bubbles: true, cancelable: true })));
+  await p.waitForTimeout(300);
+  await pageText("1 / 2").waitFor();
+  assert(await focusedMail() === last, "按住不放时停在页尾");
+  await rowOf(ids[3]).locator("input[type=checkbox]").check();
+  await button(last).focus();
+  await p.keyboard.press("j");
+  await toast("本页勾选了邮件，翻页会清掉勾选");
+  await p.waitForTimeout(300);
+  await pageText("1 / 2").waitFor();
+  assert(await rowOf(ids[3]).locator("input[type=checkbox]").isChecked(), "勾选还在");
+  await p.getByRole("button", { name: "清除选择" }).click();
+
+  // 走过页尾：翻到第 2 页，打开第一封并把焦点放过去；走过页首：翻回第 1 页，打开最后一封
+  const second = (await call("mailList", { kind: "accounts", ids: [owner.id] }, "all", 50, 50)).items;
+  assert(second.length > 0, "第 2 页应有邮件");
+  await button(last).focus();
+  await p.keyboard.press("j");
+  await pageText("2 / 2").waitFor();
+  await focusIs(second[0].id, "翻到下一页以后焦点在第一封");
+  await opened(second[0].id, "翻到下一页以后打开第一封");
+  await p.keyboard.press("k");
+  await pageText("1 / 2").waitFor();
+  await focusIs(last, "翻回上一页以后焦点在最后一封");
+  await opened(last, "翻回上一页以后打开最后一封");
+  // 点开一封再一路按 J：点开时顺带勾上的那一封跟着换掉，不挡翻页
+  const nearEnd = ids[ids.length - 2];
+  await button(nearEnd).click();
+  await opened(nearEnd, "点开倒数第二封");
+  assert(await rowOf(nearEnd).locator("input[type=checkbox]").isChecked(), "点开会顺带勾上它（原有行为）");
+  await p.keyboard.press("j");
+  await opened(last, "按 j 打开最后一封");
+  assert(!(await rowOf(nearEnd).locator("input[type=checkbox]").isChecked()), "换一封读以后，点开时顺带的勾选清掉");
+  await p.keyboard.press("j");
+  await pageText("2 / 2").waitFor();
+  await opened(second[0].id, "点开一封再一路按 j 走过页尾也翻页");
+  await p.keyboard.press("k");
+  await pageText("1 / 2").waitFor();
+  await opened(last, "翻回上一页");
+  // 直接点开最后一封再按 J：顺带勾上的就是它自己，同样翻页
+  await button(last).click();
+  await opened(last, "点开最后一封");
+  assert(await rowOf(last).locator("input[type=checkbox]").isChecked(), "点开会顺带勾上最后一封");
+  await p.keyboard.press("j");
+  await pageText("2 / 2").waitFor();
+  await opened(second[0].id, "点开最后一封再按 j 翻到下一页");
+  await p.keyboard.press("k");
+  await pageText("1 / 2").waitFor();
+  await opened(last, "再翻回上一页");
+  // 键盘翻到的这封停留够了才标已读：等它定下来，后面挑未读邮件时不受影响
+  await p.waitForTimeout(1300);
 
   at("U 与 C");
   const page = await call("mailList", { kind: "accounts", ids: [owner.id] }, "all", 0, 50);
   const seenOf = async id => (await call("mailList", { kind: "accounts", ids: [owner.id] }, "all", 0, 50)).items.find(r => r.id === id).seen;
-  const unread = page.items.filter(r => !r.seen && r.id !== ids[1]);
+  const unread = page.items.filter(r => !r.seen && r.id !== last);
   assert(unread.length >= 2, "要两封未读邮件");
   const [u1, u2] = unread;
   await button(u1.id).focus();
@@ -292,7 +378,7 @@ async (p) => {
 
   at("阅读窗格里按 U");
   // 打开一封本来就是已读的邮件，焦点放到阅读窗格的按钮上：U 作用于正在读的那封，标回未读以后不会又被自动标成已读
-  const read = (await call("mailList", { kind: "accounts", ids: [owner.id] }, "all", 0, 50)).items.find(r => r.seen && r.id !== ids[1]);
+  const read = (await call("mailList", { kind: "accounts", ids: [owner.id] }, "all", 0, 50)).items.find(r => r.seen && r.id !== last);
   assert(read, "要一封已读邮件");
   await button(read.id).click();
   await until(async () => await button(read.id).getAttribute("aria-pressed") === "true", "打开这封已读邮件");
@@ -377,6 +463,144 @@ async (p) => {
   await p.waitForTimeout(400);
   assert(await p.evaluate(() => document.activeElement?.getAttribute("aria-label")) === "搜索邮件", "列表刷新好以后焦点不应被抢回列表");
 
+  at("删掉正在读的那封以后接着看");
+  // 键盘删：点开一封，焦点移出列表，按 Delete 确认；下一封被打开，焦点也落在它上面
+  const clearMarks = async () => { const clear = p.getByRole("button", { name: "清除选择" }); if (await clear.count()) await clear.click(); };
+  const rows = await pageIds();
+  await button(rows[5]).click();
+  await opened(rows[5], "点开一封");
+  await toBody();
+  await p.keyboard.press("Delete");
+  await alert.waitFor();
+  assert((await alert.getByRole("heading").innerText()) === "仅从本机删除这封邮件？", "删的是正在读的这封");
+  await alert.getByRole("button", { name: /^确认仅本地删除/ }).click();
+  await rowOf(rows[5]).waitFor({ state: "detached" });
+  await opened(rows[6], "键盘删掉正在读的那封以后打开下一封");
+  await focusIs(rows[6], "焦点也落到下一封");
+  // 右键删正在读的那封：同样接着打开下一封
+  await clearMarks();
+  await button(rows[8]).click();
+  await opened(rows[8], "点开另一封");
+  await button(rows[8]).click({ button: "right" });
+  await p.getByRole("menu").waitFor();
+  await p.getByRole("menuitem", { name: "仅本地删除右键这封邮件" }).click();
+  await alert.waitFor();
+  await alert.getByRole("button", { name: /^确认仅本地删除/ }).click();
+  await rowOf(rows[8]).waitFor({ state: "detached" });
+  await opened(rows[9], "右键删掉正在读的那封以后打开下一封");
+  // 删的是本页最后一封：往上找
+  await clearMarks();
+  const tail = await pageIds();
+  const [beforeLast, lastNow] = tail.slice(-2);
+  await button(lastNow).click();
+  await opened(lastNow, "点开本页最后一封");
+  await toBody();
+  await p.keyboard.press("Delete");
+  await alert.waitFor();
+  await alert.getByRole("button", { name: /^确认仅本地删除/ }).click();
+  await rowOf(lastNow).waitFor({ state: "detached" });
+  await opened(beforeLast, "删掉本页最后一封以后往上找");
+  await clearMarks();
+
+  at("正文里按键");
+  // 点一下正文里的一段字，焦点进到正文框架里。正文框架不准脚本，位置从主页面算好以后用鼠标点
+  const clickBody = async () => {
+    const point = await until(() => p.evaluate(() => {
+      const box = document.querySelector('iframe[title="邮件 HTML 正文"]');
+      const line = [...(box?.contentDocument?.querySelectorAll("p") ?? [])].find(el => el.textContent.includes("这是一封浏览器预览使用的示例邮件"));
+      if (!line) return null;
+      const outer = box.getBoundingClientRect(), inner = line.getBoundingClientRect();
+      return { x: outer.left + inner.left + 6, y: outer.top + inner.top + inner.height / 2 };
+    }), "正文显示出来", 5000);
+    await p.mouse.click(point.x, point.y);
+    await until(() => p.evaluate(() => document.activeElement?.tagName === "IFRAME"), "焦点进到正文框架里", 3000);
+  };
+  const now2 = await pageIds();
+  const weeklyAt = (await Promise.all(now2.map(subjectOf))).findIndex((text, n) => text.startsWith("项目进展周报") && n > 0 && n < now2.length - 1);
+  assert(weeklyAt > 0, "本页要有一封不在首尾的「项目进展周报」");
+  const weekly = now2[weeklyAt];
+  const openWeekly = async () => {
+    await button(weekly).click();
+    await opened(weekly, "点开周报");
+    await clickBody();
+  };
+  await openWeekly();
+  await p.keyboard.press("j");
+  await opened(now2[weeklyAt + 1], "正文里按 j 打开下一封");
+  await openWeekly();
+  await p.keyboard.press("k");
+  await opened(now2[weeklyAt - 1], "正文里按 k 打开上一封");
+  // U：先等点开的这封自动标成已读，再在正文里按 u 标回未读
+  await openWeekly();
+  await until(async () => await seenOf(weekly) === true, "点开以后标为已读");
+  await p.keyboard.press("u");
+  await until(async () => await seenOf(weekly) === false, "正文里按 u 标回未读");
+  await p.waitForTimeout(600);
+  assert(await seenOf(weekly) === false, "标回未读以后不应又被自动标成已读");
+  // Delete：弹出删除确认，取消
+  await clickBody();
+  await p.keyboard.press("Delete");
+  await alert.waitFor();
+  assert((await alert.getByRole("heading").innerText()) === "仅从本机删除这封邮件？", "正文里按 Delete 删的是正在读的这封");
+  await alert.getByRole("button", { name: "取消" }).click();
+  await alert.waitFor({ state: "detached" });
+  assert(await rowOf(weekly).count() === 1, "取消不删");
+  // ⌘A / Ctrl+A 仍归正文：全选正文的字，不勾选列表
+  const checkedBefore = await p.locator("li[data-mail-row] input:checked").count();
+  await clickBody();
+  await p.keyboard.press("ControlOrMeta+a");
+  await p.waitForTimeout(200);
+  assert(await p.locator("li[data-mail-row] input:checked").count() === checkedBefore, "正文里全选不应勾选列表");
+  const selectedText = await p.evaluate(() => document.querySelector('iframe[title="邮件 HTML 正文"]').contentDocument.getSelection().toString());
+  assert(selectedText.includes("这是一封浏览器预览使用的示例邮件"), "正文里的字应被选中：" + selectedText.slice(0, 40));
+  // 合成的按键不算：往正文框架里发一个 j，什么也不发生
+  await p.evaluate(() => document.querySelector('iframe[title="邮件 HTML 正文"]').contentDocument.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, cancelable: true })));
+  await p.waitForTimeout(400);
+  assert(await button(weekly).getAttribute("aria-pressed") === "true", "合成的按键不应打开别的邮件");
+  assert(await p.evaluate(() => document.activeElement?.tagName) === "IFRAME", "合成的按键不应挪走焦点");
+
+  at("点开一封再按 J 以后按键作用于正在读的这封");
+  // 点开 A 会顺带勾上它；按 J 打开 B 以后焦点离开列表（落到页面上、进到正文框架里），U 和 Delete 都作用于 B，不落到 A 上
+  const now3 = await pageIds();
+  const subjects3 = await Promise.all(now3.map(subjectOf));
+  // B 要有 HTML 正文（模拟数据里「下次会议安排」只有纯文本），A、B 后面还要再有一封
+  const aAt = subjects3.findIndex((text, n) => n > 0 && n < now3.length - 2 && !subjects3[n + 1].startsWith("下次会议安排"));
+  assert(aAt > 0, "本页要有合适的 A、B");
+  const [mailA, mailB] = [now3[aAt], now3[aAt + 1]];
+  await button(mailA).click();
+  await opened(mailA, "点开 A");
+  await until(async () => await seenOf(mailA) === true, "A 点开以后标为已读");
+  assert(await rowOf(mailA).locator("input[type=checkbox]").isChecked(), "点开会顺带勾上 A");
+  await p.keyboard.press("j");
+  await opened(mailB, "按 j 打开 B");
+  assert(!(await rowOf(mailA).locator("input[type=checkbox]").isChecked()), "换一封读以后 A 的顺带勾选清掉");
+  await until(async () => await seenOf(mailB) === true, "B 停留 1 秒以后标为已读");
+  // 焦点落到页面上：U 和 Delete 作用于 B
+  await p.locator("article h2").click();
+  await toBody();
+  await p.keyboard.press("u");
+  await until(async () => await seenOf(mailB) === false, "焦点在页面上按 u 作用于 B");
+  assert(await seenOf(mailA) === true, "焦点在页面上按 u 不应改到 A");
+  await p.keyboard.press("Delete");
+  await alert.waitFor();
+  assert((await alert.getByRole("heading").innerText()) === "仅从本机删除这封邮件？", "Delete 删的是正在读的这一封");
+  const listed = await alert.getByRole("list", { name: "即将删除的邮件" }).innerText();
+  assert(listed.includes(subjects3[aAt + 1]) && !listed.includes(subjects3[aAt]), "确认框里列的应是 B：" + listed);
+  await alert.getByRole("button", { name: "取消" }).click();
+  await alert.waitFor({ state: "detached" });
+  // 焦点进到正文框架里：U 同样作用于 B
+  await clickBody();
+  await p.keyboard.press("u");
+  await until(async () => await seenOf(mailB) === true, "正文框架里按 u 作用于 B");
+  assert(await seenOf(mailA) === true, "正文框架里按 u 不应改到 A");
+  // 主动勾的照旧：勾上 A 以后按 J 换一封读，A 的勾选留着
+  await rowOf(mailA).locator("input[type=checkbox]").check();
+  await button(mailB).focus();
+  await p.keyboard.press("j");
+  await opened(now3[aAt + 2], "按 j 打开 B 的下一封");
+  assert(await rowOf(mailA).locator("input[type=checkbox]").isChecked(), "主动勾的 A 不应被清掉");
+  await clearMarks();
+
   at("侧栏按钮上按 Delete");
   // 侧栏里 Delete 删的是账号，焦点在侧栏的其他按钮上时不删邮件
   const totalBefore = await total();
@@ -447,7 +671,8 @@ async (p) => {
   const helpText = await help.innerText();
   assert(helpText.includes("在输入框里打字时只有 " + (mac ? "⌘K 和 ⌘F" : "Ctrl+K 和 Ctrl+F") + " 起作用"), "应说明输入框里只有哪两个快捷键起作用");
   assert(helpText.includes("带不带修饰键都不起作用"), "应说明开着窗口时带修饰键的也不起作用");
-  assert(helpText.includes("焦点在以「HTML 排版」显示的正文里时同样不起作用"), "应说明 HTML 正文里不起作用");
+  assert(helpText.includes("焦点在以「HTML 排版」显示的正文里时照样起作用"), "应说明 HTML 正文里照样起作用");
+  assert((await help.locator('[data-shortcut="mailNext"]').innerText()).includes("到页尾翻到下一页"), "J 的说明写明直接打开、到页尾翻页");
   await p.keyboard.press("Escape");
   await help.waitFor({ state: "detached" });
   await focusIs(back, "关掉说明以后焦点回到原处");

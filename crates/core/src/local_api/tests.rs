@@ -1306,6 +1306,118 @@ async fn 先收取再等待时总时长不超过等待的时限() {
     assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
 }
 
+// ---------- 按发件地址找信 ----------
+
+/// 查询串里的一个值，照浏览器表单的写法转义（加号写成 %2B）
+fn encoded(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn 按发件地址精确筛选且不被显示名冒充() {
+    let fixture = Fixture::new();
+    let f = &fixture;
+    f.deliver(&f.owner, &[code_mail("real", T0, &["owner@example.test"], "111222")]);
+    // 更新的一封冒充邮件：显示名写成真实地址，实际地址是别处的，也带验证码
+    let spoof = FetchedMail {
+        sender: "no-reply@accounts.example.test <evil@phish.example.test>".into(),
+        ..code_mail("spoof", T0 + 1000, &["owner@example.test"], "999888")
+    };
+    f.deliver(&f.owner, &[spoof]);
+    let code = |query: String| async move { f.get(&format!("/api/code?email=owner@example.test&{query}&token={KEY}")).await };
+
+    // from 是包含匹配、也查名字：冒充那封更新，拿到的是它
+    assert_eq!(code("from=no-reply@accounts.example.test".into()).await.body["code"], json!("999888"));
+    // fromAddress 只认真实地址，英文字母不分大小写
+    let real = code("fromAddress=no-reply@accounts.example.test".into()).await;
+    assert_eq!((real.status, &real.body["code"]), (200, &json!("111222")));
+    assert_eq!(real.body["mail"]["fromAddress"], json!("no-reply@accounts.example.test"));
+    assert_eq!(code("fromAddress=No-Reply@Accounts.Example.TEST".into()).await.body["code"], json!("111222"));
+    assert_eq!(code("fromAddress=evil@phish.example.test".into()).await.body["code"], json!("999888"));
+    assert_eq!(code("fromAddress=nobody@example.test".into()).await.body["code"], Value::Null);
+    // 值两头的空白（制表符、换行、U+0085 这类也算）和别的参数一样先去掉，再校验
+    for written in ["no-reply@accounts.example.test%09", "%C2%85No-Reply@Accounts.Example.TEST%0A", "%20%20no-reply@accounts.example.test"] {
+        let response = code(format!("fromAddress={written}")).await;
+        assert_eq!((response.status, &response.body["code"]), (200, &json!("111222")), "{written}");
+    }
+
+    // 加号地址：查询串里写字面量的 +、写 %2B、写成大写都能查到
+    f.deliver(&f.owner, &[FetchedMail {
+        sender: "Bounce <bounce+tag@example.test>".into(),
+        ..code_mail("bounce", T0 + 2000, &["owner@example.test"], "333444")
+    }]);
+    for written in ["bounce+tag@example.test", "bounce%2Btag@example.test", "BOUNCE%2BTAG@EXAMPLE.TEST"] {
+        assert_eq!(code(format!("fromAddress={written}")).await.body["code"], json!("333444"), "{written}");
+    }
+
+    // 应答里的 fromAddress 原样传回去：拿到的正好是发件地址相同的那些
+    let list = f.get(&format!("/api/mails?email=owner@example.test&token={KEY}")).await;
+    let mails = list.body["mails"].as_array().unwrap().clone();
+    assert_eq!(mails.len(), 6);
+    for mail in &mails {
+        let address = mail["fromAddress"].as_str().unwrap();
+        let url = format!("/api/mails?email=owner@example.test&fromAddress={}&token={KEY}", encoded(address));
+        let same = f.get(&url).await;
+        assert_eq!(same.status, 200, "{address}");
+        let expected: Vec<&Value> = mails.iter().filter(|m| m["fromAddress"].as_str().unwrap().eq_ignore_ascii_case(address)).map(|m| &m["id"]).collect();
+        let got: Vec<&Value> = same.body["mails"].as_array().unwrap().iter().map(|m| &m["id"]).collect();
+        assert_eq!(got, expected, "{address}");
+    }
+    // 列表接口同样可以叠加别的条件
+    let both = f.get(&format!("/api/mails?email=owner@example.test&fromAddress=sender@example.test&subject=alias&token={KEY}")).await;
+    assert_eq!(subjects(&both), ["主题 alias-new", "主题 alias-old"]);
+
+    // 发件人只有名字：应答里的 fromAddress 和以前一样是名字原样；它不是地址，传回来是 400
+    f.deliver(&f.owner, &[FetchedMail { sender: "只有名字".into(), ..mail("name-only", T0 + 3000, &["owner@example.test"]) }]);
+    let latest = f.get(&format!("/api/mails/latest?email=owner@example.test&token={KEY}")).await;
+    assert_eq!((&latest.body["mail"]["from"], &latest.body["mail"]["fromAddress"]), (&json!("只有名字"), &json!("只有名字")));
+    let back = f.get(&format!("/api/mails?email=owner@example.test&fromAddress={}&token={KEY}", encoded("只有名字"))).await;
+    assert_eq!(back.status, 400);
+    // 写法不规范的旧数据（尖括号里带空白）：应答里的 fromAddress 照旧拆得出来，但按它找不到这封，和界面上入口不可用一致
+    f.deliver(&f.owner, &[FetchedMail { sender: "Old < spaced@example.test >".into(), ..mail("spaced", T0 + 4000, &["owner@example.test"]) }]);
+    let latest = f.get(&format!("/api/mails/latest?email=owner@example.test&token={KEY}")).await;
+    assert_eq!(latest.body["mail"]["fromAddress"], json!("spaced@example.test"));
+    let back = f.get(&format!("/api/mails?email=owner@example.test&fromAddress=spaced@example.test&token={KEY}")).await;
+    assert_eq!((back.status, back.body["mails"].as_array().map(Vec::len)), (200, Some(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn 发件地址参数写错时先报错不收取() {
+    let fixture = Fixture::new();
+    let f = &fixture;
+    let started = Instant::now();
+    let check = |target: String| async move {
+        let response = f.get(&target).await;
+        assert_eq!((response.status, error_code(&response)), (400, "bad_request"), "{target}");
+        // 报错不回显请求里的值
+        assert!(!response.body.to_string().contains("wrong.example"), "{target}：{}", response.body);
+        response
+    };
+    let base = format!("/api/mails?email=owner@example.test&token={KEY}");
+    // 和 from 同时给
+    check(format!("{base}&from=x&fromAddress=a@wrong.example")).await;
+    // 不合格的值：即使要求先收取，也先报错，不去收取
+    // 两头不是空白的控制字符（这里是 U+0001）不会被去掉，同样报错
+    for value in ["a@@wrong.example", "wrong.example", "a%09b@wrong.example", "%3Ca@wrong.example%3E", "a%E2%80%AE@wrong.example", "a@wrong.example%01"] {
+        check(format!("{base}&refresh=1&fromAddress={value}")).await;
+    }
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0, "参数写错时不应先去收取");
+    // 等待接口：马上报错，不等，也不占等待名额
+    check(format!("/api/code?email=owner@example.test&wait=5&refresh=1&fromAddress=x@@wrong.example&token={KEY}")).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(f.api.waiting.lock().unwrap().is_empty(), "不应占等待名额");
+    assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0);
+    // 参数名的大小写写错：读接口本来不拒绝不认识的参数，这里单独拦下
+    for name in ["fromaddress", "FromAddress", "FROMADDRESS"] {
+        let response = check(format!("{base}&{name}=a@wrong.example")).await;
+        assert!(response.body["error"]["message"].as_str().unwrap().contains("fromAddress"));
+    }
+    // 空值当作没写，和别的读参数一样
+    assert_eq!(f.get(&format!("{base}&fromAddress=")).await.status, 200);
+    // 令牌不对时先报令牌，不透露参数的事
+    assert_eq!(f.get("/api/mails?email=owner@example.test&fromaddress=a@wrong.example&token=wrong").await.status, 401);
+}
+
 
 // ---------- 附件 ----------
 

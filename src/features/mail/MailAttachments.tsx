@@ -22,7 +22,7 @@ import {
   type KindKey,
 } from "./attachments";
 import { ALL_PARTS, beginJob, cancelJob, endJob, jobKey, listenProgress, rememberSaved, useAttachmentJobs } from "./attachmentJobs";
-import { useJobStatus, useStartReceive } from "./useMailbox";
+import { useDwell, useJobStatus, useStartReceive, type OpenedBy } from "./useMailbox";
 
 const ICONS: Record<KindKey, LucideIcon> = {
   pdf: FileText, word: FileText, sheet: FileSpreadsheet, slides: Presentation, archive: Archive, image: FileImage,
@@ -30,13 +30,13 @@ const ICONS: Record<KindKey, LucideIcon> = {
 };
 type Confirm = { kind: "one"; item: MailAttachment } | { kind: "all"; size: number; approx: boolean };
 
-/** 附件区域。已知没有附件的邮件什么也不渲染、也不请求。 */
-export function MailAttachments({ row }: { row: MailRow }) {
+/** 附件区域。已知没有附件的邮件什么也不渲染、也不请求。`by` 是这封邮件的打开方式 */
+export function MailAttachments({ row, by = "pointer" }: { row: MailRow; by?: OpenedBy }) {
   if (row.attachmentCount === 0) return null;
-  return <AttachmentPanel row={row} />;
+  return <AttachmentPanel row={row} by={by} />;
 }
 
-function AttachmentPanel({ row }: { row: MailRow }) {
+function AttachmentPanel({ row, by = "pointer" }: { row: MailRow; by?: OpenedBy }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   // 升级前的邮件要联网取结构才知道有没有附件。邮箱已经需要重新登录或者连接出错时先不去取，等用户点
@@ -44,8 +44,11 @@ function AttachmentPanel({ row }: { row: MailRow }) {
   const owner = useAccounts().data?.find((account) => account.id === row.accountId);
   const unhealthy = unknown && (owner?.state === "auth_required" || owner?.state === "error");
   const [asked, setAsked] = useState(false);
+  // 还不知道附件的旧邮件要联网取结构：用 J、K 翻到的停留满 1 秒才去取，连按翻过的不发请求。
+  // 附件个数已知的读的是本地缓存，不用等
+  const settled = useDwell(by);
   const query = useQuery({ queryKey: ["mail-attachments", row.id], queryFn: () => api.mailAttachments(row.id), staleTime: 60_000, retry: false,
-    enabled: !unhealthy || asked });
+    enabled: asked || (!unhealthy && (!unknown || settled)) });
   const list = query.data;
   // 升级前收下来的邮件这时才知道附件：把列表里这一行的个数补上
   useEffect(() => {

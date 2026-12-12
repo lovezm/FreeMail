@@ -1,5 +1,6 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
 // 覆盖：打开即标为已读、增量收取不冲掉本机的已读、右键单封与批量标记、
+// 用 J 翻到的邮件停留满 1 秒才标为已读（翻过去的不标、不发请求；停留期间按两次 U 的不再自动标；鼠标点开的、键盘打开后又点了同一封的立刻标）、
 // 关闭"打开邮件时标为已读"后不再自动标记、全量重新收取、写回失败时的提示。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-seen open http://localhost:1420
@@ -159,6 +160,95 @@ async (p) => {
     assert(await toRead.getAttribute("aria-disabled") === "true", "没有可变的邮件时应禁用");
     await p.keyboard.press("Escape");
     await p.getByRole("menu").waitFor({ state: "hidden" });
+    await clearSelection();
+
+    at("键盘翻过去的不标已读");
+    // 用 J 打开一封未读邮件，不到 1 秒又按 J：前一封仍是未读，也没有为它发过标记请求；停下的那封满 1 秒才标
+    const opened = id => item(id).locator('button[aria-pressed="true"]').waitFor();
+    const bodyShown = () => until(() => p.locator("article").getByRole("button", { name: "纯文本", exact: true }).isEnabled(), "正文显示出来");
+    const focusRow = id => p.locator('button[data-mail-id="' + id + '"]').focus();
+    const skip = new Set([a.id]);
+    const unreadRow = rows => rows.findIndex((row, n) => n > 0 && n < rows.length - 1 && !row.seen && !skip.has(row.id));
+    const rows1 = await list();
+    const pairAt = rows1.findIndex((row, n) => n > 0 && n < rows1.length - 1 && !row.seen && !rows1[n + 1].seen && !skip.has(row.id) && !skip.has(rows1[n + 1].id));
+    assert(pairAt > 0, "要两封挨着的未读邮件");
+    const [passed, stay] = [rows1[pairAt], rows1[pairAt + 1]];
+    skip.add(passed.id).add(stay.id);
+    const sentBefore = (await sent()).length;
+    await focusRow(rows1[pairAt - 1].id);
+    await p.keyboard.press("j");
+    await opened(passed.id);
+    await bodyShown();
+    await p.waitForTimeout(250);
+    await p.keyboard.press("j");
+    const stayedAt = Date.now();
+    await opened(stay.id);
+    await p.waitForTimeout(Math.max(0, 600 - (Date.now() - stayedAt)));
+    assert(await seenOf(stay.id) === false, "停留不到 1 秒还不应标为已读");
+    await until(async () => await seenOf(stay.id) === true, "停留满 1 秒后标为已读", 1500);
+    assert(await seenOf(passed.id) === false, "翻过去的那封应仍是未读");
+    assert(!(await sent()).slice(sentBefore).some(call => call.ids.includes(passed.id)), "不应为翻过去的那封发标记请求");
+
+    at("停留期间列表刷新");
+    // 停留期间这封的数据换成新的（后台收取补了内容）：打开方式照旧是键盘，仍要停留满 1 秒才标
+    const rows5 = await list();
+    const refreshed = rows5[unreadRow(rows5)];
+    skip.add(refreshed.id);
+    await focusRow(rows5[rows5.indexOf(refreshed) - 1].id);
+    await p.keyboard.press("j");
+    const refreshedAt = Date.now();
+    await opened(refreshed.id);
+    await p.evaluate(async id => {
+      const { api } = await import("/src/ipc/index.ts");
+      const { queryClient } = await import("/src/lib/queryClient.ts");
+      window.__plainMailList = api.mailList;
+      api.mailList = async (...args) => {
+        const page = await window.__plainMailList(...args);
+        return { ...page, items: page.items.map(row => row.id === id ? { ...row, subject: row.subject + "（补全）" } : row) };
+      };
+      await queryClient.invalidateQueries({ queryKey: ["mail-list"] });
+    }, refreshed.id);
+    await item(refreshed.id).getByText(refreshed.subject + "（补全）").waitFor({ timeout: 2000 });
+    await p.waitForTimeout(Math.max(0, 600 - (Date.now() - refreshedAt)));
+    assert(await seenOf(refreshed.id) === false, "列表刷新以后仍是键盘打开的，不到 1 秒不应标为已读");
+    await until(async () => await seenOf(refreshed.id) === true, "停留满 1 秒后照样标为已读", 1500);
+    await p.evaluate(async () => {
+      const { api } = await import("/src/ipc/index.ts");
+      const { queryClient } = await import("/src/lib/queryClient.ts");
+      api.mailList = window.__plainMailList;
+      await queryClient.invalidateQueries({ queryKey: ["mail-list"] });
+    });
+
+    at("停留期间按两次 U");
+    const rows2 = await list();
+    const toggled = rows2[unreadRow(rows2)];
+    skip.add(toggled.id);
+    await focusRow(rows2[rows2.indexOf(toggled) - 1].id);
+    await p.keyboard.press("j");
+    await opened(toggled.id);
+    await bodyShown();
+    await p.keyboard.press("u");
+    await shownAs(toggled.id, "已读");
+    await p.keyboard.press("u");
+    await shownAs(toggled.id, "未读");
+    await p.waitForTimeout(1500);
+    assert(await seenOf(toggled.id) === false, "停留期间手动改过已读状态的，不应再被自动标成已读");
+
+    at("鼠标点开的立刻标");
+    const rows3 = await list();
+    const clicked = rows3[unreadRow(rows3)];
+    skip.add(clicked.id);
+    await open(clicked.id);
+    await until(async () => await seenOf(clicked.id) === true, "鼠标点开的应马上标为已读", 900);
+    // 键盘打开以后 200 毫秒又点了同一封：算点开，马上标，不等 1 秒
+    const rows4 = await list();
+    const late = rows4[unreadRow(rows4)];
+    await focusRow(rows4[rows4.indexOf(late) - 1].id);
+    await p.keyboard.press("j");
+    await opened(late.id);
+    await p.waitForTimeout(200);
+    await open(late.id);
+    await until(async () => await seenOf(late.id) === true, "键盘打开后又点了同一封，应马上标为已读", 400);
     await clearSelection();
 
     at("关闭自动标记");

@@ -102,6 +102,14 @@ export function MailSearchBar() {
       {chip("attachments")}
       <button ref={addressButton} type="button" aria-pressed={count > 0} aria-haspopup="dialog" title={t("mail.search.addressesHint")}
         onClick={() => setEditing(search.addresses.join("\n"))} className={CHIP}>{count ? t("mail.search.addressesOn", { count }) : t("mail.search.addresses")}</button>
+      {/* 只看这个发件人：从右键菜单或阅读窗格设上，这里只显示和清除。地址放在 bdi 里，过长时截断，鼠标停留看完整地址 */}
+      {search.from !== null && <span data-mail-from title={t("mail.search.fromHint", { address: search.from })}
+        className="inline-flex max-w-56 min-w-0 items-center gap-0.5 rounded-md border border-primary/25 bg-primary/10 py-0.5 pr-0.5 pl-1.5 text-[11.5px] font-semibold text-primary">
+        <span className="shrink-0">{t("mail.search.fromLabel")}</span><bdi dir="ltr" className="min-w-0 truncate">{search.from}</bdi>
+        <button type="button" data-mail-from-clear aria-label={t("mail.search.fromClear")} title={t("mail.search.fromClear")}
+          onClick={() => { setSearch({ from: null }); input.current?.focus(); }}
+          className="grid size-4 shrink-0 place-items-center rounded text-primary/80 hover:bg-primary/15 hover:text-primary"><X className="size-3" /></button>
+      </span>}
       {(searching(search) || !!draft) && <button type="button" onClick={() => useReader.getState().clearSearch()}
         className="ml-auto rounded px-1 text-[11.5px] text-primary underline-offset-2 hover:underline">{t("mail.search.clear")}</button>}
     </div>

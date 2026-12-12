@@ -10,6 +10,7 @@
 //   没有指定时按邮箱状态推出失败：需要重新授权的算 auth（确认凭据失效）；连接出错的，原因里有"超时、解析、连接"的算 network，其余算 protocol
 // 每次收完都和后端一样把结果记到账号上（见 recordReceive）
 // 控制状态放在全局对象上：开发服务器热更新过这个文件以后，验收脚本拿到的可能是另一份模块，状态仍要是同一份。
+import { normalizeSenderAddress } from "@/lib/mailAddress";
 import { publicMailUrl } from "@/lib/mailUrl";
 import { recipientMatches } from "@/features/aliases/aliasMatch";
 import type { Api, ApiEvents } from "./api";
@@ -322,6 +323,12 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       const terms = [...new Set(lower(query?.text ?? "").split(/\s+/).filter(Boolean))];
       const wanted = new Set((query?.addresses ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean));
       if (wanted.size > 5000) throw new Error("一次最多按 5000 个收件地址筛选");
+      // 按发件地址：和后端一样先校验（只写空白等于不筛选），再只认纯地址或「名字 <地址>」，不看名字
+      let from: string | null = null;
+      if (query?.from != null && query.from.trim()) {
+        from = normalizeSenderAddress(query.from);
+        if (from === null) throw new Error("发件地址格式不对，要是一个完整的邮箱地址");
+      }
       const matches = (r: MailRow) => {
         const to = (r.recipients ?? []).map((x) => x.address);
         const fields = [lower(r.sender), lower(r.subject), lower(r.email), ...to.map(lower)];
@@ -329,6 +336,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
           && (!wanted.size || wanted.has(r.email.toLowerCase()) || to.some((x) => wanted.has(x)))
           && (!query?.unread || !r.seen) && (query?.since == null || r.receivedAt >= query.since)
           && (!query?.verification || !!r.code || !!r.link)
+          && (from === null || lower(r.sender) === from || lower(r.sender).endsWith(" <" + from + ">"))
           // 和后端一样：还不知道附件的旧缓存选不中
           && (!query?.attachments || (r.attachmentCount ?? 0) > 0);
       };
@@ -477,7 +485,11 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
               continue;
             }
             const subject = ["项目进展周报", "收件确认", "设计稿评审邀请", "下次会议安排"][i % 4] + " · " + (i + 1);
-            rows.set(id, { ...base, sender: "示例通讯 <news@example.invalid>", subject, code: null, link: null });
+            // 每个邮箱的最后三封（第 51、52、53 封，都不是验证码邮件）的发件地址都是带大写的 Alerts@Example.invalid，验收「只看这个发件人」：
+            // 前两封是纯地址（纯地址的入口和大小写），第 53 封的名字冒充示例通讯的地址（只看 news@ 时不能混进来，只看 alerts@ 时要算上）。
+            // 它们是每个邮箱里最早的三封，在默认的「全部邮件」里排在第一页之后（只看收件箱时一个邮箱的邮件不满一页，会出现在第一页）
+            const sender = i === 53 ? "news@example.invalid <Alerts@Example.invalid>" : i >= 51 ? "Alerts@Example.invalid" : "示例通讯 <news@example.invalid>";
+            rows.set(id, { ...base, sender, subject, code: null, link: null });
             const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
             const html = i % 4 === 3 && !demo?.html ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记">${demo?.html ?? ""}</body></html>`;
             bodies.set(id, { text, html, complete: true, legacy: false, inlineImages: demo?.cached ?? [] });

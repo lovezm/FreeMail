@@ -33,7 +33,7 @@ export type MailListFn = (scope: MailScope, folder: MailFolder, offset: number, 
 type CodeRow = MailRow & { code: string };
 type LinkRow = MailRow & { link: string };
 
-const NO_QUERY: MailQuery = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false };
+const NO_QUERY: MailQuery = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false, from: null };
 
 /**
  * 查邮件的参数：当前搜索条件叠加「有验证码或验证链接」，从第 0 封取 20 封。

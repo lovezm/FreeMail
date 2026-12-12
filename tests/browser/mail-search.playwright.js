@@ -5,7 +5,10 @@
 // 按收件地址批量筛选（对话框里粘贴清单、只取邮箱地址并列出来、再次打开时回填、取消筛选、数量上限）、
 // 往搜索框里一次粘贴多个邮箱地址先列出来确认再筛选、没有结果时的说明和「在所有邮箱里找」、筛选后翻页、
 // 几种时段各自的起点和清除按钮、下拉里的「不限时间」、只用键盘操作时间下拉（回车、方向键、Esc）、按时段筛选时换一分钟列表不重新挂载（勾选和焦点都在）、
-// 过了零点起点自动换到新的一天（翻页、勾选、滚动位置、焦点都在，「今天」不用操作就自己变空）、命令面板里开关时段。
+// 过了零点起点自动换到新的一天（翻页、勾选、滚动位置、焦点都在，「今天」不用操作就自己变空）、命令面板里开关时段、
+// 只看这个发件人（右键菜单复制发件地址和只看、只用键盘从菜单选「只看」以后焦点回到正在读的那一行、
+// 条件和别的筛选叠加、换邮箱时保留、已发送里没有「只看」、叉号和清除筛选、
+// 阅读窗格里纯地址发件人的入口、只有名字时两个入口都不可用并说明原因、冒充写法用的是真实地址）。
 // 拨钟靠替换页面里的 Date.now，再发一次窗口的 focus 事件让共用时钟马上校准。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=mail-search open http://localhost:1420
@@ -59,7 +62,7 @@ async (p) => {
   }, what);
   const forgetQueries = () => p.evaluate(() => { window.__listQueries.length = 0; });
   const footer = p.locator("footer").filter({ hasText: /封邮件/ });
-  const NONE = { text: "", addresses: [], unread: false, since: null, verification: false };
+  const NONE = { text: "", addresses: [], unread: false, since: null, verification: false, from: null };
   // 用同一套模拟数据直接查，和界面上的结果对照
   const expect = (query, scope = { kind: "all" }, offset = 0) => p.evaluate(async ([scope, query, offset]) => {
     const { api } = await import("/src/ipc/index.ts");
@@ -554,6 +557,169 @@ async (p) => {
   assert(await runCommand("一周", "filterLast7d") === "on", "正在按最近 7 天筛选时面板里应显示开着");
   await until(async () => await periodButton.innerText() === "时间" && !(await periodClear.count()), "再执行一次就不按时间筛选");
   await shows(await expect({}), "收尾");
+
+  at("只看这个发件人");
+  // 剪贴板换成记录，不碰系统剪贴板
+  await p.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text) => { window.__copied.push(text); } } });
+  });
+  const fromChip = p.locator("[data-mail-from]");
+  const menu = p.getByRole("menu");
+  const rightClick = async id => {
+    await menu.waitFor({ state: "hidden" });
+    await p.locator('button[data-mail-id="' + id + '"]').click({ button: "right" });
+    await menu.waitFor();
+  };
+  const NEWS = "news@example.invalid";
+  const all = await expect({});
+  const newsRow = all.items.find(row => row.sender === "示例通讯 <news@example.invalid>");
+  assert(newsRow, "第一页要有一封示例通讯");
+  await rightClick(newsRow.id);
+  assert((await menu.getByRole("group", { name: "发件人" }).innerText()).includes("发件人 · " + NEWS), "菜单里写明发件地址");
+  await menu.getByRole("menuitem", { name: "复制发件地址", exact: true }).click();
+  await until(() => p.evaluate(address => window.__copied.at(-1) === address, NEWS), "复制发件地址");
+  await p.locator("[data-sonner-toast]").filter({ hasText: "已复制发件地址 " + NEWS }).first().waitFor();
+  await quiet();
+  // 只用键盘：焦点放在这一行、回车打开，Shift+F10 打开菜单，选「只看」按回车。列表按新条件整个重建以后，
+  // 焦点回到正在读的这一行，方向键接着走（鼠标从菜单里点的情形见下面「再设一次」）
+  const mailFocus = () => p.evaluate(() => Number(document.activeElement?.getAttribute("data-mail-id") ?? NaN));
+  await p.locator('button[data-mail-id="' + newsRow.id + '"]').focus();
+  await p.keyboard.press("Enter");
+  await until(async () => await p.locator('button[data-mail-id="' + newsRow.id + '"]').getAttribute("aria-pressed") === "true", "回车打开这封");
+  await p.keyboard.press("Shift+F10");
+  await menu.waitFor();
+  await menu.getByRole("menuitem", { name: "只看这个发件人的邮件", exact: true }).focus();
+  await p.keyboard.press("Enter");
+  const byFrom = await expect({ from: NEWS });
+  await shows(byFrom, "只看这个发件人");
+  await until(async () => await mailFocus() === newsRow.id, "列表重建以后焦点回到正在读的这一行");
+  const newsAt = byFrom.items.findIndex(row => row.id === newsRow.id);
+  assert(newsAt >= 0 && newsAt + 1 < byFrom.items.length, "正在读的这封在结果第一页、后面还有一封");
+  await p.keyboard.press("ArrowDown");
+  await until(async () => await mailFocus() === byFrom.items[newsAt + 1].id, "方向键接着往下走");
+  assert(byFrom.total > 0 && byFrom.total < all.total && byFrom.items.every(row => row.sender.endsWith("<" + NEWS + ">")), "结果应都是这个发件地址发来的");
+  assert(await fromChip.textContent() === "发件人：" + NEWS, "条件上写明发件地址：" + await fromChip.textContent());
+  assert((await fromChip.getAttribute("title")).includes(NEWS) && await fromChip.locator("bdi").getAttribute("dir") === "ltr", "鼠标停留看完整地址，地址隔开方向");
+  assert(await clearAll.count() === 1, "有发件人条件时可以清除筛选");
+  // 和别的条件叠加
+  await chip("未读").click();
+  await shows(await expect({ from: NEWS, unread: true }), "发件人加未读");
+  await chip("未读").click();
+  await shows(byFrom, "去掉未读");
+  // 换到单个邮箱：条件留着
+  await p.locator('[data-account-id="' + first.id + '"]').click();
+  const firstFrom = await expect({ from: NEWS }, { kind: "accounts", ids: [first.id] });
+  await shows(firstFrom, "换到单个邮箱");
+  assert(await fromChip.count() === 1, "换邮箱时发件人条件应留着");
+  // 只认发件地址：这个邮箱里名字冒充 news@、真实地址是别处的那封不算（示例数据里每个邮箱最早的一封）
+  const firstEvery = [...(await expect({}, { kind: "accounts", ids: [first.id] })).items, ...(await expect({}, { kind: "accounts", ids: [first.id] }, 50)).items];
+  const impostor = firstEvery.find(row => row.sender.startsWith(NEWS + " <"));
+  assert(impostor, "示例数据里要有一封名字冒充 news@ 的邮件");
+  assert(firstFrom.total === firstEvery.filter(row => row.sender.endsWith("<" + NEWS + ">")).length, "只看 news@ 时应正好是发件地址是它的那些：" + firstFrom.total);
+  assert(!firstFrom.items.some(row => row.id === impostor.id) && firstFrom.total <= 50, "名字冒充的那封不应混进来");
+  // 叉号：恢复这个邮箱的全部邮件，焦点回到搜索框
+  await p.locator("[data-mail-from-clear]").click();
+  const firstAll = await expect({}, { kind: "accounts", ids: [first.id] });
+  await shows(firstAll, "点叉号");
+  assert(!(await fromChip.count()) && await box.evaluate(el => el === document.activeElement), "点叉号以后条件消失、焦点回到搜索框");
+  // 再设一次，用「清除筛选」也能清掉
+  await rightClick(newsRow.id);
+  await menu.getByRole("menuitem", { name: "只看这个发件人的邮件", exact: true }).click();
+  await shows(firstFrom, "再设一次");
+  await clearAll.click();
+  await shows(firstAll, "清除筛选");
+  assert(!(await fromChip.count()), "清除筛选以后发件人条件也没了");
+
+  at("已发送里没有「只看」");
+  await p.getByRole("group", { name: "邮件文件夹" }).getByRole("button", { name: "已发送", exact: true }).click();
+  const sentFrom = await p.evaluate(async () => (await (await import("/src/ipc/index.ts")).api.receiveStatus())?.id ?? null);
+  await p.getByRole("button", { name: "获取已发送", exact: true }).click();
+  await until(() => p.evaluate(async old => { const job = await (await import("/src/ipc/index.ts")).api.receiveStatus(); return !!job && job.id !== old && !job.running; }, sentFrom), "收取已发送");
+  const sentRow = p.locator("button[data-mail-id]").first();
+  await sentRow.waitFor();
+  await rightClick(Number(await sentRow.getAttribute("data-mail-id")));
+  assert(await menu.getByRole("menuitem", { name: "复制发件地址", exact: true }).count() === 1, "已发送里照样可以复制发件地址");
+  assert(await menu.getByRole("menuitem", { name: "只看这个发件人的邮件", exact: true }).count() === 0, "已发送里不应有「只看」");
+  await p.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await sentRow.click();
+  await p.locator("article [data-sender-copy]").waitFor();
+  assert(await p.locator("article [data-sender-only]").count() === 0, "已发送的邮件在阅读窗格里只给复制");
+  await p.getByRole("group", { name: "邮件文件夹" }).getByRole("button", { name: "全部邮件", exact: true }).click();
+  await shows(firstAll, "回到全部邮件");
+
+  at("纯地址的发件人");
+  // 示例数据里每个邮箱最早的三封发件人是带大写的纯地址，在第 2 页
+  await p.getByRole("button", { name: "下一页邮件", exact: true }).click();
+  const secondPage = await expect({}, { kind: "accounts", ids: [first.id] }, 50);
+  await shows({ total: firstAll.total, items: secondPage.items }, "单个邮箱第 2 页");
+  const alerts = secondPage.items.find(row => row.sender === "Alerts@Example.invalid");
+  assert(alerts, "第 2 页要有纯地址发件人的邮件");
+  await p.locator('button[data-mail-id="' + alerts.id + '"]').click();
+  const only = p.locator("article [data-sender-only]");
+  await only.waitFor();
+  assert(await only.getAttribute("aria-disabled") === null, "纯地址发件人的「只看」应可用");
+  assert(await only.getAttribute("title") === "只看 alerts@example.invalid 发来的邮件（和现有的搜索与筛选同时生效）", "说明里写的是小写的地址：" + await only.getAttribute("title"));
+  await only.click();
+  const alertsOnly = await expect({ from: "alerts@example.invalid" }, { kind: "accounts", ids: [first.id] });
+  await shows(alertsOnly, "只看纯地址发件人");
+  assert(alertsOnly.total === 3 && alertsOnly.items.some(row => row.id === impostor.id), "每个邮箱有三封发件地址是 alerts@ 的邮件，名字冒充 news@ 的那封也算：" + alertsOnly.total);
+  assert(await fromChip.textContent() === "发件人：alerts@example.invalid", "条件上写小写的地址");
+  assert(await p.locator('button[data-mail-id="' + alerts.id + '"]').getAttribute("aria-pressed") === "true", "点「只看」以后正在读的这封照旧开着");
+  await p.locator("article [data-sender-copy]").click();
+  await until(() => p.evaluate(() => window.__copied.at(-1) === "alerts@example.invalid"), "阅读窗格里复制发件地址");
+  await clearAll.click();
+  await shows(firstAll, "清除");
+
+  at("只有名字和冒充写法");
+  // 照 mail-time 的写法改列表里的发件人：第一行只有名字，第二行是冒充写法；同时记下列表查询用的发件人条件
+  await p.evaluate(async () => {
+    const { api } = await import("/src/ipc/index.ts");
+    window.__senderReal = window.__realMailList ?? api.mailList;
+    window.__fromQueries = [];
+    api.mailList = async (...args) => {
+      window.__fromQueries.push(args[5]?.from ?? null);
+      const result = await window.__senderReal(...args);
+      const fake = ["只有名字的发件人", "service@bank.example <notice@phish.example.net>"];
+      return { ...result, items: result.items.map((row, n) => n < fake.length ? { ...row, sender: fake[n] } : row) };
+    };
+  });
+  await chip("未读").click();
+  await chip("未读").click();
+  await until(async () => await p.locator("li[data-mail-row]").first().locator("[data-mail-sender]").innerText() === "只有名字的发件人", "改过的发件人显示出来");
+  const [nameOnly, spoofed] = await p.locator("button[data-mail-id]").evaluateAll(els => els.slice(0, 2).map(el => Number(el.dataset.mailId)));
+  await rightClick(nameOnly);
+  for (const name of ["复制发件地址", "只看这个发件人的邮件"]) {
+    assert(await menu.getByRole("menuitem", { name, exact: true }).getAttribute("aria-disabled") === "true", "只有名字时「" + name + "」不可点");
+  }
+  assert((await menu.locator("[data-sender-note]").innerText()).includes("没有可用的地址"), "菜单里说明为什么不能用");
+  await p.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await p.locator('button[data-mail-id="' + nameOnly + '"]').click();
+  await p.locator("article [data-sender-copy]").waitFor();
+  for (const sel of ["[data-sender-copy]", "[data-sender-only]"]) {
+    const control = p.locator("article " + sel);
+    assert(await control.getAttribute("aria-disabled") === "true" && (await control.getAttribute("title")).includes("没有可用的地址"), sel + " 应不可用并说明原因");
+  }
+  const copiedBefore = await p.evaluate(() => window.__copied.length);
+  // aria-disabled 的按钮 Playwright 不让点，强制点一下
+  await p.locator("article [data-sender-copy]").click({ force: true });
+  await p.waitForTimeout(200);
+  assert(await p.evaluate(() => window.__copied.length) === copiedBefore, "不可用时点了也不复制");
+  // 冒充写法：只看的是尖括号里的真实地址
+  await rightClick(spoofed);
+  assert((await menu.getByRole("group", { name: "发件人" }).innerText()).includes("notice@phish.example.net"), "菜单里写的是真实地址");
+  await menu.getByRole("menuitem", { name: "只看这个发件人的邮件", exact: true }).click();
+  await until(async () => await fromChip.count() === 1 && await fromChip.textContent() === "发件人：notice@phish.example.net", "冒充写法用真实地址筛选");
+  await until(() => p.evaluate(() => window.__fromQueries.at(-1) === "notice@phish.example.net"), "列表按真实地址查询");
+  await p.evaluate(async () => {
+    const { api } = await import("/src/ipc/index.ts");
+    api.mailList = window.__senderReal;
+  });
+  await clearAll.click();
+  await shows(firstAll, "收尾");
+  results.fromNews = byFrom.total;
 
   } catch (error) {
     throw Error("阶段「" + stage + "」失败：" + error.message);

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Image as ImageIcon } from "lucide-react";
 import { api, type AppError, type InlineMailImage } from "@/ipc";
+import { dispatchShortcut } from "@/features/commands/useShortcut";
 import { toAppError } from "@/lib/errors";
 import { isRasterData, mailDocument, type MailDocument } from "./mailDocument";
 import { MailLinkList, openMailLink, PlainLetter, useMailLinkMenu } from "./MailLinks";
@@ -109,9 +110,15 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
     };
     const drops = ["dragover", "drop"];
     drops.forEach(n => doc.addEventListener(n, blockDrop, true));
+    // 正文框架里的按键到不了窗口：交给快捷键分发器，区域算阅读窗格，J、K、U、Delete 这些照样起作用。
+    // 只认真实的按键；链接上的回车、菜单键已经由上面捕获阶段的 handle 处理并 preventDefault，分发器看到就跳过。
+    // 方向键只在邮件列表里登记，正文里照常滚动；⌘C、⌘A 在阅读窗格匹配不到快捷键，照常复制、全选正文
+    const keys = (event: KeyboardEvent) => { if (event.isTrusted) dispatchShortcut(event, "reader"); };
+    doc.addEventListener("keydown", keys);
     cleanup.current = () => {
       names.forEach(n => doc.removeEventListener(n, handle, true));
       drops.forEach(n => doc.removeEventListener(n, blockDrop, true));
+      doc.removeEventListener("keydown", keys);
     };
   }, [prepared, show]);
   async function loadImages(publicDns = false) {

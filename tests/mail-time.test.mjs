@@ -1,6 +1,6 @@
 // 使用 Node 22.18+：pnpm test:mail-time
 // 邮件列表里的时间写法（刚刚、几分钟前、今天、昨天、日期，跨零点、跨年、夏令时、将来的时间、坏数据）、
-// 鼠标停留时的完整时间、发件人只写名字和防冒充，以及它们用到的文案。
+// 鼠标停留时的完整时间、发件人只写名字和防冒充、按发件人找信用的发件地址（和 Rust 共用样例），以及它们用到的文案。
 // 模块里的日期格式在导入时就按当时的时区定下，所以先固定时区再动态导入。日期一律用本地时间构造，
 // 换成任何时区断言都成立；固定成有夏令时的时区，是为了保证测得到夏令时。
 process.env.TZ = "America/New_York";
@@ -8,7 +8,8 @@ process.env.TZ = "America/New_York";
 import test from "node:test";
 import assert from "node:assert/strict";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
-import { senderLabel, splitSender, visibleText } from "../src/lib/mailAddress.ts";
+import senderCases from "./fixtures/sender-address-cases.json" with { type: "json" };
+import { SENDER_ADDRESS_MAX, normalizeSenderAddress, senderAddress, senderLabel, splitSender, visibleText } from "../src/lib/mailAddress.ts";
 
 const { dayStart, fullTime, isoTime, listTimeKey } = await import("../src/lib/mailTime.ts");
 const { PERIODS } = await import("../src/features/mail/mailSearch.ts");
@@ -220,6 +221,50 @@ test("拆出名字和地址", () => {
   for (const sender of ["bob@example.com", "Bob", "<x@example.com>", "Bob <>", '"" <x@example.com>', "Bob <a b@example.com>", "Bob <a<b@example.com>", "Bob <x@example.com> trailing", ""]) {
     assert.equal(splitSender(sender), null, JSON.stringify(sender));
   }
+});
+
+test("发件地址的提取和校验：和 Rust 的 crates/core/src/receive.rs 共用样例", () => {
+  assert.ok(senderCases.cases.length >= 30);
+  for (const item of senderCases.cases) {
+    assert.ok(("sender" in item) !== ("input" in item), item.note + "：sender 和 input 要恰好给一个");
+    const got = "sender" in item ? senderAddress(item.sender) : normalizeSenderAddress(item.input);
+    assert.equal(got, item.address, item.note);
+  }
+  assert.equal(SENDER_ADDRESS_MAX, 320);
+});
+
+test("发件地址只认真实地址：冒充写法取到真实地址，名字和地址里的方向控制符各自处理", () => {
+  // 名字写成别的地址：列表里写完整原文，按发件人找信用的是尖括号里的真实地址
+  assert.equal(senderAddress("service@bank.example <notice@phish.example.net>"), "notice@phish.example.net");
+  assert.equal(senderLabel("service@bank.example <notice@phish.example.net>"), "service@bank.example <notice@phish.example.net>");
+  // 方向控制符在名字里：显示时去掉，地址照样取到；在地址里：取不到，入口不可用，免得看到的地址和实际的不一样
+  assert.equal(senderAddress("\u202eelpmaxe.knab@ecivres <notice@phish.example.net>"), "notice@phish.example.net");
+  assert.equal(senderAddress("Name <notice@\u202eten.elpmaxe\u202c>"), null);
+  // 只有名字：取不到
+  assert.equal(senderAddress("示例通讯"), null);
+  // JS 自带的 trim 会去掉 U+FEFF、不去掉 U+0085，和 Rust 正好相反：查询值照 Rust 的规则去两边空白
+  assert.notEqual("a@example.test\u{FEFF}".trim(), "a@example.test\u{FEFF}");
+  assert.equal(normalizeSenderAddress("　a@example.test "), "a@example.test");
+  assert.equal(senderAddress("a@example.test\u{FEFF}"), null);
+  // 存下来的发件人只看原文、不去空白，和查询条件逐字对应
+  assert.equal(senderAddress("a@example.test\u0085"), null);
+  assert.equal(senderAddress("Name<a@example.test>"), null);
+  assert.equal(senderAddress("Name < a@example.test >"), null);
+  assert.equal(senderAddress(" <A@Example.test>"), "a@example.test", "名字为空的旧格式照样能用");
+});
+
+test("取得到的发件地址，按和数据库相同的条件一定找得到这封", () => {
+  // 数据库的条件：发件人整个等于这个地址，或者以「 <这个地址>」结尾；只把英文字母转小写（见 crates/core/src/store/mail.rs）
+  const lower = (text) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+  const found = (sender, address) => lower(sender) === address || lower(sender).endsWith(" <" + address + ">");
+  let checked = 0;
+  for (const item of senderCases.cases.filter((item) => "sender" in item)) {
+    const address = senderAddress(item.sender);
+    if (address === null) continue;
+    assert.ok(found(item.sender, address), item.note);
+    checked++;
+  }
+  assert.ok(checked >= 6, "样例里要有足够多取得到地址的：" + checked);
 });
 
 test("文案都写了，并带着对应的占位符", () => {

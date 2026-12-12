@@ -91,18 +91,31 @@ test("没有任何条件时不带查询参数", () => {
 
 test("每一种条件都会生效，时段用传进来的起点", () => {
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, text: "  code github " }, null),
-    { text: "code github", addresses: [], unread: false, since: null, verification: false, attachments: false });
-  assert.deepEqual(toMailQuery({ ...NO_SEARCH, period: "today" }, 1000), { text: "", addresses: [], unread: false, since: 1000, verification: false, attachments: false });
-  assert.deepEqual(toMailQuery({ ...NO_SEARCH, unread: true }, 1000), { text: "", addresses: [], unread: true, since: null, verification: false, attachments: false },
+    { text: "code github", addresses: [], unread: false, since: null, verification: false, attachments: false, from: null });
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, period: "today" }, 1000), { text: "", addresses: [], unread: false, since: 1000, verification: false, attachments: false, from: null });
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, unread: true }, 1000), { text: "", addresses: [], unread: true, since: null, verification: false, attachments: false, from: null },
     "不按时间筛选时即使传了起点也是 null");
   assert.equal(searching({ ...NO_SEARCH, period: "15m" }), true);
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, unread: true, verification: true, addresses: ["a@example.test"] }, 1000),
-    { text: "", addresses: ["a@example.test"], unread: true, since: null, verification: true, attachments: false });
+    { text: "", addresses: ["a@example.test"], unread: true, since: null, verification: true, attachments: false, from: null });
   // 只看有附件的：单独开着也算有条件
   assert.equal(searching({ ...NO_SEARCH, attachments: true }), true);
   assert.deepEqual(toMailQuery({ ...NO_SEARCH, attachments: true }, 1000),
-    { text: "", addresses: [], unread: false, since: null, verification: false, attachments: true });
+    { text: "", addresses: [], unread: false, since: null, verification: false, attachments: true, from: null });
   assert.equal(ADDRESS_LIMIT, 5000);
+});
+
+test("发件人条件：单独设上也算有条件，原样传给后端，有它时不算只按时间筛选", () => {
+  assert.equal(NO_SEARCH.from, null);
+  assert.equal(searching({ ...NO_SEARCH, from: "news@example.invalid" }), true);
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, from: "news@example.invalid" }, null),
+    { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false, from: "news@example.invalid" });
+  // 和别的条件叠加
+  assert.deepEqual(toMailQuery({ ...NO_SEARCH, from: "news@example.invalid", unread: true, text: " 周报 " }, null),
+    { text: "周报", addresses: [], unread: true, since: null, verification: false, attachments: false, from: "news@example.invalid" });
+  const both = toMailQuery({ ...NO_SEARCH, from: "news@example.invalid", period: "today" }, 1000);
+  assert.equal(onlyPeriod(both), false, "有发件人条件时空列表要讲搜索条件，不是只讲时间");
+  assert.equal(onlyPeriod(toMailQuery({ ...NO_SEARCH, period: "today" }, 1000)), true);
 });
 
 test("各时段的起点", () => {
@@ -139,7 +152,7 @@ test("只按时间筛选：没有别的条件时才算", () => {
   const query = (change) => toMailQuery({ ...NO_SEARCH, ...change }, 1000);
   assert.equal(onlyPeriod(query({ period: "15m" })), true);
   assert.equal(onlyPeriod(query({ period: "today" })), true);
-  for (const extra of [{ text: "code" }, { unread: true }, { verification: true }, { attachments: true }, { addresses: ["a@example.test"] }]) {
+  for (const extra of [{ text: "code" }, { unread: true }, { verification: true }, { attachments: true }, { addresses: ["a@example.test"] }, { from: "a@example.test" }]) {
     assert.equal(onlyPeriod(query({ period: "1h", ...extra })), false, JSON.stringify(extra));
     assert.equal(onlyPeriod(query(extra)), false, "没选时段：" + JSON.stringify(extra));
   }

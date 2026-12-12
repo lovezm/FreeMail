@@ -1,0 +1,224 @@
+{
+  "cases": [
+    {
+      "sender": "Example 账号 <No-Reply@Example.test>",
+      "address": "no-reply@example.test",
+      "note": "名字加地址：取尖括号里的地址，英文字母转小写"
+    },
+    {
+      "sender": "Alerts@Example.invalid",
+      "address": "alerts@example.invalid",
+      "note": "纯地址带大写"
+    },
+    {
+      "sender": " <a@example.test>",
+      "address": "a@example.test",
+      "note": "旧格式：名字为空，只有「 <地址>」"
+    },
+    {
+      "sender": "service@bank.example <notice@phish.example.net>",
+      "address": "notice@phish.example.net",
+      "note": "冒充写法：名字写成别的地址，取到的是真实地址"
+    },
+    {
+      "sender": "\"Team, Inc.\" <team@example.org>",
+      "address": "team@example.org",
+      "note": "带引号和逗号的名字"
+    },
+    {
+      "sender": "只有名字",
+      "address": null,
+      "note": "只有名字，没有地址"
+    },
+    {
+      "sender": "",
+      "address": null,
+      "note": "空串"
+    },
+    {
+      "sender": "Name <a@b@c>",
+      "address": null,
+      "note": "两个 @"
+    },
+    {
+      "sender": "Name <@x.test>",
+      "address": null,
+      "note": "@ 前面为空"
+    },
+    {
+      "sender": "Name <a@>",
+      "address": null,
+      "note": "@ 后面为空"
+    },
+    {
+      "sender": "Name <a@example.test",
+      "address": null,
+      "note": "缺右尖括号：整段不是地址"
+    },
+    {
+      "sender": "Name <>",
+      "address": null,
+      "note": "尖括号里为空"
+    },
+    {
+      "sender": "Name <a\u202e@example.test>",
+      "address": null,
+      "note": "地址里有方向控制符 U+202E"
+    },
+    {
+      "sender": "Name <a\u200b@example.test>",
+      "address": null,
+      "note": "地址里有零宽空格 U+200B"
+    },
+    {
+      "sender": "Name <a@example.test\udb40\udc41>",
+      "address": null,
+      "note": "地址里有标签字符 U+E0041"
+    },
+    {
+      "sender": "Zoe\u200d <z@example.test>",
+      "address": "z@example.test",
+      "note": "名字里有零宽连接符 U+200D，照样取到地址"
+    },
+    {
+      "sender": "a@example.test\ufeff",
+      "address": null,
+      "note": "发件人原文末尾带 U+FEFF：它不是空白，不去掉，算格式字符"
+    },
+    {
+      "sender": "a@example.test\u0085",
+      "address": null,
+      "note": "发件人原文末尾带 U+0085：只看原文、不去空白，按地址查不回这封，所以不给"
+    },
+    {
+      "sender": "Name <a@example.test\u0085>",
+      "address": null,
+      "note": "尖括号里末尾的 U+0085：只看原文，不给"
+    },
+    {
+      "sender": "Name <a@example.test\ufeff>",
+      "address": null,
+      "note": "尖括号里末尾的 U+FEFF：不是空白，算格式字符"
+    },
+    {
+      "sender": "Name < a@example.test\u3000>",
+      "address": null,
+      "note": "尖括号里两边带空白（含全角空格）：只看原文，按地址查不回这封，不给"
+    },
+    {
+      "sender": "a@example.test",
+      "address": "a@example.test",
+      "note": "纯地址原样"
+    },
+    {
+      "sender": "Name<a@example.test>",
+      "address": null,
+      "note": "「<」前面没有空格：查询条件认不出，入口也不给"
+    },
+    {
+      "sender": "Name < a@example.test >",
+      "address": null,
+      "note": "尖括号里两边带普通空格：只看原文，不给"
+    },
+    {
+      "sender": " a@example.test",
+      "address": null,
+      "note": "纯地址前面带空格（旧数据）：只看原文，不给"
+    },
+    {
+      "sender": "<a@example.test>",
+      "address": null,
+      "note": "只有尖括号、前面没有名字也没有空格：查询条件认不出，不给"
+    },
+    {
+      "sender": "Support ＜no-reply@example.org＞",
+      "address": null,
+      "note": "只有名字、名字里写着地址：收信时尖括号已换成全角，认不出地址"
+    },
+    {
+      "sender": "Name ＞ ＜a@evil.example ＜no-reply@example.org＞",
+      "address": null,
+      "note": "拆坏的地址里套着别的地址：收信时尖括号已换成全角，认不出地址"
+    },
+    {
+      "input": "a@example.test\u0085",
+      "address": null,
+      "note": "查询值带 U+0085：先查原文，控制字符不认"
+    },
+    {
+      "input": "a@example.test\ufeff",
+      "address": null,
+      "note": "查询值带 U+FEFF：格式字符不认"
+    },
+    {
+      "input": "a@example.test\t",
+      "address": null,
+      "note": "查询值带制表符：控制字符不认"
+    },
+    {
+      "input": "a@example.test\u00ad",
+      "address": null,
+      "note": "查询值带软连字符：格式字符不认"
+    },
+    {
+      "input": " A@Example.TEST ",
+      "address": "a@example.test",
+      "note": "两边的普通空格去掉，英文字母转小写"
+    },
+    {
+      "input": "\u3000a@example.test\u00a0",
+      "address": "a@example.test",
+      "note": "两边的全角空格和不断行空格去掉"
+    },
+    {
+      "input": "a b@example.test",
+      "address": null,
+      "note": "中间有空白"
+    },
+    {
+      "input": "a\u2028b@example.test",
+      "address": null,
+      "note": "中间有行分隔符"
+    },
+    {
+      "input": "<a@example.test>",
+      "address": null,
+      "note": "带尖括号"
+    },
+    {
+      "input": "",
+      "address": null,
+      "note": "空串"
+    },
+    {
+      "input": "   ",
+      "address": null,
+      "note": "只有空白"
+    },
+    {
+      "input": "example.test",
+      "address": null,
+      "note": "没有 @"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@x.test",
+      "address": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@x.test",
+      "note": "320 个字可以"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@x.test",
+      "address": null,
+      "note": "321 个字不行"
+    },
+    {
+      "input": "Ünï@exämple.TEST",
+      "address": "Ünï@exämple.test",
+      "note": "只把英文字母转小写，别的字母原样"
+    },
+    {
+      "input": "bounce+tag@example.test",
+      "address": "bounce+tag@example.test",
+      "note": "加号地址原样"
+    }
+  ]
+}

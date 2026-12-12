@@ -1,14 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardCopy, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Timer, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardCopy, Copy, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Timer, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert, UserRoundSearch } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuGroup, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ForwardMail, TrashMail, type MailAction } from "./MailActionDialogs";
-import { currentMailId, emptyMailSelection, keyboardTargets, mailMenuSnapshot, ownersOfSelectedMail, pickMail, pruneMailSelection, seenToggle, stepCursor } from "./mailSelection";
+import { chosenMarks, currentMailId, emptyMailSelection, followReading, keyboardTargets, mailMenuSnapshot, openedMail, ownersOfSelectedMail, pickMail, pruneMailSelection, seenToggle, stepMail } from "./mailSelection";
 import { PaneHeader } from "@/components/app/PaneHeader";
 import { StatusDot } from "@/features/accounts/StatusDot";
 import { aliasVia, recipientOptions } from "@/features/aliases/aliasMatch";
@@ -36,11 +36,14 @@ import { rememberedSeconds, useStartWatch, useWatchStatus } from "./useCodeWatch
 import { useShortcut } from "@/features/commands/useShortcut";
 import { ariaShortcut, comboText, shortcutDef } from "@/features/commands/shortcuts";
 import { isMac } from "@/lib/platform";
-import { senderLabel, visibleText } from "@/lib/mailAddress";
+import { senderAddress, senderLabel, visibleText } from "@/lib/mailAddress";
+import { copySenderAddress, showOnlySender } from "./senderActions";
 import { useClockValue } from "@/hooks/useMinuteClock";
 
 const NO_MAIL: MailRow[] = [];
 const PAGE_SIZE = 50;
+/** 按住 J、K 不放时只挪焦点：松开（这么久没有新的重复按键）以后才打开停下的那封 */
+const HOLD_PAUSE = 150;
 /** 邮件列表容器上写明可以用的键，读屏能读出来 */
 const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailCopyLatestCode", "mailCopyLatestLink", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
 /** 复制最新验证码的按键，按平台写，例如 ⇧C 或 Shift+C */
@@ -89,6 +92,9 @@ export function MessageListPane() {
     : scope.kind === "accounts" ? (single ? accountLabel(single) : t("list.multiTitle", { count: members.length })) : t("accounts.allInboxes");
 
   const settingsButton = useRef<HTMLButtonElement>(null);
+  // 从右键菜单选了「只看这个发件人」：列表按新条件整个重建，菜单关上时原来那一行已经不在了。
+  // 旧列表在这里记一笔，新列表挂上以后取走，读到数据再把焦点放回去
+  const refocusList = useRef(false);
   const settingsOpen = useUi((s) => s.receiveSettingsOpen);
   const status = useJobStatus();
   const job = status.data;
@@ -200,7 +206,7 @@ export function MessageListPane() {
     {job && <ReceiveStrips status={job} />}
     <CodeWatchStrip />
     {status.isError && <div role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">{t("mail.statusError")} <button className="underline" onClick={() => void status.refetch()}>{t("common.retry")}</button></div>}
-    <MailList key={listKey} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} />
+    <MailList key={listKey} scope={scope} folder={folder} recipient={recipient} query={query} members={members} pending={accountQuery.isPending} refocus={refocusList} />
     {settingsOpen && <ReceiveSettingsDialog onClose={() => useUi.getState().closeReceiveSettings()} onReturnFocus={() => settingsButton.current?.focus()} />}
   </div>;
 }
@@ -215,7 +221,8 @@ function RefetchFullButton({ scope, folder }: { scope: MailScope; folder: MailFo
     <RefreshCcw />{t("mail.search.refetchFull")}</Button>;
 }
 
-function MailList({ scope, folder, recipient, query: filter, members, pending }: { scope: MailScope; folder: MailFolder; recipient: string | null; query: MailQuery | null; members: AccountDto[]; pending: boolean }) {
+function MailList({ scope, folder, recipient, query: filter, members, pending, refocus }: { scope: MailScope; folder: MailFolder; recipient: string | null; query: MailQuery | null; members: AccountDto[]; pending: boolean;
+  refocus: RefObject<boolean> }) {
   const { t } = useTranslation();
   const [page, setPage] = useState(0);
   const [marked, setMarked] = useState(emptyMailSelection);
@@ -250,13 +257,29 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     return byAccount;
   }, [aliases]);
   const items = query.data?.items ?? NO_MAIL;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const pageIds = useMemo(() => items.map(row => row.id), [items]);
   const pageIdsRef = useRef(pageIds);
   pageIdsRef.current = pageIds;
+  // J、K 上一次停在第几行：正在读的那封从列表里消失以后（开着「未读」读完了一封），从这个位置接着走
+  const cursorAt = useRef<number | null>(null);
+  // 走过页尾或页首、正在等着翻页：往哪边翻，以及按键当时焦点在哪儿（新的一页出来以后据此决定要不要把焦点放过去）
+  const waitingEdge = useRef<{ edge: 1 | -1; focus: Element | null } | null>(null);
+  // 按住不放时等着打开的那一封
+  const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelOpen = () => {
+    if (openTimer.current) clearTimeout(openTimer.current);
+    openTimer.current = null;
+  };
+  useEffect(() => () => { if (openTimer.current) clearTimeout(openTimer.current); }, []);
   const actionRef = useRef(action);
   actionRef.current = action;
   const visibleIds = useMemo(() => new Set(pageIds), [pageIds]);
   const markedCount = pageIds.reduce((n, id) => n + Number(marked.ids.has(id)), 0);
+  // 用户主动勾的：点开时顺带勾上的那一封不算。翻页拦不拦、U 和 Delete 作用于哪几封按它算
+  const chosen = chosenMarks(marked);
+  const chosenCount = pageIds.reduce((n, id) => n + Number(chosen.has(id)), 0);
   const allMarked = !!items.length && markedCount === items.length;
   const total = query.data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -264,18 +287,66 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
     if (!query.data) return;
     setMarked(prev => pruneMailSelection(prev, visibleIds));
     if (page >= pageCount) {
+      waitingEdge.current = null;
       setMarked(emptyMailSelection()); setTarget(null); setPage(pageCount - 1);
+    }
+    // J、K 走过页尾或页首翻过来的：打开新一页的第一封（往下）或最后一封（往上），换下上一页正在读的那封。
+    // 新的一页是空的（这段时间里邮件被删了）：只清掉记录
+    const waiting = waitingEdge.current;
+    waitingEdge.current = null;
+    const rows = query.data.items;
+    const arrived = waiting ? rows[waiting.edge > 0 ? 0 : rows.length - 1] : undefined;
+    if (waiting && arrived) {
+      select(key, arrived, "keyboard");
+      cursorAt.current = rows.indexOf(arrived);
+      // 焦点还在原处、在列表里或者掉到了页面上才放过去；等的时候点进了别处（比如搜索框）就不抢，和 restoreFocus 一样
+      const active = document.activeElement;
+      if (!active || active === document.body || active === waiting.focus || list.current?.contains(active)) focusRow(arrived.id);
     }
     // 打开着的邮件不在列表里了：没有筛选时说明它被删了，取消选中。
     // 有筛选时多半只是不再符合条件（开着「未读」读了一封未读邮件），留着让人读完；真被删掉的在 onRemoved 里取消
-    if (selected?.scope === key && !query.data.items.some((r) => r.id === selected.row.id)) { if (!filter) select(key, null); }
+    else if (selected?.scope === key && !rows.some((r) => r.id === selected.row.id)) { if (!filter) select(key, null); }
     else if (selected?.scope === key) {
-      const fresh = query.data.items.find((r) => r.id === selected.row.id);
-      if (fresh && fresh !== selected.row) select(key, fresh);
+      const fresh = rows.find((r) => r.id === selected.row.id);
+      // 换成新数据时保留原来的打开方式：只有用户真的点开，才会把同一封的打开方式改成点开
+      if (fresh && fresh !== selected.row) select(key, fresh, selected.by);
     }
   }, [key, query.data, selected, select, page, pageCount, visibleIds, filter]);
+  // 新的一页没取到：不再等着翻页
+  useEffect(() => { if (query.isError) waitingEdge.current = null; }, [query.isError]);
+  // 正在读的那封在本页时，记下它在第几行
+  useEffect(() => {
+    if (selected?.scope !== key) return;
+    const at = pageIds.indexOf(selected.row.id);
+    if (at >= 0) cursorAt.current = at;
+  }, [pageIds, selected, key]);
+  // 换了一封读（J、K、走过页尾翻页、删掉以后接着打开下一封）：点开上一封时顺带的勾选跟着清掉，
+  // 连选起点换成这一封。不然焦点离开列表以后 U、Delete 会落到上一封上，走到页尾也会因为「本页勾选了邮件」不翻页。
+  // 在绘制前换掉，不闪一下上一封的勾选
+  const readingNow = selected?.scope === key ? selected.row.id : null;
+  useLayoutEffect(() => { setMarked(prev => followReading(prev, readingNow)); }, [readingNow]);
+  // 接着上一个列表的焦点（见 MessageListPane 的 refocusList）：挂上时取走记号，读到数据以后放回正在读的那一行，
+  // 它不在新列表里时放到列表上。等的时候点进了别处（比如搜索框）就不抢
+  const refocusOnLoad = useRef(false);
+  // 只在有记号时改：开发模式下挂上时的 effect 会连跑两次，第二次不能把取走的记号冲掉
+  useEffect(() => { if (refocus.current) { refocusOnLoad.current = true; refocus.current = false; } }, [refocus]);
+  useEffect(() => {
+    if (!refocusOnLoad.current || !query.data) return;
+    refocusOnLoad.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && !list.current?.contains(active)) return;
+    if (readingNow === null || !focusRow(readingNow)) list.current?.focus();
+  }, [query.data]);
   function go(next: number) {
+    waitingEdge.current = null; cursorAt.current = null; cancelOpen();
     select(key, null); setTarget(null); setMarked(emptyMailSelection()); setPage(next);
+  }
+  // 右键的那封的发件地址：只认真实地址，取不到时两项都不可点
+  const menuSender = target ? senderAddress(target.row.sender) : null;
+  /** 右键菜单里的「只看这个发件人」：条件真的变了时列表会整个重建，记下来让新列表接着放焦点 */
+  function onlySenderFromMenu(address: string) {
+    refocus.current = useReader.getState().search.from !== address;
+    showOnlySender(address);
   }
   const menuOwners = useMemo(() => !target ? null : {
     row: ownersOfSelectedMail([target.row], members),
@@ -296,8 +367,21 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
       restore.current = { removed: completed, candidates: deleteFrom.current };
       deleteFrom.current = null;
     }
-    if (selected?.scope === key && completed.has(selected.row.id)) select(key, null);
+    // 删除结果回来时这里还是删除开始那次渲染的旧闭包：正在读哪封、本页有哪些，一律读当前值
+    const reading = useReader.getState().selected;
+    if (reading && completed.has(reading.row.id)) {
+      if (reading.scope === key) {
+        // 删掉的是正在读的那封：接着打开原位置的下一封，没有了再往上找；找不到才清空阅读窗格
+        const ids = pageIdsRef.current;
+        const at = ids.indexOf(reading.row.id);
+        const order = at < 0 ? [] : [...ids.slice(at + 1), ...ids.slice(0, at).reverse()];
+        const nextId = order.find(id => !completed.has(id));
+        const row = nextId === undefined ? undefined : itemsRef.current.find(item => item.id === nextId);
+        if (row) select(key, row, "keyboard"); else select(key, null);
+      } else select(reading.scope, null);
+    }
     setMarked(prev => ({
+      ...prev,
       ids: new Set([...prev.ids].filter(id => !completed.has(id))),
       anchor: prev.anchor !== null && completed.has(prev.anchor) ? null : prev.anchor,
     }));
@@ -333,17 +417,54 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   const readingId = () => selected?.scope === key ? selected.row.id : null;
   /** 当前邮件：焦点所在的那一行，其次是阅读窗格里开着的那封（macOS 上点按钮不给按钮焦点） */
   const currentId = () => currentMailId(pageIds, focusedId(), readingId());
-  function move(step: 1 | -1) {
-    const next = stepCursor(pageIds, currentId(), step);
-    // 列表是空的：不拦按键，方向键照常滚动
+  /**
+   * 用键盘打开一封：不改主动勾的勾选（点开上一封时顺带勾上的由上面的 followReading 清掉），打开方式记成键盘（停留 1 秒才标已读）。
+   * 按住不放（held）时等 150 毫秒没有新的重复按键才打开，连按翻过的那些不打开、不读正文
+   */
+  function openByKeyboard(id: number, held: boolean) {
+    cancelOpen();
+    const open = () => {
+      openTimer.current = null;
+      const row = itemsRef.current.find(item => item.id === id);
+      if (row) select(key, row, "keyboard");
+    };
+    if (held) openTimer.current = setTimeout(open, HOLD_PAUSE);
+    else open();
+  }
+  /** 走过页尾或页首：翻到下一页或上一页，新的一页出来以后由上面的 effect 打开第一封或最后一封。阅读窗格不清空 */
+  function turnPage(edge: 1 | -1, event: KeyboardEvent | null) {
+    // 已经在等翻页、按住不放（到页尾停住）、已经是第一页或最后一页：都停住
+    if (waitingEdge.current || event?.repeat) return;
+    const next = page + edge;
+    if (next < 0 || next >= pageCount) return;
+    // 翻页会清掉本页的勾选：先停在这一页，提示用固定的编号，连按也不会叠起来。点开时顺带勾上的那一封不算
+    if (chosenCount > 0) { toast.info(t("shortcuts.pageKeepsMarked"), { id: "mail-page-edge" }); return; }
+    waitingEdge.current = { edge, focus: document.activeElement };
+    cursorAt.current = null;
+    cancelOpen();
+    setTarget(null);
+    setPage(next);
+  }
+  function move(step: 1 | -1, event: KeyboardEvent | null) {
+    const next = stepMail(pageIds, currentId(), step, cursorAt.current);
+    // 列表是空的（包括翻页后还在读取）：不拦按键，方向键照常滚动，也不会排第二次翻页
     if (next === null) return false;
-    focusRow(next);
+    if ("edge" in next) {
+      const id = currentId();
+      if (id !== null) focusRow(id);
+      turnPage(next.edge, event);
+      return;
+    }
+    focusRow(next.id);
+    cursorAt.current = pageIds.indexOf(next.id);
+    // 从命令面板来的没有按键事件，不算按住，立即打开
+    openByKeyboard(next.id, !!event?.repeat);
   }
   const noMail = () => toast.info(t("shortcuts.noMail"));
-  useShortcut("mailNext", () => move(1));
-  useShortcut("mailPrev", () => move(-1));
+  useShortcut("mailNext", (event) => move(1, event));
+  useShortcut("mailPrev", (event) => move(-1, event));
   useShortcut("mailToggleSeen", () => {
-    const { rows } = keyboardTargets(items, marked.ids, focusedId(), readingId());
+    const { rows } = keyboardTargets(items, chosen, focusedId(), readingId());
     if (!rows.length) { noMail(); return; }
     const change = seenToggle(rows);
     if (change.ids.length) markSeen(change);
@@ -358,7 +479,7 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
   });
   useShortcut("mailDelete", () => {
     const id = currentId();
-    const { rows, batch } = keyboardTargets(items, marked.ids, focusedId(), readingId());
+    const { rows, batch } = keyboardTargets(items, chosen, focusedId(), readingId());
     if (!rows.length) { noMail(); return; }
     // 默认只删本机副本，确认框的默认焦点在「取消」上；永久删除只能从右键菜单进入
     const anchor = id ?? rows[0].id;
@@ -424,8 +545,9 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
         </label>
         <button type="button" data-mail-id={row.id} aria-pressed={!!reading} aria-haspopup="menu" onClick={(e) => {
           const modified = e.metaKey || e.ctrlKey;
+          // 不带修饰键：打开这封，顺带勾上它（原有行为），记成顺带的勾选
+          if (!modified && !e.shiftKey) { setMarked(openedMail(row.id)); select(key, row); return; }
           setMarked(prev => pickMail(prev, pageIds, row.id, modified, e.shiftKey));
-          if (!modified && !e.shiftKey) select(key, row);
         }} className="grid min-w-0 flex-1 grid-cols-[6px_minmax(0,1fr)] gap-2 py-2.5 pr-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset">
         <span className={cn("mt-1.5 size-1.5 rounded-full", !row.seen && "bg-primary")} aria-label={t(row.seen ? "mail.seen" : "mail.unseen")} />
         <span className="min-w-0 space-y-0.5"><span className="flex items-baseline justify-between gap-2">
@@ -450,6 +572,16 @@ function MailList({ scope, folder, recipient, query: filter, members, pending }:
       <ContextMenuLabel className="max-w-64 truncate">{target?.row.subject || t("mail.noSubject")}</ContextMenuLabel>
       <ContextMenuSeparator />
       <ContextMenuItem disabled={!target} onSelect={() => { if (target) openAction({ kind: "forward", row: target.row }); }}><Forward />转发这封邮件</ContextMenuItem>
+      <ContextMenuGroup aria-label={t("mail.senderMenu.label")}>
+        <ContextMenuSeparator />
+        <ContextMenuLabel className="max-w-64 truncate text-[11px]">{t("mail.senderMenu.label")}{menuSender && <> · <bdi dir="ltr">{menuSender}</bdi></>}</ContextMenuLabel>
+        <ContextMenuItem data-copy-sender disabled={!menuSender} onSelect={() => { if (menuSender) copySenderAddress(menuSender); }}><Copy />{t("mail.senderMenu.copy")}</ContextMenuItem>
+        {target?.row.kind !== "sent" && <ContextMenuItem data-only-sender disabled={!menuSender} onSelect={() => { if (menuSender) onlySenderFromMenu(menuSender); }}>
+          <UserRoundSearch />{t("mail.senderMenu.only")}</ContextMenuItem>}
+        {target && !menuSender && <p data-sender-note className="max-w-64 px-2 pb-1 text-[11px] leading-snug text-muted-foreground">{t("mail.senderMenu.noAddress")}</p>}
+        {/* 和下面刷新令牌、导出凭据那几项隔开 */}
+        <ContextMenuSeparator />
+      </ContextMenuGroup>
       <ContextMenuItem disabled={!menuOwners?.row?.some(a => a.provider === "microsoft")} onSelect={() => {
         openOwnerAction("refresh", menuOwners?.row ?? null, true);
       }}><KeyRound />刷新这封邮件所属邮箱的令牌</ContextMenuItem>

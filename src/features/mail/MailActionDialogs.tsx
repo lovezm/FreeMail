@@ -10,7 +10,6 @@ import { api, type MailRow } from "@/ipc";
 import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { errorMessage } from "@/lib/errors";
 import { ComposeDialog } from "./ComposeDialog";
-import { useReader } from "./useMailbox";
 import { trashBatch } from "./trashBatch";
 
 type DeleteMode = "local" | "purge";
@@ -69,8 +68,7 @@ export function TrashMail({ mode, rows, target, onRemoved, onClose, returnFocus 
     try {
       const { moved, errors } = await trashBatch(snapshot, id => permanent ? api.mailPurge(id) : api.mailDeleteLocal(id), setFinished);
       if (moved.size) {
-        const reader = useReader.getState();
-        if (reader.selected && moved.has(reader.selected.row.id)) reader.select(reader.selected.scope, null);
+        // 正在读的那封被删了：由列表的 onRemoved 决定接着打开下一封还是清空阅读窗格
         for (const id of moved) qc.removeQueries({ queryKey: ["mail-content", id], exact: true });
         onRemoved([...moved]);
         void qc.invalidateQueries({ queryKey: ["mail-list"] });

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -31,6 +31,11 @@ export function useMailScope(): MailScope {
 }
 /** 只看寄给某个收件地址的邮件。筛选跟着账号走：换到别的账号或多选时自然不生效。 */
 export interface RecipientFilter { accountId: number; address: string }
+/**
+ * 邮件是怎么打开的：鼠标点开、回车打开、从通知或等验证码打开的算 pointer；用 J、K 或方向键翻到的算 keyboard。
+ * 键盘翻到的要停留一会儿才算在读（见 useDwell），翻过去的不标已读、不联网
+ */
+export type OpenedBy = "pointer" | "keyboard";
 export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFolder): void;
   recipient: RecipientFilter | null; setRecipient(recipient: RecipientFilter | null): void;
   search: MailSearch; setSearch(change: Partial<MailSearch>): void;
@@ -38,28 +43,46 @@ export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFold
   clearSearch(): void; cleared: number;
   /** 每从通知跳进来一次加一。列表据此从第一页重新开始，不停在之前翻到的那一页 */
   jumps: number;
-  selected: { scope: string; row: MailRow } | null; select(scope: string, row: MailRow | null): void }>((set) => ({
+  selected: { scope: string; row: MailRow; by: OpenedBy } | null; select(scope: string, row: MailRow | null, by?: OpenedBy): void }>((set) => ({
   folder: "all", setFolder: (folder) => set({ folder, selected: null }),
   recipient: null, setRecipient: (recipient) => set({ recipient, selected: null }),
   // 搜索与筛选跟着列表走，换范围、换文件夹都保留；打开着的邮件不在结果里时由列表自己取消
   search: NO_SEARCH, setSearch: (change) => set((s) => ({ search: { ...s.search, ...change } })),
   cleared: 0, clearSearch: () => set((s) => ({ search: NO_SEARCH, cleared: s.cleared + 1 })),
   jumps: 0,
-  selected: null, select: (scope, row) => set({ selected: row ? { scope, row } : null }),
+  selected: null, select: (scope, row, by = "pointer") => set({ selected: row ? { scope, row, by } : null }),
 }));
 
 /**
  * 阅读窗格显示的是哪封：选中的邮件属于当前范围和文件夹时才算，否则为空。
  * key 在范围、文件夹或这封邮件（按编号）变了时都会变，阅读窗格的错误边界用它作复位的键；
- * 同一封邮件只是已读状态变了时不变。
+ * 同一封邮件只是已读状态变了、或者打开方式变了时不变。`by` 是这封邮件的打开方式
  */
-export function useVisibleMail(): { row: MailRow | null; key: string } {
+export function useVisibleMail(): { row: MailRow | null; key: string; by: OpenedBy } {
   const scope = useMailScope();
   const folder = useReader((s) => s.folder);
   const selected = useReader((s) => s.selected);
   const scopeKey = JSON.stringify([scope, folder]);
   const row = selected?.scope === scopeKey ? selected.row : null;
-  return { row, key: scopeKey + "|" + (row?.id ?? "") };
+  return { row, key: scopeKey + "|" + (row?.id ?? ""), by: selected?.by ?? "pointer" };
+}
+
+/** 键盘翻到的邮件停留这么久才算在读：自动标已读、去取还不知道的附件清单 */
+export const DWELL_MS = 1000;
+
+/**
+ * 键盘翻到的邮件，active 为真以后停留满 1 秒才算在读；鼠标点开、回车打开的立刻算，by 变成 pointer 时也立刻算。
+ * 用的地方随邮件挂载、换一封就卸载，所以切到别的邮件就等于取消计时
+ */
+export function useDwell(by: OpenedBy, active = true): boolean {
+  const [done, setDone] = useState(false);
+  const waiting = by === "keyboard" && active && !done;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setDone(true), DWELL_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  return by !== "keyboard" || done;
 }
 
 /**
@@ -69,8 +92,9 @@ export function useVisibleMail(): { row: MailRow | null; key: string } {
 export function openMailFromNotice(qc: QueryClient, mail: MailRow | null) {
   useUi.getState().showAllInboxes();
   const scope: MailScope = { kind: "all" };
+  // 从通知打开的算点开：照旧立刻标已读
   useReader.setState((s) => ({ folder: "all", recipient: null, search: NO_SEARCH, cleared: s.cleared + 1, jumps: s.jumps + 1,
-    selected: mail ? { scope: JSON.stringify([scope, "all"]), row: mail } : null }));
+    selected: mail ? { scope: JSON.stringify([scope, "all"]), row: mail, by: "pointer" } : null }));
   void qc.resetQueries({ queryKey: ["mail-list"] });
   void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
 }

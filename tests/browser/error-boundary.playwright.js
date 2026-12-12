@@ -2,7 +2,7 @@
 // 覆盖界面局部出错不白屏（错误边界）：
 // 全局错误（页面错误、未处理的 Promise 拒绝）只记在内存里、记录前打码、不弹提示条；
 // 阅读窗格出错时只有这一栏换成出错提示（可拖动的顶部条带、摘要、重试、复制错误详情、重新载入窗口、后台收取不受影响），
-// 侧栏和列表照常能用（搜索账号、按 J 移动），焦点不被抢走；复制出来的详情有错误、调用栈行列号、组件栈、版本、平台、
+// 侧栏和列表照常能用（搜索账号、按 J 移动并打开下一封，换了信出错提示随之消失，点回坏的那封又出错），焦点不被抢走；复制出来的详情有错误、调用栈行列号、组件栈、版本、平台、
 // 打过码的全局错误，没有邮箱地址、主题、正文、密钥和程序页面的地址，也不重复列这次自己的错；剪贴板写不进时给全选好的只读文本框；
 // 重试以后邮件还是坏的，焦点落在新提示的「重试」上；换一封邮件自动恢复；换范围时提示不会卡住，回到原范围又出错；换文件夹清掉选中；
 // 对话框开着时出错：浮出卡片、对话框消失、body 的 pointer-events 和兄弟节点的 aria-hidden 恢复、侧栏照常能点、
@@ -183,10 +183,16 @@ async (p) => {
   assert(await reader.count() === 1, "搜索账号时出错提示应还在");
   await search.fill("");
   await until(async () => await p.locator("[data-account-id]").count() > 1, "清空搜索后别的邮箱回来");
+  assert(await reader.count() === 1 && await crashCount() === 1, "出错提示应一直在");
   await toBody();
   await p.keyboard.press("j");
   await focusIs(ids[2], "按 j 从正在读的那封往下走");
-  assert(await reader.count() === 1 && await crashCount() === 1, "出错提示应一直在");
+  // J 直接打开下一封：换了信，出错提示随之消失；点回坏的那封，出错提示又出现
+  await until(async () => (await heading()) === subjectOf(ids[2]), "按 j 打开下一封");
+  assert(await crashCount() === 0, "换信以后出错提示应消失");
+  await button(crashId).click();
+  await reader.waitFor();
+  assert(await crashCount() === 1, "点回坏的那封，出错提示又出现");
 
   at("复制错误详情");
   const copiedBefore = await copiedCount();

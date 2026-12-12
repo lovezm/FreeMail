@@ -504,6 +504,45 @@ fn parse(raw: &str, clipped: bool) -> FetchedMail {
 }
 
 #[test]
+fn 名字里写的地址和拆坏的地址都不会被认成发件地址() -> crate::Result<()> {
+    use crate::receive::{FolderView, MailFilter, MailScope, sender_address};
+    let froms = [
+        // 只有名字、名字本身写成「名字 <地址>」：带引号的写法和编码字的写法
+        "\"Support <no-reply@example.org>\"",
+        "=?utf-8?b?U3VwcG9ydCA8bm8tcmVwbHlAZXhhbXBsZS5vcmc+?= <>",
+        // 地址里又套着一个地址
+        "Name <a@evil.example <no-reply@example.org>>",
+        "\"Name\" <a@evil.example <no-reply@example.org>>",
+        "<a@evil.example <no-reply@example.org>>",
+    ];
+    let mut mails = Vec::new();
+    for (n, from) in froms.iter().enumerate() {
+        let mut mail = parse(&format!("From: {from}\r\nSubject: spoof-{n}\r\n\r\nbody"), false);
+        mail.remote_id = format!("imap:1:{n}");
+        // 存下来的发件人里不再有「 <…>」，界面和本地 API 都拆不出地址
+        assert!(!mail.sender.contains('<') && !mail.sender.contains('>'), "{from} 存成了 {}", mail.sender);
+        assert_eq!(sender_address(&mail.sender), None, "{from} 存成了 {}", mail.sender);
+        mails.push(mail);
+    }
+    // 真从这个地址发来的照样认得，名字里冒充别的地址也不影响
+    for (n, from) in ["Support <no-reply@example.org>", "\"other@example.org\" <No-Reply@Example.org>"].iter().enumerate() {
+        let mut mail = parse(&format!("From: {from}\r\nSubject: real-{n}\r\n\r\nbody"), false);
+        mail.remote_id = format!("imap:2:{n}");
+        assert_eq!(sender_address(&mail.sender).as_deref(), Some("no-reply@example.org"), "{}", mail.sender);
+        mails.push(mail);
+    }
+    let db = crate::store::tests::memory_store();
+    let id = db.insert_account(&crate::model::NewAccount::microsoft("owner@example.test", None), &[])?;
+    let account = db.get_account(id)?;
+    db.save_mail_page(&account, "r", "fixture", &mails)?;
+    let filter = MailFilter { sender_address: Some("no-reply@example.org"), ..Default::default() };
+    let mut found: Vec<String> = db.mail_search(&MailScope::All, FolderView::All, &filter, 0, 20)?.items.into_iter().map(|r| r.subject).collect();
+    found.sort();
+    assert_eq!(found, ["real-0", "real-1"]);
+    Ok(())
+}
+
+#[test]
 fn 邮件头里的收件人抄送和投递地址都被保存() {
     // 苹果隐藏邮件地址转发来的信：收件人是别名，发件人被改写成中转地址
     let raw = concat!(

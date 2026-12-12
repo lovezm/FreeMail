@@ -7,6 +7,7 @@
 // 登录失败时同一原因只写一次、可执行文件的提示且没有「打开」按钮、云端链接附件不能保存且摘要只算可下载的、
 // 已缓存的内嵌图片直接显示且展开后能单独保存、没缓存的内嵌图片点「加载内嵌图片」补上、只补回一部分时能再试、
 // 清单截断时说明还有几个没列出、很早版本的缓存提示重新收取、升级前的旧缓存打开时补上清单、
+// 用 J 翻到的旧缓存停留满 1 秒才去取附件清单（连按翻过的不发请求，鼠标点开的马上取）、
 // 取清单失败时低调说明并能重试、「有附件」筛选为空时说明增量收取补不上并能全量重新收取。
 // 真实的系统保存对话框、访达、下载来源标记只有桌面程序里才有，这里用模拟数据的虚拟文件夹代替。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己带上参数刷新页面，从空的模拟数据开始）：
@@ -40,7 +41,7 @@ async (p) => {
   const clearAll = p.getByRole("group", { name: "快速筛选" }).getByRole("button", { name: "清除筛选", exact: true });
   const section = p.locator("[data-mail-attachments]");
   const toast = text => p.locator("[data-sonner-toast]").filter({ hasText: text });
-  const NONE = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false };
+  const NONE = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false, from: null };
   const expect = query => call("mailList", { kind: "all" }, "all", 0, 50, null, { ...NONE, ...query });
   // 等列表变成给定的结果：这一页的编号都对上
   const shows = async (page, what) => {
@@ -391,6 +392,40 @@ async (p) => {
   await section.locator("li[data-attachment-part]").filter({ hasText: "项目周报.pdf" }).waitFor();
   await p.locator(`li[data-mail-row="${stale.id}"] [data-mail-attachment]`).waitFor();
   assert((await expect({})).items.find(row => row.id === stale.id).attachmentCount === 2, "补上以后列表里的个数也有了");
+
+  at("用键盘翻到的旧缓存停留够了才去取附件清单");
+  await p.getByRole("searchbox", { name: "搜索邮件" }).fill("");
+  const page = await expect({});
+  await shows(page, "回到全部邮件");
+  // 挨着的三封都还不知道附件：J 连按经过第一封、停在第二封；第三封用鼠标点开
+  const from = page.items.findIndex((row, n) => n >= 1 && page.items.slice(n, n + 3).length === 3 && page.items.slice(n, n + 3).every(item => item.attachmentCount === null));
+  assert(from >= 1, "要有挨着的三封还不知道附件的旧缓存");
+  const [passed, stay, clicked] = page.items.slice(from, from + 3);
+  await p.evaluate(async () => {
+    const { api } = await import("/src/ipc/index.ts");
+    window.__attachCalls = [];
+    window.__realAttachments ??= api.mailAttachments;
+    api.mailAttachments = (id) => { window.__attachCalls.push(id); return window.__realAttachments(id); };
+  });
+  const attachCalls = () => p.evaluate(() => window.__attachCalls.slice());
+  await p.locator(`button[data-mail-id="${page.items[from - 1].id}"]`).focus();
+  await p.keyboard.press("j");
+  await p.locator("article h2").filter({ hasText: passed.subject }).waitFor();
+  await p.keyboard.press("j");
+  const stayedAt = Date.now();
+  await p.locator("article h2").filter({ hasText: stay.subject }).waitFor();
+  await section.getByText("正在获取附件信息…").waitFor();
+  await p.waitForTimeout(Math.max(0, 800 - (Date.now() - stayedAt)));
+  assert((await attachCalls()).length === 0, "停留不到 1 秒不应去取附件清单：" + (await attachCalls()).join("、"));
+  await p.waitForTimeout(Math.max(0, 1300 - (Date.now() - stayedAt)));
+  await until(async () => (await attachCalls()).includes(stay.id), "停留满 1 秒后去取停下的那封", 2000);
+  assert(!(await attachCalls()).includes(passed.id), "连按翻过的那封不应发请求");
+  // 鼠标点开的马上去取
+  const clickedAt = Date.now();
+  await p.locator(`button[data-mail-id="${clicked.id}"]`).click();
+  await until(async () => (await attachCalls()).includes(clicked.id), "鼠标点开的马上去取", 600);
+  results.attachDwell = { passed: passed.id, stay: stay.id, clickedMs: Date.now() - clickedAt };
+  await p.evaluate(async () => { const { api } = await import("/src/ipc/index.ts"); api.mailAttachments = window.__realAttachments; });
 
   } catch (error) {
     throw Error("阶段「" + stage + "」失败：" + error.message);

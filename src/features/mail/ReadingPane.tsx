@@ -16,7 +16,8 @@ import { MailTranslation } from "./MailTranslation";
 import { VerificationPanel } from "./MailVerification";
 import { MailAttachments } from "./MailAttachments";
 import { ComposeDialog } from "./ComposeDialog";
-import { useJobStatus, useMarkSeen, useReceiveSettings, useStartReceive, useVisibleMail } from "./useMailbox";
+import { SenderActions } from "./senderActions";
+import { useDwell, useJobStatus, useMarkSeen, useReceiveSettings, useStartReceive, useVisibleMail, type OpenedBy } from "./useMailbox";
 
 // 只有实际阅读 HTML 正文才加载净化器。
 const HtmlLetter = lazy(() => import("./HtmlLetter"));
@@ -31,7 +32,7 @@ function addressList(recipients: MailRecipient[], kind: "to" | "cc") {
 
 export function ReadingPane() {
   const { t } = useTranslation();
-  const { row } = useVisibleMail();
+  const { row, by } = useVisibleMail();
   const composeButton = useRef<HTMLButtonElement>(null);
   const [compose, setCompose] = useState(false);
   const accounts = useAccounts().data;
@@ -42,7 +43,7 @@ export function ReadingPane() {
       <div className="flex shrink-0 items-center gap-1">{row && <MailTranslation key={row.id} row={row} />}
       <Button ref={composeButton} size="sm" variant="outline" disabled={!accounts?.length} onClick={() => setCompose(true)}><PenLine />{t("mail.compose")}</Button></div>
     </PaneHeader>
-    {row ? <MessageBody key={row.id} row={row} preferred={mode} setMode={setMode} /> :
+    {row ? <MessageBody key={row.id} row={row} by={by} preferred={mode} setMode={setMode} /> :
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
         <div className="paper-rules pointer-events-none absolute inset-0" aria-hidden="true" />
         <div className="relative -mt-6 flex flex-col items-center px-8 text-center">
@@ -57,7 +58,7 @@ export function ReadingPane() {
   </div>;
 }
 
-function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mode; setMode(mode: Mode): void }) {
+function MessageBody({ row, by, preferred, setMode }: { row: MailRow; by: OpenedBy; preferred: Mode; setMode(mode: Mode): void }) {
   const { t } = useTranslation();
   const body = useQuery({ queryKey: ["mail-content", row.id], queryFn: () => api.mailContent(row.id), gcTime: 0, staleTime: 0 });
   const job = useJobStatus();
@@ -65,16 +66,20 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
   const data = body.data;
   const mode = data?.html == null ? "text" : preferred;
   // 正文确实显示出来之后才标为已读；每封邮件只自动标一次，之后手动标回未读不会被再次覆盖。
-  // 正文第一次显示出来时就定下来：那时已经是已读、或者没开自动标记的，也算标过，之后按 U 标回未读不会又被标成已读
+  // 正文第一次显示出来时就定下来：那时已经是已读、或者没开自动标记的，也算标过，之后按 U 标回未读不会又被标成已读。
+  // 用 J、K 翻到的要在正文显示出来以后停留满 1 秒才定；不到 1 秒就翻走，这封卸载、计时取消，不标已读
   const markSeen = useMarkSeen();
   const autoMark = useReceiveSettings().data?.markReadOnOpen;
   const marked = useRef(false);
   const shown = !!data;
+  const settled = useDwell(by, shown);
   useEffect(() => {
     if (marked.current || !shown || autoMark === undefined) return;
+    // 键盘翻到的还没停留够：先不定。停留期间已读状态被手动改过（按 U、右键），算已经定下来
+    if (!settled && !row.seen) return;
     marked.current = true;
     if (autoMark && !row.seen) markSeen({ ids: [row.id], seen: true });
-  }, [shown, row.id, row.seen, autoMark, markSeen]);
+  }, [shown, settled, row.id, row.seen, autoMark, markSeen]);
   const cc = row.recipients && addressList(row.recipients, "cc");
   return <article className="flex min-h-0 flex-1 flex-col select-text">
     <header className="scroll-thin max-h-[37%] shrink-0 space-y-2 overflow-auto px-5 pt-4 pb-3 md:px-7">
@@ -82,7 +87,8 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
         <time>{row.receivedAt > 0 ? dateFormat.format(row.receivedAt) : "—"}</time></p>
       <h2 className="text-[19px] leading-snug font-semibold tracking-tight [overflow-wrap:anywhere]">{row.subject || t("mail.noSubject")}</h2>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
-        <dt className="text-faint">{t("mail.sender")}</dt><dd className="break-all">{visibleText(row.sender) || t("mail.noSender")}</dd>
+        <dt className="text-faint">{t("mail.sender")}</dt>
+        <dd className="flex min-w-0 items-start gap-1"><span className="min-w-0 break-all">{visibleText(row.sender) || t("mail.noSender")}</span><SenderActions row={row} /></dd>
         <dt className="text-faint">{t("mail.recipients")}</dt>
         <dd data-mail-recipients className="break-all">{!row.recipients ? <span className="text-faint">{t("mail.recipientsUnknown")}</span>
           : addressList(row.recipients, "to") || <span className="text-faint">{t("mail.recipientsNone")}</span>}</dd>
@@ -90,7 +96,7 @@ function MessageBody({ row, preferred, setMode }: { row: MailRow; preferred: Mod
         <dt className="text-faint">{t("mail.owner")}</dt><dd className="break-all">{row.email}</dd>
       </dl>
       <VerificationPanel row={row} />
-      <MailAttachments row={row} />
+      <MailAttachments row={row} by={by} />
     </header>
     <div role="group" aria-label={t("mail.readMode")} className="flex shrink-0 items-center gap-1 border-y bg-muted/25 px-4 py-1.5 md:px-6">
       {(["html", "text", "source"] as const).map((m) => <button type="button" key={m} aria-pressed={!!data && m === mode}

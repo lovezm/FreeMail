@@ -13,7 +13,7 @@ const row = (id, over = {}) => ({
   id, accountId: 3, email: "me@example.com", folder: "INBOX", kind: "inbox", subject: "主题 " + id, sender: "no-reply@example.com",
   recipients: [{ name: "", address: "me@example.com", kind: "to" }], receivedAt: 1_000_000, seen: false, code: null, link: null, attachmentCount: 0, ...over,
 });
-const EMPTY = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false };
+const EMPTY = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false, from: null };
 
 test("查邮件的参数：叠加验证码筛选、保留搜索条件、已发送改查来信、只取最新 20 封", () => {
   assert.equal(LATEST_CODE_WINDOW, 20);
@@ -25,6 +25,9 @@ test("查邮件的参数：叠加验证码筛选、保留搜索条件、已发�
   assert.equal(query.verification, false, "不改调用方的条件");
   assert.equal(latestCodeRequest({ scope, folder: "sent", recipient: null, query: null })[1], "all", "已发送里不识别验证码，改查来信");
   assert.equal(latestCodeRequest({ scope, folder: "inbox", recipient: null, query: null })[1], "inbox");
+  // 开着「只看这个发件人」时取的是这个发件人最新的验证码
+  const from = { ...EMPTY, from: "no-reply@example.com" };
+  assert.deepEqual(latestCodeRequest({ scope, folder: "all", recipient: null, query: from })[5], { ...from, verification: true }, "发件人条件原样传下去");
 });
 
 test("取第一封认出了验证码的，只有验证链接的跳过；一封都没有时抛 NoRecentCode，不翻页", async () => {

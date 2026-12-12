@@ -6,9 +6,8 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { cn } from "@/lib/utils";
-import { useMsLogin } from "@/stores/msLogin";
-import { useTasks } from "@/stores/tasks";
 import { useUi, type AddAccountTab } from "@/stores/ui";
+import { closeAddAccount } from "./closeAddAccount";
 import { ImapTab } from "./ImapTab";
 import { MsLoginTab } from "./MsLoginTab";
 
@@ -31,26 +30,14 @@ export function AddAccountDialog() {
   const open = useUi((state) => state.addDialog.open);
   const tab = useUi((state) => state.addDialog.tab);
   const setTab = useUi((state) => state.setAddDialogTab);
-  const closeAddDialog = useUi((state) => state.closeAddDialog);
   // 这个对话框没有触发按钮，关掉以后自己把焦点还给打开前的位置；那里已经不在了，回到侧栏顶部的「添加账号」
   const returnFocus = useReturnFocus(open, () => document.querySelector<HTMLElement>("[data-add-account-entry]")?.focus());
-
-  const close = () => {
-    closeAddDialog();
-    // 已经看过的结果不留到下次打开：登录结果回到初始态，跑完的导入回到编辑态
-    useMsLogin.getState().reset();
-    const tasks = useTasks.getState();
-    const result = tasks.importResult;
-    if (result && (result.jobId === null || (tasks.jobs[result.jobId]?.finished ?? true))) {
-      tasks.setImportResult(null);
-    }
-  };
 
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) close();
+        if (!next) closeAddAccount();
       }}
     >
       <DialogContent
@@ -104,16 +91,16 @@ export function AddAccountDialog() {
           </TabsList>
 
           <TabsContent value="microsoft" className="flex min-h-0 flex-col">
-            <MsLoginTab onDone={close} />
+            <MsLoginTab onDone={closeAddAccount} />
           </TabsContent>
           {/* 这两页保持挂载，切换标签时不丢已经填写的内容 */}
           <TabsContent value="import" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
             <Suspense fallback={null}>
-              <ImportTab onDone={close} />
+              <ImportTab onDone={closeAddAccount} />
             </Suspense>
           </TabsContent>
           <TabsContent value="imap" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
-            <ImapTab onDone={close} />
+            <ImapTab onDone={closeAddAccount} />
           </TabsContent>
         </Tabs>
       </DialogContent>

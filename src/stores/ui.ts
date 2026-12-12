@@ -46,6 +46,9 @@ export interface AliasBookOptions {
   search?: string;
 }
 
+/** 有自己的窗口开关、出错时要清掉的几层错误边界：账号栏、邮件列表、App 里的对话框那一层 */
+export type WindowLayer = "sidebar" | "list" | "dialogs";
+
 /** 侧栏的选中状态，撤销取号时用来恢复 */
 export type SelectionSnapshot = { scope: Scope; groupMailbox: { id: number | null } | null; selectedIds: ReadonlySet<number>; anchorId: number | null };
 
@@ -163,6 +166,13 @@ interface UiState {
   closePalette(): void;
   openShortcutHelp(): void;
   closeShortcutHelp(): void;
+  /**
+   * 关掉某一层错误边界自己渲染的窗口（栏宽、折叠、侧栏选中都不动），给错误边界的清理用。
+   * sidebar 是账号栏里的邮局服务器管理、本地 API、转发规则、别名簿、备份与恢复、按清单选中；list 是收发设置；
+   * dialogs 是 App 里的那一组对话框。别的层开着的窗口不动，免得关掉人家没保存的内容、绕过人家防丢内容的保护。
+   * 添加账号窗口的收尾（重置微软登录、清掉看过的导入结果）不在这里，见 features/add-account/closeAddAccount.ts
+   */
+  closeLayerWindows(layer: WindowLayer): void;
   setGroupCollapsed(key: string, collapsed: boolean): void;
 
   setSidebarWidth(width: number): void;
@@ -325,6 +335,18 @@ export const useUi = create<UiState>()(
       closePalette: () => set({ paletteOpen: false }),
       openShortcutHelp: () => set({ shortcutHelpOpen: true }),
       closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
+      closeLayerWindows: (layer) => set((state) => {
+        if (layer === "sidebar") {
+          return { serverManagerOpen: false, localApiOpen: false, forwardOpen: false, aliasBook: null, backupOpen: false, selectByListOpen: false };
+        }
+        if (layer === "list") return { receiveSettingsOpen: false };
+        // 编辑账号的焦点和编号一起清，和 closeAccountEditor 保持一致
+        return {
+          addDialog: { ...state.addDialog, open: false }, removeTarget: null, noteTargets: null, accountAction: null,
+          editingAccountId: null, editingFocus: null, groupDialog: null, removeGroupTarget: null,
+          proxyRoute: null, proxyPoolOpen: false, paletteOpen: false, shortcutHelpOpen: false,
+        };
+      }),
       setGroupCollapsed: (key, collapsed) =>
         set((state) => {
           const has = state.collapsedGroups.includes(key);

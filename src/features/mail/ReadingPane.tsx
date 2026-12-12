@@ -16,7 +16,7 @@ import { MailTranslation } from "./MailTranslation";
 import { VerificationPanel } from "./MailVerification";
 import { MailAttachments } from "./MailAttachments";
 import { ComposeDialog } from "./ComposeDialog";
-import { useJobStatus, useMailScope, useMarkSeen, useReader, useReceiveSettings, useStartReceive } from "./useMailbox";
+import { useJobStatus, useMarkSeen, useReceiveSettings, useStartReceive, useVisibleMail } from "./useMailbox";
 
 // 只有实际阅读 HTML 正文才加载净化器。
 const HtmlLetter = lazy(() => import("./HtmlLetter"));
@@ -31,10 +31,7 @@ function addressList(recipients: MailRecipient[], kind: "to" | "cc") {
 
 export function ReadingPane() {
   const { t } = useTranslation();
-  const scope = useMailScope();
-  const folder = useReader((s) => s.folder);
-  const selected = useReader((s) => s.selected);
-  const row = selected?.scope === JSON.stringify([scope, folder]) ? selected.row : null;
+  const { row } = useVisibleMail();
   const composeButton = useRef<HTMLButtonElement>(null);
   const [compose, setCompose] = useState(false);
   const accounts = useAccounts().data;

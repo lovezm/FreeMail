@@ -569,6 +569,27 @@
   "error": {
     "unknown": "发生了未知错误，请稍后重试"
   },
+  "crash": {
+    "title": "这一块出错了",
+    "dialogTitle": "这个窗口出错了",
+    "windowTitle": "界面出错了",
+    "paneHint": "可以先重试，还是不行就重新载入窗口。",
+    "dialogHint": "关掉以后可以再打开，还是不行就重新载入窗口。",
+    "windowHint": "请重新载入窗口。复制错误详情发给维护者，可以帮助找到原因。",
+    "backgroundSafe": "后台收取不受影响。",
+    "copy": "复制错误详情",
+    "copied": "已复制",
+    "copyFailed": "没能写入剪贴板，请全选下面的内容手动复制：",
+    "details": "错误详情",
+    "reload": "重新载入窗口",
+    "area": {
+      "sidebar": "账号栏",
+      "list": "邮件列表",
+      "reader": "阅读窗格",
+      "dialogs": "对话框",
+      "root": "整个窗口"
+    }
+  },
   "shell": {
     "resizeSidebar": "调整账号栏宽度",
     "resizeList": "调整邮件列表宽度",

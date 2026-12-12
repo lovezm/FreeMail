@@ -49,6 +49,20 @@ export const useReader = create<{ folder: MailFolder; setFolder(folder: MailFold
 }));
 
 /**
+ * 阅读窗格显示的是哪封：选中的邮件属于当前范围和文件夹时才算，否则为空。
+ * key 在范围、文件夹或这封邮件（按编号）变了时都会变，阅读窗格的错误边界用它作复位的键；
+ * 同一封邮件只是已读状态变了时不变。
+ */
+export function useVisibleMail(): { row: MailRow | null; key: string } {
+  const scope = useMailScope();
+  const folder = useReader((s) => s.folder);
+  const selected = useReader((s) => s.selected);
+  const scopeKey = JSON.stringify([scope, folder]);
+  const row = selected?.scope === scopeKey ? selected.row : null;
+  return { row, key: scopeKey + "|" + (row?.id ?? "") };
+}
+
+/**
  * 点了新邮件通知以后：回到全部邮件、去掉筛选，打开通知里的那封。通知里是好几封时 `mail` 为空，只回到列表。
  * 列表要重新取：手里的旧结果还没有这封新邮件，拿它来对会把刚选中的邮件当成"已经不在了"而取消。
  */

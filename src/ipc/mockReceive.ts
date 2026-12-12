@@ -160,6 +160,9 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   const refilled = new Set<string>();
   // 每个邮箱收取用多久
   const receiveMs = Math.max(0, Number(new URLSearchParams(location.search).get("receiveMs")) || 420);
+  // 地址栏带 ?crashMail=邮件编号 时，这封邮件的正文故意给成坏数据（纯文本正文是数字、没有 HTML），
+  // 阅读窗格的纯文本正文调用 matchAll 时出错，用来验收错误边界；只改正文，列表行、摘要和验证码不动。不带参数时和原来一样
+  const crashMail = Number(new URLSearchParams(location.search).get("crashMail")) || 0;
   let job: ReceiveJob | null = null;
   // 当前任务的叫停开关，每次开始换一个新的
   let halt = { stop: false };
@@ -330,7 +333,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       return { total: all.length, items: all.slice(offset, offset + limit) };
     },
     mailBody: async (id) => read(id).text,
-    mailContent: async (id) => ({ ...read(id) }),
+    mailContent: async (id) => id === crashMail ? { ...read(id), html: null, text: 42 as unknown as string } : { ...read(id) },
     mailImage: async (url) => {
       // 浏览器演示只返回内存内样图，绝不向邮件中的远程主机发请求。
       if (url !== "https://example.invalid/weekly.png") throw new Error("演示模式不下载远程图片");

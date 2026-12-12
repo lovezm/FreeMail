@@ -20,6 +20,7 @@
     "test:receive-result": "node --test tests/receive-result.test.mjs",
     "test:account-used": "node --test tests/account-used.test.mjs",
     "test:diagnostics": "node --test tests/diagnostics.test.mjs",
+    "test:account-attention": "node --test tests/account-attention.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

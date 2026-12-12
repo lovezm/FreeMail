@@ -983,6 +983,19 @@ impl Store {
             .ok_or(Error::NotFound)
     }
 
+    /// 各账号当前刷新令牌在本机上次成功兑换的时刻（Unix 毫秒），给账号列表用。只读时间列，不解密凭据；
+    /// 没有刷新令牌、或者有令牌但还没有成功兑换记录（含换过令牌、换过客户端 ID）的账号不在结果里。
+    pub fn refresh_times(&self) -> Result<HashMap<i64, i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT account_id, last_refreshed_at FROM secrets
+             WHERE kind = 'refresh_token' AND last_refreshed_at IS NOT NULL",
+        )?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// 只记录真正成功的刷新应答。网络往返期间账号可能被删除或重新授权；
     /// 确认还是同一份凭据后，在同一事务中保存轮换、新端点与时间。
     pub(crate) fn commit_refresh(
@@ -2154,6 +2167,41 @@ pub(crate) mod tests {
         assert_eq!(db.refresh_history(id)?, (None, None));
         db.delete_accounts(&[id])?;
         assert!(matches!(db.refresh_history(id), Err(Error::NotFound)));
+        Ok(())
+    }
+
+    #[test]
+    fn 刷新时间清单只带出有记录的刷新令牌且换令牌后消失() -> Result<()> {
+        let db = memory_store();
+        let ms = |email: &str, token: Option<&str>| {
+            let secrets: Vec<_> = token.map(|t| (SecretKind::RefreshToken, t)).into_iter().collect();
+            db.insert_account(&NewAccount::microsoft(email, None), &secrets)
+        };
+        let a = ms("a@example.invalid", Some("test-a"))?;
+        let b = ms("b@example.invalid", Some("test-b"))?;
+        let c = ms("c@example.invalid", None)?;
+        let server = db.save_server(&server_input("示例邮局", "imap.example.invalid", &[]))?;
+        let d = db.insert_account(
+            &NewAccount::password("d@example.invalid", server.id, AccountState::Ok),
+            &[(SecretKind::Password, "fixture-pw")],
+        )?;
+        assert!(db.refresh_times()?.is_empty());
+
+        db.commit_refresh(&db.get_account(a)?, "test-a", None, "https://fixture.invalid/oauth")?;
+        let times = db.refresh_times()?;
+        assert_eq!(times.len(), 1);
+        assert_eq!(times.get(&a).copied(), db.refresh_history(a)?.0);
+        assert!([b, c, d].iter().all(|id| !times.contains_key(id)));
+
+        // 换令牌由 0009 的触发器清空记录，清单跟着变空
+        let edit = AccountUpdate::default();
+        db.update_account_with_secrets(a, &edit, None, Some("test-a2"), true)?;
+        assert!(db.refresh_times()?.is_empty());
+        // 新令牌兑换成功后重新出现；账号删了，记录随凭据一起消失
+        db.commit_refresh(&db.get_account(a)?, "test-a2", None, "https://fixture.invalid/oauth")?;
+        assert_eq!(db.refresh_times()?.keys().copied().collect::<Vec<_>>(), vec![a]);
+        db.delete_accounts(&[a])?;
+        assert!(db.refresh_times()?.is_empty());
         Ok(())
     }
 

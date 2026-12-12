@@ -158,3 +158,91 @@ export function matchesQuery(account: AccountDto, query: string): boolean {
 export function formatUnread(count: number): string {
   return count > 999 ? "999+" : String(count);
 }
+
+// ---------- 需要留意的邮箱（侧栏「留意」筛选） ----------
+
+/** 侧栏「令牌久未刷新」和编辑窗提示共用的门槛（天）。只是本机记录，不是到期日 */
+export const TOKEN_STALE_DAYS = 60;
+
+const DAY_MS = 86_400_000;
+
+/** 上次成功刷新距今几天，向下取整；时钟往回拨时算 0；没有记录或不是安全整数时为 null */
+export function tokenAgeDays(refreshedAt: number | null, now: number): number | null {
+  if (refreshedAt === null || !Number.isSafeInteger(refreshedAt) || !Number.isFinite(now)) return null;
+  return Math.max(0, Math.floor((now - refreshedAt) / DAY_MS));
+}
+
+/** 微软邮箱、有记录、满门槛天数 */
+export function tokenStale(a: Pick<AccountDto, "provider" | "tokenRefreshedAt">, now: number): boolean {
+  if (a.provider !== "microsoft") return false;
+  const days = tokenAgeDays(a.tokenRefreshedAt, now);
+  return days !== null && days >= TOKEN_STALE_DAYS;
+}
+
+/**
+ * 微软邮箱、本机没有刷新记录、已经检测过、不在检测中。
+ * 不拿添加时间推算：添加得早不代表令牌旧，换过令牌的记录也会清空
+ */
+export function tokenUnknown(a: Pick<AccountDto, "provider" | "tokenRefreshedAt" | "state" | "probing">): boolean {
+  if (a.provider !== "microsoft" || a.state === "new" || a.probing) return false;
+  return a.tokenRefreshedAt === null || !Number.isSafeInteger(a.tokenRefreshedAt);
+}
+
+/** 「留意」里的三项：最近一次收取失败、微软令牌久未刷新、微软令牌没有本机刷新记录 */
+export type AttentionKind = "receiveFailed" | "tokenStale" | "tokenUnknown";
+export const ATTENTION_KINDS: readonly AttentionKind[] = ["receiveFailed", "tokenStale", "tokenUnknown"];
+
+function hits(a: AccountDto, kind: AttentionKind, now: number): boolean {
+  switch (kind) {
+    case "receiveFailed":
+      // 最近一次收取确实失败了就算，检测中先不算；失败以后又检测过的以检测为准（receiveFailed 已经处理）。
+      // 不照搬行内小三角（receiveBadge）：收取时确认凭据失效的邮箱，状态灯变成需要重新授权、原因和收取失败的一样，
+      // 行里有状态灯就不重复标，这里却正是要找出来的
+      return receiveFailed(a) && !a.probing;
+    case "tokenStale":
+      return tokenStale(a, now);
+    case "tokenUnknown":
+      return tokenUnknown(a);
+  }
+}
+
+/** 勾了几项时满足任意一项就算；一项都没勾时谁都不算 */
+export function needsAttention(a: AccountDto, kinds: readonly AttentionKind[], now: number): boolean {
+  return kinds.some((kind) => hits(a, kind, now));
+}
+
+export type AttentionCounts = Record<AttentionKind, number> & { any: number };
+
+/** 每一项命中多少个，any 是三项的并集 */
+export function attentionCounts(list: readonly AccountDto[], now: number): AttentionCounts {
+  const counts: AttentionCounts = { receiveFailed: 0, tokenStale: 0, tokenUnknown: 0, any: 0 };
+  for (const a of list) {
+    let any = false;
+    for (const kind of ATTENTION_KINDS) {
+      if (hits(a, kind, now)) {
+        counts[kind] += 1;
+        any = true;
+      }
+    }
+    if (any) counts.any += 1;
+  }
+  return counts;
+}
+
+/**
+ * 批量结果里失败的账号编号：去重、保持先后顺序。
+ * 给了现有的账号清单时只留还在的：编号和地址（不分大小写）都对得上才算。账号可能在批量进行中或之后被删，
+ * 编号又会被之后新加的账号重复使用，只看编号会选中一个无关的邮箱。没给清单（还没读到）时先当它们都在
+ */
+export function failedAccountIds(
+  results: readonly { accountId: number; email: string; ok: boolean }[],
+  accounts?: readonly Pick<AccountDto, "id" | "email">[],
+): number[] {
+  const present = accounts && new Map(accounts.map((a) => [a.id, a.email.toLowerCase()]));
+  const seen = new Set<number>();
+  for (const r of results) {
+    if (r.ok || (present && present.get(r.accountId) !== r.email.toLowerCase())) continue;
+    seen.add(r.accountId);
+  }
+  return [...seen];
+}

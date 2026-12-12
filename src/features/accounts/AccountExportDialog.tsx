@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { Copy, FileOutput, KeyRound, Loader2, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api, isTauri, type ExportSkipped } from "@/ipc";
 import type { AccountActionTarget } from "@/stores/ui";
 import { exportError } from "./accountExport";
@@ -18,6 +19,8 @@ export function AccountExportDialog({ targets, onClose }: { targets: readonly Ac
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const pending = useRef(false);
   const title = useRef<HTMLHeadingElement>(null);
+  // 这个窗口没有 Dialog.Trigger，Radix 关掉时不会还焦点：自己还给打开前的位置（比如删除确认框里的「先导出凭据」）
+  const returnFocus = useReturnFocus(true);
 
   async function run(action: Action) {
     if (pending.current || !accounts.length) return;
@@ -47,7 +50,7 @@ export function AccountExportDialog({ targets, onClose }: { targets: readonly Ac
 
   return <Dialog open onOpenChange={open => { if (!open && !pending.current) onClose(); }}>
     <DialogContent showCloseButton={false} className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[490px]"
-      onOpenAutoFocus={e => { e.preventDefault(); title.current?.focus(); }}>
+      onOpenAutoFocus={e => { e.preventDefault(); title.current?.focus(); }} onCloseAutoFocus={returnFocus}>
       <div className="airmail-stripe h-[3px] shrink-0" aria-hidden="true" />
       <DialogHeader className="shrink-0 gap-1 border-b px-5 py-3">
         <DialogTitle ref={title} tabIndex={-1} className="flex items-center gap-2 text-[15px] font-semibold outline-none">

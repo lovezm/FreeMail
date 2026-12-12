@@ -14,7 +14,7 @@
 //   · 自定义 IMAP 的密码为 "wrong"：登录这一步失败
 
 import { createMockReceive } from "./mockReceive";
-import { usedControl } from "./mockControl";
+import { probeControl, usedControl } from "./mockControl";
 import { createMockLocalApi } from "./mockLocalApi";
 import { createMockProxy } from "./mockProxy";
 import { createMockForward } from "./mockForward";
@@ -26,6 +26,7 @@ import { MAX_LINES, SEPARATOR, parseImportText, tooManyLines, type ParsedImport,
 import builtins from "../../shared/mail-providers.json";
 import { usesMicrosoftMail } from "@/lib/microsoftMail";
 import { applePrivateMailHint, isApplePrivateDomain } from "@/lib/applePrivateMail";
+import { TOKEN_STALE_DAYS } from "@/lib/account";
 import type { Api, ApiEvents } from "./api";
 import type {
   AccountDto,
@@ -132,8 +133,8 @@ function emit<K extends keyof ApiEvents>(event: K, payload: ApiEvents[K]): void 
 
 type MockServer = Omit<ServerDto, "accountCount">;
 
-/** 账号在模拟库里的样子：界面看到的字段，加上不会随列表下发的凭据。 */
-interface MockAccount extends AccountDto {
+/** 账号在模拟库里的样子：界面看到的字段，加上不会随列表下发的凭据。刷新记录另存在 tokenStatuses 里，下发时再填 */
+interface MockAccount extends Omit<AccountDto, "tokenRefreshedAt"> {
   password: string | null;
   refreshToken: string | null;
 }
@@ -397,6 +398,19 @@ let accounts: MockAccount[] = buildSeedAccounts(SEED_COUNT, servers, groups);
 // 预览只记录本次会话的模拟兑换，不把导入或打开窗口当作成功。
 const tokenStatuses = new WeakMap<MockAccount, TokenStatus>();
 const emptyTokenStatus = (): TokenStatus => ({ lastRefreshedAt: null, lastRotatedAt: null, accessExpiresAt: null });
+// 预览里一部分微软邮箱带本机刷新记录：近期刷新过、很久没刷新、没有记录三种都看得到。按出现顺序轮着分配、按序号算天数，
+// 不取随机数（多取一次会打乱固定种子的序列）。未检测、正在检测、没存刷新令牌的不给记录
+{
+  const at = Date.now();
+  let k = 0;
+  for (const a of accounts) {
+    if (a.provider !== "microsoft" || a.state === "new" || a.probing || !a.refreshToken) continue;
+    const slot = k++ % 4;
+    if (slot === 3) continue;
+    const days = slot === 1 ? TOKEN_STALE_DAYS + 1 + k : k % 20;
+    tokenStatuses.set(a, { lastRefreshedAt: at - days * 86_400_000 - 3_600_000, lastRotatedAt: null, accessExpiresAt: null });
+  }
+}
 function microsoftAccount(id: number): MockAccount {
   const account = accounts.find(a => a.id === id);
   if (!account) throw appError("not_found", "账号已移除");
@@ -433,6 +447,8 @@ function toDto(account: MockAccount): AccountDto {
     imapHost: server?.host ?? null,
     imapPort: server?.port ?? null,
     imapSecurity: server?.security ?? null,
+    // 和编辑窗的授权面板用同一份记录：换令牌、换客户端 ID 时一起清掉
+    tokenRefreshedAt: account.provider === "microsoft" ? (tokenStatuses.get(account)?.lastRefreshedAt ?? null) : null,
   };
 }
 
@@ -497,6 +513,13 @@ interface ProbeOutcome {
 }
 
 function decideProbe(account: MockAccount): ProbeOutcome {
+  // 验收脚本预设的失败：命中一次就从名单里去掉，不取随机数
+  const preset = probeControl().failEmails;
+  const at = preset.indexOf(account.email.toLowerCase());
+  if (at >= 0) {
+    preset.splice(at, 1);
+    return { ok: false, channel: null, error: account.provider === "microsoft" ? ERR_MS_PROBE[0] : ERR_CUSTOM[0] };
+  }
   if (chance(FAIL_RATE)) {
     if (account.provider === "microsoft") {
       return chance(0.5)
@@ -520,6 +543,8 @@ function applyProbe(account: MockAccount, outcome: ProbeOutcome): void {
     account.state = "ok";
     account.channel = outcome.channel;
     account.lastError = null;
+    // 和后端一样：检测要先用刷新令牌换访问令牌，兑换成功就记下刷新时刻（不轮换令牌）
+    if (account.provider === "microsoft" && account.refreshToken) simulateExchange(account, false);
     return;
   }
   const authFailed = outcome.error === ERR_MS_AUTH || outcome.error === ERR_CUSTOM_AUTH;
@@ -1095,6 +1120,9 @@ function finishMsLogin(flowId: string, mode: "imap" | "graph", loginHint: string
     });
     accounts.push(account);
   }
+  // 和后端一样：登录后的那次检测要用新的刷新令牌换访问令牌，兑换成功就记下刷新时刻（不轮换令牌）。
+  // 重新登录的旧记录上面已经清掉，这里记的是新令牌的
+  simulateExchange(account, false);
   emit("accounts://changed", null);
   emit("auth://ms-finished", {
     flowId,

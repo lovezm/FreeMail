@@ -81,12 +81,23 @@ pub struct AccountDto {
     pub proxy: ProxyRoute,
     /// 第一次标为已用的时刻（毫秒），没标过为空
     pub used_at: Option<i64>,
+    /// 微软邮箱当前授权在本机上次成功刷新的时刻（毫秒）；没有记录、换过令牌或不是微软邮箱时为空。
+    /// 只是本机观察到的事实，不代表令牌仍然有效，也不是到期日
+    pub token_refreshed_at: Option<i64>,
 }
 
 impl AccountDto {
-    /// `servers` 用来把账号引用的邮局展开成名称和地址。
-    pub fn new(account: Account, probing: bool, servers: &HashMap<i64, MailServer>, unread: u32, fresh: u32) -> Self {
+    /// `servers` 用来把账号引用的邮局展开成名称和地址；`token_refreshed_at` 只对微软邮箱保留。
+    pub fn new(
+        account: Account,
+        probing: bool,
+        servers: &HashMap<i64, MailServer>,
+        unread: u32,
+        fresh: u32,
+        token_refreshed_at: Option<i64>,
+    ) -> Self {
         let server = account.server_id.and_then(|id| servers.get(&id));
+        let token_refreshed_at = token_refreshed_at.filter(|_| account.provider == Provider::Microsoft);
         Self {
             id: account.id,
             email: account.email,
@@ -115,6 +126,7 @@ impl AccountDto {
             auto_receive: account.auto_receive,
             proxy: account.proxy,
             used_at: account.used_at,
+            token_refreshed_at,
         }
     }
 }
@@ -802,7 +814,7 @@ mod tests {
             proxy: ProxyRoute::Fixed { proxy_id: 4 },
             used_at: Some(1700000400000),
         };
-        let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 5, 2)).unwrap();
+        let json = serde_json::to_value(AccountDto::new(account, true, &HashMap::new(), 5, 2, Some(1700000500000))).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -833,6 +845,7 @@ mod tests {
                 "autoReceive": true,
                 "proxy": { "mode": "fixed", "proxyId": 4 },
                 "usedAt": 1700000400000i64,
+                "tokenRefreshedAt": 1700000500000i64,
             })
         );
     }
@@ -864,7 +877,7 @@ mod tests {
             used_at: None,
         };
         let servers = HashMap::from([(3, server())]);
-        let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0, 0)).unwrap();
+        let json = serde_json::to_value(AccountDto::new(account, false, &servers, 0, 0, Some(5))).unwrap();
         assert_eq!(json["serverId"], 3);
         assert_eq!(json["serverName"], "公司邮局");
         assert_eq!(json["imapHost"], "mail.corp.com");
@@ -872,6 +885,8 @@ mod tests {
         assert_eq!(json["imapSecurity"], "tls");
         assert_eq!(json["loginName"], "me");
         assert_eq!(json["usedAt"], serde_json::Value::Null);
+        // 刷新记录只对微软邮箱有意义，别的邮箱就算传进来也一律为空
+        assert_eq!(json["tokenRefreshedAt"], serde_json::Value::Null);
     }
 
     #[test]

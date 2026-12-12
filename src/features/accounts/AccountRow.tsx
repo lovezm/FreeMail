@@ -3,8 +3,9 @@ import { Clock, Network, TicketCheck, TriangleAlert } from "lucide-react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
-import { formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, type StatusKind } from "@/lib/account";
+import { formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, TOKEN_STALE_DAYS, tokenAgeDays, type StatusKind } from "@/lib/account";
 import { cn } from "@/lib/utils";
+import { useAttentionNow } from "./attentionNow";
 import { ChannelTag } from "./ChannelTag";
 import { routeNote } from "@/features/proxy/proxy";
 import { describeRoute, stampText } from "./describe";
@@ -99,6 +100,25 @@ export const AccountRow = memo(function AccountRow({
   );
 });
 
+/**
+ * 微软邮箱的令牌在本机上次成功刷新是几天前（按满 24 小时算）；满门槛天数的提醒可以右键验证。只是本机记录，不是到期日。
+ * 时刻用侧栏算「留意」的那一个，和计数、筛选对得上
+ */
+function TokenNote({ refreshedAt }: { refreshedAt: number | null }) {
+  const { t } = useTranslation();
+  const now = useAttentionNow();
+  const days = tokenAgeDays(refreshedAt, now);
+  const stale = days !== null && days >= TOKEN_STALE_DAYS;
+  return (
+    <div data-token-note data-token-stale={stale || undefined} className={cn("mt-1 text-[12px]", stale ? "text-warn" : "text-muted-foreground")}>
+      <div>
+        {days === null ? t("accounts.token.noRecord") : days === 0 ? t("accounts.token.refreshedToday") : t("accounts.token.refreshedDays", { count: days })}
+      </div>
+      {stale && <div>{t("accounts.token.staleHint", { days: TOKEN_STALE_DAYS })}</div>}
+    </div>
+  );
+}
+
 /** 悬停提示：完整地址、状态、通道或服务器、上次成功收取和上次检测，出错时附上 lastError 和收取失败的原因。 */
 function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKind }) {
   const { t } = useTranslation();
@@ -138,6 +158,7 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
           <div>{t("list.facts.lastReceiveOkLine", { time: stampText(t, account.lastReceiveOkAt) })}</div>
           <div>{t("list.facts.lastProbeLine", { time: stampText(t, account.lastProbeAt) })}</div>
         </div>
+        {account.provider === "microsoft" && <TokenNote refreshedAt={account.tokenRefreshedAt} />}
         <div className="mt-2 border-t pt-1.5 text-[11px] text-muted-foreground">{t("accounts.editHint")}</div>
         {errorShown && (
           <p className="mt-2 border-t pt-2 text-[12px] leading-relaxed text-danger">{account.lastError}</p>

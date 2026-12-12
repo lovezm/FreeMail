@@ -150,8 +150,17 @@ export function AccountMenuItems({ targets, groups }: AccountMenuItemsProps) {
   );
 }
 
+interface GroupMenuItemsProps {
+  group: GroupDto | null;
+  /** 组里当前列出了几个邮箱（搜索、筛选时只算列出的） */
+  listed: number;
+  /** 侧栏正在搜索或筛选：菜单写「列出的」而不是「全部」 */
+  filtering: boolean;
+  onSelectMembers(): void;
+}
+
 /** 在分组的组头上点右键时的菜单内容。group 为 null 表示“未分组”。 */
-export function GroupMenuItems({ group }: { group: GroupDto | null }) {
+export function GroupMenuItems({ group, listed, filtering, onSelectMembers }: GroupMenuItemsProps) {
   const { t } = useTranslation();
   const members = useAccounts().data?.filter((account) => account.groupId === (group?.id ?? null)) ?? [];
   const allAuto = members.length > 0 && members.every((account) => account.autoReceive);
@@ -162,6 +171,10 @@ export function GroupMenuItems({ group }: { group: GroupDto | null }) {
       </ContextMenuLabel>
       <ContextMenuSeparator />
       <MailMenu scope={{ kind: "group", groupId: group?.id ?? null }} />
+      <ContextMenuItem data-group-select-all disabled={!listed} onSelect={onSelectMembers}>
+        <ListChecks />
+        {t(filtering ? "groups.menu.selectListed" : "groups.menu.selectAll", { count: listed })}
+      </ContextMenuItem>
       <ContextMenuItem data-auto-receive disabled={!members.length} onSelect={() => void setAutoReceive(members.map((account) => account.id), !allAuto)}>
         <Clock />
         {t(allAuto ? "mail.auto.groupOff" : "mail.auto.groupOn")}

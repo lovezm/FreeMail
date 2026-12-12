@@ -5,8 +5,11 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import i18n from "@/i18n";
-import { api, type ImportRunResult, type ProbeFinishedEvent, type ProbeProgressEvent } from "@/ipc";
+import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
+import { api, type AccountDto, type ImportRunResult, type ProbeFinishedEvent, type ProbeProgressEvent } from "@/ipc";
+import { failedAccountIds } from "@/lib/account";
 import { showError } from "@/lib/errors";
+import { queryClient } from "@/lib/queryClient";
 import type { ImportEncoding } from "@/features/add-account/importFile";
 import { useUi } from "./ui";
 
@@ -27,6 +30,14 @@ export interface ProbeJob {
 
 /** 已结束的任务最多保留几个，避免长时间运行后无限增长 */
 const MAX_FINISHED_JOBS = 6;
+
+/** 带「选中失败的」按钮的检测结束提示留多久：检测在后台跑完，人不一定正看着，默认 4 秒容易错过 */
+const ACTION_TOAST_MS = 20_000;
+
+/** 失败的邮箱里现在还在账号清单中的（编号和地址都对得上）；清单还没读到时先当它们都在 */
+function presentFailedIds(failed: readonly ProbeProgressEvent[]): number[] {
+  return failedAccountIds(failed, queryClient.getQueryData<AccountDto[]>(ACCOUNTS_KEY));
+}
 
 interface TasksState {
   jobs: Record<string, ProbeJob>;
@@ -121,6 +132,8 @@ export const useTasks = create<TasksState>()((set, get) => ({
 
   handleFinished: (event) => {
     const { importResult } = get();
+    // 失败的逐条结果在收尾之前取：已结束的任务太多时，这一个可能在下面就被清出去了
+    const failed = (get().jobs[event.jobId]?.results ?? []).filter((result) => !result.ok);
     set((state) => {
       const job = state.jobs[event.jobId] ?? emptyJob(event.jobId, event.total);
       const stopped = event.stopped;
@@ -140,14 +153,30 @@ export const useTasks = create<TasksState>()((set, get) => ({
     const { addDialog } = useUi.getState();
     const watching = addDialog.open && addDialog.tab === "import" && importResult?.jobId === event.jobId;
     if (watching) return;
+    // 有失败的给一个「选中失败的 N 个」：按收到的逐条结果算，进度事件丢了、一条都没有时不给；检测中被删掉的不算。
+    // 提示留得久，点的时候再核对一次，这期间全删光了就只说一声，不去定位
+    const count = presentFailedIds(failed).length;
+    const action = count > 0
+      ? {
+          label: i18n.t("probe.selectFailed", { count }),
+          onClick: () => {
+            const ids = presentFailedIds(failed);
+            if (ids.length) useUi.getState().revealAccounts(ids);
+            else toast.info(i18n.t("probe.failedGone"));
+          },
+        }
+      : undefined;
     if (event.stopped > 0) {
       toast.info(i18n.t("probe.toastStopped"), {
         description: i18n.t("probe.toastStoppedSummary", { ok: event.ok, failed: event.failed, stopped: event.stopped }) + i18n.t("probe.stoppedHint"),
+        action,
+        // 说明文字长，没有按钮时也多留一会儿
+        duration: action ? ACTION_TOAST_MS : 10_000,
       });
       return;
     }
     const description = i18n.t("probe.toastSummary", { ok: event.ok, failed: event.failed });
-    if (event.failed > 0) toast.warning(i18n.t("probe.toastDone"), { description });
+    if (event.failed > 0) toast.warning(i18n.t("probe.toastDone"), { description, action, duration: action ? ACTION_TOAST_MS : undefined });
     else toast.success(i18n.t("probe.toastDone"), { description });
   },
 

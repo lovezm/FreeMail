@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { api, type TokenStatus } from "@/ipc";
+import { TOKEN_STALE_DAYS } from "@/lib/account";
 import { dateAt, tokenTime, verificationError } from "./tokenFeedback";
 
 interface Props {
@@ -18,6 +21,7 @@ export function MicrosoftTokenPanel({ id, dirty, hasToken, verifying, copying, b
   const [feedback, setFeedback] = useState<{ text: string; ok: boolean } | null>(null);
   const [now, setNow] = useState(Date.now);
   const current = useRef(0);
+  const qc = useQueryClient();
   useEffect(() => {
     const v = ++current.current;
     void (async () => {
@@ -65,6 +69,8 @@ export function MicrosoftTokenPanel({ id, dirty, hasToken, verifying, copying, b
       if (v === current.current) await syncToken();
     } finally {
       if (v === current.current) end();
+      // 刷新令牌不发 accounts://changed：侧栏的「令牌上次刷新」和「留意」计数靠这里重读。失败的那次也可能已经写下了刷新时间
+      void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
     }
   }
 
@@ -89,7 +95,7 @@ export function MicrosoftTokenPanel({ id, dirty, hasToken, verifying, copying, b
       {readFailed ? <p role="alert">本机刷新记录读取失败。 <button type="button" className="text-primary underline" onClick={() => { setReadFailed(false); setAttempt(n => n + 1); }}>重读记录</button></p>
         : !data && <p role="status" className="text-muted-foreground">正在读取本机记录…</p>}
       <p className="border-t pt-2 text-[11.5px] leading-relaxed text-muted-foreground">时间按本机时区显示。「成功刷新」指微软接受了令牌兑换请求，不是最近收信时间。访问令牌到期会在收信时按需刷新；程序关闭时不续期。</p>
-      {daysSinceRefresh >= 30 && <p className="text-[11.5px] font-medium">本机已有 {daysSinceRefresh} 天未记录成功刷新，可以立即验证。这不是到期倒计时。</p>}
+      {daysSinceRefresh >= TOKEN_STALE_DAYS && <p className="text-[11.5px] font-medium">本机已有 {daysSinceRefresh} 天未记录成功刷新，可以立即验证。这不是到期倒计时。</p>}
       {dirty ? <p className="text-[11.5px]">请先保存或撤销修改，再验证已保存的凭据。</p>
         : hasToken === false && <p className="text-[11.5px]">请先保存刷新令牌或重新登录。</p>}
       {feedback && <p role={feedback.ok ? "status" : "alert"} className={feedback.ok ? "font-medium text-primary" : "text-destructive"}>{feedback.text}</p>}

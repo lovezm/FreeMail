@@ -43,7 +43,8 @@ fn account_dto(state: &AppState, account: Account) -> freemail_core::Result<Acco
     let probing = state.is_probing(account.id);
     let unread = state.core.mail_unread_counts()?.get(&account.id).copied().unwrap_or(0);
     let fresh = state.core.mail_fresh_counts()?.get(&account.id).copied().unwrap_or(0);
-    Ok(AccountDto::new(account, probing, &servers_by_id(state)?, unread, fresh))
+    let token = state.core.token_refresh_times()?.get(&account.id).copied();
+    Ok(AccountDto::new(account, probing, &servers_by_id(state)?, unread, fresh, token))
 }
 
 // ---------- 别名簿（本机的对应关系，不在服务商那里创建或修改别名） ----------
@@ -81,6 +82,7 @@ pub async fn account_list(state: Shared<'_>) -> CommandResult<Vec<AccountDto>> {
     let servers = servers_by_id(&state)?;
     let unreads = state.core.mail_unread_counts()?;
     let fresh = state.core.mail_fresh_counts()?;
+    let refreshed = state.core.token_refresh_times()?;
     Ok(state
         .core
         .list_accounts()?
@@ -89,7 +91,8 @@ pub async fn account_list(state: Shared<'_>) -> CommandResult<Vec<AccountDto>> {
             let probing = state.is_probing(account.id);
             let unread = unreads.get(&account.id).copied().unwrap_or(0);
             let new = fresh.get(&account.id).copied().unwrap_or(0);
-            AccountDto::new(account, probing, &servers, unread, new)
+            let token = refreshed.get(&account.id).copied();
+            AccountDto::new(account, probing, &servers, unread, new, token)
         })
         .collect())
 }

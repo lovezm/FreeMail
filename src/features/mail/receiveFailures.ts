@@ -61,7 +61,7 @@ function oneCell(text: string): string {
   return text.replace(/[\t\r\n\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ").trim();
 }
 
-/** 复制用的文本：每行「邮箱、制表符、原因」，粘贴到表格里正好两列 */
-export function failuresText(errors: readonly ReceiveFailure[]): string {
+/** 复制用的文本：每行「邮箱、制表符、原因」，粘贴到表格里正好两列。刷新令牌的失败名单也用它 */
+export function failuresText(errors: readonly Pick<ReceiveFailure, "email" | "message">[]): string {
   return errors.map((item) => `${oneCell(item.email)}\t${oneCell(item.message)}`).join("\n");
 }

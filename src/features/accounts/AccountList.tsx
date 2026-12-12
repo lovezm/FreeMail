@@ -60,11 +60,13 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
   const cursorRef = useRef<number | null>(null);
   const [menuTarget, setMenuTarget] = useState<MenuTarget>({ kind: "blank" });
 
+  // 分组按分组列表的顺序，未分组排最后（指向已删除分组的账号按未分组处理）；取下一个未用邮箱按同样的顺序挑
+  const buckets = useMemo(() => bucketize(accounts, groups), [accounts, groups]);
+
   const rows = useMemo<ListRow[]>(() => {
     const collapsed = new Set(collapsedGroups);
     const result: ListRow[] = [];
-    // 分组按分组列表的顺序，未分组排最后（指向已删除分组的账号按未分组处理）；取下一个未用邮箱按同样的顺序挑
-    for (const { group, members } of bucketize(accounts, groups)) {
+    for (const { group, members } of buckets) {
       // “未分组”没有账号时不占一行；真实分组只在没有搜索和筛选时才显示空的
       if (members.length === 0 && (group === null || filtering)) continue;
       const key = groupKey(group?.id ?? null);
@@ -74,7 +76,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
       for (const account of members) result.push({ kind: "account", key: `a${account.id}`, account });
     }
     return result;
-  }, [accounts, groups, collapsedGroups, filtering]);
+  }, [buckets, collapsedGroups, filtering]);
 
   /** 当前展开可见的账号，按显示顺序；连选、全选、方向键都以它为准 */
   const orderedIds = useMemo(
@@ -175,6 +177,15 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
   const selectAll = useCallback(() => {
     useUi.getState().selectMany(orderedIdsRef.current);
   }, []);
+
+  /** 组里当前列出的邮箱（搜索、筛选时只算列出的），按显示顺序 */
+  const groupMembers = (group: GroupDto | null) =>
+    buckets.find((bucket) => (bucket.group?.id ?? null) === (group?.id ?? null))?.members.map((account) => account.id) ?? [];
+  // 分组折叠着也能选中：展开、滚到第一个都交给上面定位的逻辑，普通视图和筛选视图各按各的折叠状态处理
+  const selectGroupMembers = (group: GroupDto | null) => {
+    const ids = groupMembers(group);
+    if (ids.length) useUi.getState().revealAccounts(ids);
+  };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const mod = event.metaKey || event.ctrlKey;
@@ -304,7 +315,12 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
         {menuTarget.kind === "accounts" && targets.length > 0 ? (
           <AccountMenuItems targets={targets} groups={groups} />
         ) : menuTarget.kind === "group" ? (
-          <GroupMenuItems group={menuTarget.group} />
+          <GroupMenuItems
+            group={menuTarget.group}
+            listed={groupMembers(menuTarget.group).length}
+            filtering={filtering}
+            onSelectMembers={() => selectGroupMembers(menuTarget.group)}
+          />
         ) : (
           <ListMenuItems onSelectAll={selectAll} canSelectAll={orderedIds.length > 0} hasAccounts={allAccounts.length > 0} />
         )}

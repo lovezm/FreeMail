@@ -720,8 +720,17 @@
     "remove": {
       "titleOne": "删除这个账号？",
       "titleMany": "删除 {{count}} 个账号？",
-      "descriptionOne": "这个账号将从 FreeMail 中移除。此操作无法撤销，之后需要重新添加才能继续使用。",
-      "descriptionMany": "所选的 {{count}} 个账号将从 FreeMail 中移除。此操作无法撤销，之后需要重新添加才能继续使用。",
+      "descriptionOne": "这个账号将从 FreeMail 中删除，无法撤销。",
+      "descriptionMany": "所选的 {{count}} 个账号将从 FreeMail 中删除，无法撤销。",
+      "consequencesLabel": "删除后会怎样",
+      "consequences": {
+        "local": "本机找不回：登录凭据（密码、刷新令牌；只有令牌没有密码的微软邮箱，删了往往没法再登录）、备注、分组、已用标记、代理设置、自动收取开关，以及别名簿里登记在名下的别名（含苹果隐藏地址）。",
+        "mail": "本机缓存的邮件和附件清单一并清掉。邮件还在邮局服务器上，重新添加后按「收发设置」里的「只收最近的邮件」重新收取（默认最近一年），更早的邮件即使以前收下来过也不会自动回来；在本机删掉的邮件会重新出现。",
+        "links": "转发规则里对被删邮箱的指定失效；本地 API 按这些地址取信会查不到。",
+        "reimport": "重新导入会当作新账号添加，上面这些都要重新设置。"
+      },
+      "exportFirst": "先导出凭据",
+      "exportNote": "「先导出凭据」只导出账号和密码或令牌，不含备注、分组、已用标记和别名；要整份留存，请用「备份与恢复」。",
       "more": "……以及另外 {{count}} 个",
       "confirmOne": "删除",
       "confirmMany": "删除 {{count}} 个账号"
@@ -794,6 +803,23 @@
       "takeAll": "在全部邮箱里取",
       "rangeGroup": "分组「{{name}}」里",
       "rangeUngrouped": "未分组里"
+    },
+    "attention": {
+      "label": "需要留意的邮箱",
+      "trigger": "只看需要留意的邮箱：{{count}} 个命中",
+      "triggerActive": "只看需要留意的邮箱：{{count}} 个命中，已筛选",
+      "title": "只看需要留意的邮箱",
+      "receiveFailed": "最近一次收取失败（{{count}}）",
+      "tokenStale": "微软令牌 {{days}} 天以上没刷新（{{count}}）",
+      "tokenUnknown": "微软令牌在本机没有刷新记录（{{count}}）",
+      "hint": "勾选几项时，符合任意一项就列出；可以和状态页签、「未用」叠加，当前选中的照样显示。令牌时间只是这台电脑记下的成功刷新时间，不代表令牌仍然有效或已经失效，也不是到期日。",
+      "clear": "不再筛选"
+    },
+    "token": {
+      "refreshedToday": "令牌上次刷新：24 小时内",
+      "refreshedDays": "令牌上次刷新：{{count}} 天前",
+      "noRecord": "令牌：本机还没有刷新记录",
+      "staleHint": "已满 {{days}} 天，可以右键「刷新令牌」验证"
     }
   },
   "groups": {
@@ -802,7 +828,9 @@
     "menu": {
       "create": "新建分组…",
       "rename": "重命名…",
-      "remove": "删除分组…"
+      "remove": "删除分组…",
+      "selectAll": "选中组内全部邮箱（{{count}} 个）",
+      "selectListed": "选中组内列出的邮箱（{{count}} 个）"
     },
     "createTitle": "新建分组",
     "createConfirm": "创建分组",
@@ -833,7 +861,9 @@
     "stopping": "正在停止检测",
     "toastStopped": "已停止检测",
     "toastStoppedSummary": "{{ok}} 个成功，{{failed}} 个失败，{{stopped}} 个未检测。",
-    "stoppedHint": "没检测的账号保持原来的状态，可稍后右键「重新检测通道」；新导入的账号，程序下次启动时也会自动补测。"
+    "stoppedHint": "没检测的账号保持原来的状态，可稍后右键「重新检测通道」；新导入的账号，程序下次启动时也会自动补测。",
+    "selectFailed": "选中失败的 {{count}} 个",
+    "failedGone": "检测失败的邮箱都已删除，没有可以选中的"
   },
   "msLogin": {
     "idleTitle": "使用微软账号登录",
@@ -1093,6 +1123,7 @@
       "backgroundNote": "关闭窗口不会中断检测，进度会显示在账号栏底部。",
       "again": "继续导入",
       "runInBackground": "在后台继续",
+      "selectFailed": "在侧栏选中失败的 {{count}} 个",
       "summary": "已导入 {{added}} 个、更新 {{updated}} 个",
       "skippedSame": "其中凭据相同 {{count}} 个",
       "unselected": "未勾选 {{count}} 个",

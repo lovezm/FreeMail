@@ -13,6 +13,11 @@ pub struct TokenStatus {
 }
 
 impl Core {
+    /// 账号列表用：各账号当前授权在本机上次成功刷新的时刻。不联网、不解密，只是本机记录，不是到期日。
+    pub fn token_refresh_times(&self) -> Result<HashMap<i64, i64>> {
+        self.store.refresh_times()
+    }
+
     /// 查看不会联网；只展示当前收信资源的短期访问令牌期限。
     pub fn account_token_status(&self, id: i64) -> Result<TokenStatus> {
         let account = self.get_account(id)?;

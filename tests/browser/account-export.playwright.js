@@ -27,7 +27,7 @@ async (p) => {
     const current = "fixture-after-refresh";
     const password = "fixture-imap-only";
     const st = window.__accountExportQa = {
-      calls: [], clips: [], exposedText: false, rejectClip: false, cancelFile: false,
+      calls: [], clips: [], removes: [], exposedText: false, rejectClip: false, cancelFile: false,
       rotate: () => api.accountUpdate(ms.id, { ...edit(ms), refreshToken: current }),
     };
     // 虚拟剪贴板在内存中比对格式；保留的只有账号编号，不保存或返回复制内容。
@@ -60,6 +60,9 @@ async (p) => {
       };
     }
     if (api.accountExport) api.accountExport = async () => { st.exposedText = true; throw Error("界面不应拉取整批明文"); };
+    // 删除确认框里只导出、取消，不应真的删除：记下每次删除请求
+    const remove = api.accountRemove.bind(api);
+    api.accountRemove = async ids => { st.removes.push([...ids]); return remove(ids); };
     const info = a => ({ id: a.id, email: a.email });
     return { ms: info(ms), imap: info(imap), missing: info(missing), outside: info(outside), note };
   });
@@ -71,7 +74,7 @@ async (p) => {
   const btn = (d, name) => d.getByRole("button", { name, exact: true });
   const close = async () => { await btn(dialog, "关闭").click(); await dialog.waitFor({ state: "hidden" }); };
   const report = () => p.evaluate(() => {
-    const s = window.__accountExportQa; return { calls: s.calls, clips: s.clips, exposedText: s.exposedText };
+    const s = window.__accountExportQa; return { calls: s.calls, clips: s.clips, removes: s.removes, exposedText: s.exposedText };
   });
   const inspect = async targets => {
     await dialog.waitFor();
@@ -164,6 +167,38 @@ async (p) => {
     await last("copy", [ms, imap]); await close();
     state = await report();
     assert(state.clips.length === 4 && sameIds(state.clips[3], [ms.id, imap.id]) && !state.exposedText, "邮件重复、范围外或明文流入错误接口");
-    return "通过：编辑窗和右键复制最新四段式、未保存时禁用、空密码、混合批量及跳过、文件取消、剪贴板错误、邮件按所属账号去重和选区边界；全程仅模拟数据。";
+
+    // 删除确认框：分条写后果，「先导出凭据」把导出窗口叠在上面，导完关掉焦点回到这个按钮，取消以后什么都没删
+    await row(ms).click();
+    await row(missing).click({ modifiers: [multi] });
+    await p.keyboard.press("Delete");
+    const confirm = p.locator("[role=alertdialog]");
+    await confirm.waitFor();
+    assert(await confirm.locator("[data-remove-consequences] li").count() === 4, "删除后果应分四条写");
+    // 读屏打开确认框时听得到全部说明：依次是一句话说明、要删的邮箱、分条的后果、导出说明，引用的编号都在页面上
+    const described = await confirm.evaluate(el => (el.getAttribute("aria-describedby") ?? "").trim().split(/\s+/)
+      .map(id => document.getElementById(id)?.textContent?.trim() ?? null));
+    assert(described.length === 4 && described.every(Boolean)
+      && described[0].includes("将从 FreeMail 中删除") && described[1].includes(ms.email) && described[1].includes(missing.email)
+      && described[2].includes("本机找不回") && described[3].includes("备份与恢复"), "确认框的无障碍描述：" + JSON.stringify(described));
+    assert(await p.evaluate(() => document.activeElement?.textContent?.trim()) === "取消", "确认框默认焦点应在「取消」上");
+    await confirm.locator("[data-remove-export]").click();
+    await inspect([ms, missing]);
+    await btn(dialog, "复制到剪贴板").click();
+    await dialog.getByText("已复制 1 个账号的凭据，跳过 1 个账号。", { exact: true }).waitFor();
+    const skippedText = await dialog.getByRole("list", { name: "跳过的账号" }).innerText();
+    assert(skippedText.includes(missing.email) && skippedText.includes("没有保存刷新令牌"), "跳过名单应写明没有刷新令牌的邮箱：" + skippedText);
+    await last("copy", [ms, missing]);
+    state = await report();
+    assert(state.clips.length === 5 && sameIds(state.clips[4], [ms.id]), "从删除确认框导出的只有带凭据的那个");
+    await btn(dialog, "关闭").click(); await dialog.waitFor({ state: "hidden" });
+    // 确认框还在：它这时可能还被导出窗口标着 aria-hidden，按 CSS 选择器找
+    await p.waitForFunction(() => document.activeElement?.textContent?.trim() === "先导出凭据"
+      && !!document.querySelector("[role=alertdialog]")?.getClientRects().length);
+    await confirm.getByRole("button", { name: "取消", exact: true }).click();
+    await confirm.waitFor({ state: "hidden" });
+    state = await report();
+    assert(state.removes.length === 0 && await row(ms).count() === 1 && await row(missing).count() === 1, "只导出、取消时不应删除账号");
+    return "通过：编辑窗和右键复制最新四段式、未保存时禁用、空密码、混合批量及跳过、文件取消、剪贴板错误、邮件按所属账号去重和选区边界、删除确认框的无障碍描述含后果和导出说明、先导出凭据（焦点回到按钮、取消后不删）；全程仅模拟数据。";
   } finally { await p.reload(); }
 }

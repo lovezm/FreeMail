@@ -6,16 +6,19 @@ import { Logo } from "@/components/brand/Logo";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
+import { useClockValue } from "@/hooks/useMinuteClock";
 import type { AccountDto, GroupDto } from "@/ipc";
 import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
 import { useShortcut } from "@/features/commands/useShortcut";
 import { parseAddresses } from "@/features/mail/mailSearch";
-import { formatUnread, groupOf, matchesQuery, type StatusGroup } from "@/lib/account";
+import { attentionCounts, formatUnread, groupOf, matchesQuery, needsAttention, type AttentionKind, type StatusGroup } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
 import { AccountList } from "./AccountList";
+import { AttentionMenu } from "./AttentionMenu";
+import { AttentionNow } from "./attentionNow";
 import { ACCOUNT_ROW_HEIGHT } from "./AccountRow";
 import { ReleaseFooter } from "@/components/app/ReleaseFooter";
 import { ProbeIndicator } from "./ProbeIndicator";
@@ -45,6 +48,7 @@ const HEADER = isMac
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_GROUPS: GroupDto[] = [];
 const NO_SELECTION: ReadonlySet<number> = new Set();
+const NO_ATTENTION: readonly AttentionKind[] = [];
 const SEARCH_KEYS = ariaShortcut(shortcutDef("accountSearch"), isMac);
 
 /** 账号侧栏：顶部工具区（添加、搜索、全部收件箱、状态筛选）＋虚拟滚动的账号列表＋底部任务条。 */
@@ -63,7 +67,10 @@ export function AccountSidebar() {
   const [filter, setFilter] = useState<Filter>("all");
   // 只看没标为已用的邮箱。当前选中的照样显示：刚取的号不会被移出选中，中栏也不会跳回全部收件箱
   const [unusedOnly, setUnusedOnly] = useState(false);
-  const sticky = useUi((state) => (unusedOnly ? state.selectedIds : NO_SELECTION));
+  // 「留意」里勾选的几项，符合任意一项就列出。和「未用」一样，当前选中的照样显示
+  const [attention, setAttention] = useState<readonly AttentionKind[]>(NO_ATTENTION);
+  const attentionOn = attention.length > 0;
+  const sticky = useUi((state) => (unusedOnly || attentionOn ? state.selectedIds : NO_SELECTION));
   const deferredQuery = useDeferredValue(query);
   const searchRef = useRef<HTMLInputElement>(null);
   // 侧栏搜索框里粘贴进来、要带进「按清单选中账号」窗口的地址。只留认出的地址，关窗就清掉
@@ -81,7 +88,13 @@ export function AccountSidebar() {
   const backupOpen = useUi((state) => state.backupOpen);
   const showAllInboxes = useUi((state) => state.showAllInboxes);
 
-  // 新邮件和未读数照旧算全部；开着「未用」时四个页签只数未用的
+  // 令牌天数按满 24 小时算：账号清单一刷新（收取、检测、刷新令牌之后都会）就重算，另外每过一小时重算一次，
+  // 程序开着几天、又没有收取和检测时也不会停在几天前。悬停提示按同一个时刻算（AttentionNow），和计数、筛选对得上
+  const hour = useClockValue((ms) => Math.floor(ms / 3_600_000));
+  const now = useMemo(() => Date.now(), [accounts, hour]);
+  const hits = useMemo(() => attentionCounts(accounts, now), [accounts, now]);
+
+  // 新邮件和未读数照旧算全部；开着「未用」或「留意」时四个页签只数筛选后剩下的
   const counts = useMemo(() => {
     const result = { all: 0, ok: 0, problem: 0, pending: 0, fresh: 0, unread: 0, used: 0 };
     for (const account of accounts) {
@@ -89,18 +102,20 @@ export function AccountSidebar() {
       result.unread += account.unread;
       if (account.usedAt !== null) result.used += 1;
       if (unusedOnly && account.usedAt !== null) continue;
+      if (attentionOn && !needsAttention(account, attention, now)) continue;
       result.all += 1;
       result[groupOf(account)] += 1;
     }
     return result;
-  }, [accounts, unusedOnly]);
+  }, [accounts, unusedOnly, attentionOn, attention, now]);
 
   /** 侧栏的显示条件；取下一个未用邮箱也只在这些邮箱里挑 */
   const matches = useCallback(
     (account: AccountDto) =>
       (!unusedOnly || account.usedAt === null || sticky.has(account.id))
+      && (!attentionOn || sticky.has(account.id) || needsAttention(account, attention, now))
       && (filter === "all" || groupOf(account) === filter) && matchesQuery(account, deferredQuery),
-    [unusedOnly, sticky, filter, deferredQuery],
+    [unusedOnly, attentionOn, attention, now, sticky, filter, deferredQuery],
   );
   const visible = useMemo(() => accounts.filter(matches), [accounts, matches]);
 
@@ -143,7 +158,7 @@ export function AccountSidebar() {
   const loadFailed = isError || groupQuery.isError;
   const refreshing = isRefetching || groupQuery.isRefetching;
   const hasAccounts = accounts.length > 0;
-  const filtering = filter !== "all" || deferredQuery.trim() !== "" || unusedOnly;
+  const filtering = filter !== "all" || deferredQuery.trim() !== "" || unusedOnly || attentionOn;
 
   // N：取下一个未用邮箱（复制地址、标为已用、选中）。命令面板也走这里
   const take = useTakeNext(matches, filtering, groups);
@@ -153,7 +168,10 @@ export function AccountSidebar() {
     setQuery("");
     setFilter("all");
     setUnusedOnly(false);
+    setAttention(NO_ATTENTION);
   };
+  const toggleAttention = (kind: AttentionKind) =>
+    setAttention((list) => (list.includes(kind) ? list.filter((item) => item !== kind) : [...list, kind]));
   // 一次粘贴进来两个以上邮箱地址：当作按清单选中，而不是搜索词。先在窗口里对照，确认以后才选中
   const pasteList = (event: ClipboardEvent<HTMLInputElement>) => {
     if (!hasAccounts) return;
@@ -209,8 +227,9 @@ export function AccountSidebar() {
         <SidebarEmpty />
       ) : (
         <>
-          <div className="px-2.5 pb-2">
-            <div className="relative">
+          {/* 搜索框右边是「留意」按钮；输入框的右内边距只在有搜索词、出现清空按钮时才留，侧栏最窄时占位文字也放得下 */}
+          <div className="flex items-center gap-1 px-2.5 pb-2">
+            <div className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
               <input
                 ref={searchRef}
@@ -228,7 +247,10 @@ export function AccountSidebar() {
                 aria-keyshortcuts={SEARCH_KEYS}
                 spellCheck={false}
                 autoComplete="off"
-                className="h-[30px] w-full rounded-md border border-sidebar-border bg-background/70 pr-7 pl-8 text-[12.5px] outline-none transition-[border-color,box-shadow,background-color] placeholder:text-faint focus-visible:border-ring focus-visible:bg-background focus-visible:ring-3 focus-visible:ring-ring/30"
+                className={cn(
+                  "h-[30px] w-full rounded-md border border-sidebar-border bg-background/70 pl-8 text-[12.5px] outline-none transition-[border-color,box-shadow,background-color] placeholder:text-faint focus-visible:border-ring focus-visible:bg-background focus-visible:ring-3 focus-visible:ring-ring/30",
+                  query !== "" ? "pr-7" : "pr-2",
+                )}
               />
               {query !== "" && (
                 <button
@@ -244,6 +266,7 @@ export function AccountSidebar() {
                 </button>
               )}
             </div>
+            <AttentionMenu selected={attention} counts={hits} onToggle={toggleAttention} onClear={() => setAttention(NO_ATTENTION)} />
           </div>
 
           <div className="px-2">
@@ -269,13 +292,15 @@ export function AccountSidebar() {
               ? { on: unusedOnly, count: accounts.length - counts.used, toggle: () => setUnusedOnly((on) => !on) } : null} />
 
           {visible.length > 0 || (!filtering && groups.length > 0) ? (
-            <AccountList
-              key={JSON.stringify([filter, deferredQuery.trim(), unusedOnly])}
-              accounts={visible}
-              allAccounts={accounts}
-              groups={groups}
-              filtering={filtering}
-            />
+            <AttentionNow.Provider value={now}>
+              <AccountList
+                key={JSON.stringify([filter, deferredQuery.trim(), unusedOnly, [...attention].sort()])}
+                accounts={visible}
+                allAccounts={accounts}
+                groups={groups}
+                filtering={filtering}
+              />
+            </AttentionNow.Provider>
           ) : (
             <div className="flex flex-1 flex-col items-center gap-2 px-6 pt-10 text-center">
               <SearchX className="size-5 text-faint" />

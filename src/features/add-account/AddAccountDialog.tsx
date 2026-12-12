@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ComponentType } from "react";
+import { lazy, Suspense, useRef, type ComponentType } from "react";
 import { Files, KeyRound, Server, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,12 @@ export function AddAccountDialog() {
   const setTab = useUi((state) => state.setAddDialogTab);
   // 这个对话框没有触发按钮，关掉以后自己把焦点还给打开前的位置；那里已经不在了，回到侧栏顶部的「添加账号」
   const returnFocus = useReturnFocus(open, () => document.querySelector<HTMLElement>("[data-add-account-entry]")?.focus());
+  // 导入页点了「在侧栏选中失败的」才关的：焦点交给侧栏的账号列表，不还给打开前的位置
+  const toSidebar = useRef(false);
+  const closeToSidebar = () => {
+    toSidebar.current = true;
+    closeAddAccount();
+  };
 
   return (
     <Dialog
@@ -42,7 +48,18 @@ export function AddAccountDialog() {
     >
       <DialogContent
         showCloseButton={false}
-        onCloseAutoFocus={returnFocus}
+        onCloseAutoFocus={(event) => {
+          if (!toSidebar.current) {
+            returnFocus(event);
+            return;
+          }
+          toSidebar.current = false;
+          // 清掉筛选时侧栏列表会重新挂载，等下一帧再找
+          event.preventDefault();
+          requestAnimationFrame(() => {
+            document.querySelector<HTMLElement>("[data-shortcut-area=sidebar] [role=listbox]")?.focus({ preventScroll: true });
+          });
+        }}
         // 自己处理 Esc 的区域（比如就地新建分组的表单）按 Esc 时不关闭对话框
         onEscapeKeyDown={(event) => {
           if (event.target instanceof Element && event.target.closest("[data-own-escape]")) event.preventDefault();
@@ -96,7 +113,7 @@ export function AddAccountDialog() {
           {/* 这两页保持挂载，切换标签时不丢已经填写的内容 */}
           <TabsContent value="import" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
             <Suspense fallback={null}>
-              <ImportTab onDone={closeAddAccount} />
+              <ImportTab onDone={closeAddAccount} onDoneToSidebar={closeToSidebar} />
             </Suspense>
           </TabsContent>
           <TabsContent value="imap" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">

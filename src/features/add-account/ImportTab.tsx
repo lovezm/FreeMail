@@ -1,14 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, CircleAlert, FileUp, Info, Loader2, X } from "lucide-react";
+import { Check, ChevronDown, CircleAlert, FileUp, Info, ListChecks, Loader2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import { useAccounts } from "@/hooks/useAccounts";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { api } from "@/ipc";
 import type { ImportPreview, ImportRunResult, ProbeProgressEvent } from "@/ipc";
+import { failedAccountIds } from "@/lib/account";
 import { errorMessage, showError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { useTasks } from "@/stores/tasks";
+import { useUi } from "@/stores/ui";
 import { loadImportFile } from "./importActions";
 import { IMPORT_FILE_EXTENSIONS } from "./importFile";
 import { ImportFormatHelp } from "./ImportFormatHelp";
@@ -24,9 +27,16 @@ const LARGE_TEXT = 200_000;
  * 批量导入：粘贴、选择或拖入文件 → 逐行预检（可勾选、可筛选） → 导入 → 显示通道探测进度。
  * 文本、勾选和选项放在 useTasks 里，关掉对话框再打开仍然接得上。
  */
-export function ImportTab({ onDone }: { onDone(): void }) {
+export function ImportTab({ onDone, onDoneToSidebar }: ImportTabProps) {
   const result = useTasks((state) => state.importResult);
-  return result ? <ImportProgress result={result} onDone={onDone} /> : <ImportEditor />;
+  return result ? <ImportProgress result={result} onDone={onDone} onDoneToSidebar={onDoneToSidebar} /> : <ImportEditor />;
+}
+
+interface ImportTabProps {
+  /** 关掉添加账号窗口 */
+  onDone(): void;
+  /** 关掉窗口，焦点交给侧栏的账号列表：接着要在侧栏里操作刚选中的邮箱 */
+  onDoneToSidebar(): void;
 }
 
 // ---------- 第一步：编辑与预检 ----------
@@ -345,7 +355,7 @@ function StatsBar({ counts, filter, onFilter, busy }: { counts: Record<ImportFil
 
 type ResultFilter = "all" | "failed";
 
-function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone(): void }) {
+function ImportProgress({ result, onDone, onDoneToSidebar }: ImportTabProps & { result: ImportRunResult }) {
   const { t } = useTranslation();
   const job = useTasks((state) => (result.jobId ? state.jobs[result.jobId] : undefined));
   const [filter, setFilter] = useState<ResultFilter>("all");
@@ -375,6 +385,15 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
     const all = results ?? [];
     return filter === "failed" ? all.filter((item) => !item.ok) : all;
   }, [results, filter]);
+  // 检测失败、现在还在账号清单里的（编号和地址都对得上）：导入页开着的时候也可能在侧栏删掉了几个
+  const accounts = useAccounts().data;
+  const failedIds = useMemo(() => failedAccountIds(results ?? [], accounts), [results, accounts]);
+  // 关掉添加账号窗口，在侧栏选中检测失败的那几个，焦点交给侧栏的账号列表，方向键、删除这些快捷键接着能用。
+  // 挡住它们的搜索和筛选清掉、分组展开，都由定位的现有逻辑做
+  const selectFailed = () => {
+    onDoneToSidebar();
+    useUi.getState().revealAccounts(failedIds);
+  };
 
   useEffect(() => {
     const list = listRef.current;
@@ -492,7 +511,13 @@ function ImportProgress({ result, onDone }: { result: ImportRunResult; onDone():
                   </span>
                 )}
 
-                <div className="ml-auto flex items-center gap-0.5 rounded-md bg-foreground/[0.06] p-0.5">
+                {finished && failedIds.length > 0 && (
+                  <Button size="xs" variant="ghost" data-import-select-failed className="ml-auto" onClick={selectFailed}>
+                    <ListChecks />
+                    {t("import.progress.selectFailed", { count: failedIds.length })}
+                  </Button>
+                )}
+                <div className={cn("flex items-center gap-0.5 rounded-md bg-foreground/[0.06] p-0.5", !(finished && failedIds.length > 0) && "ml-auto")}>
                   {(["all", "failed"] as const).map((key) => (
                     <button
                       key={key}

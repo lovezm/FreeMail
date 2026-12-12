@@ -182,16 +182,20 @@ function CrashPanel({ area, variant, failure, onReset }: { area: CrashArea; vari
     );
   }
 
+  // 滚动容器本身不能拖动窗口：Windows、Linux 上点它的滚动条时，按下的就是它自己。里面那层撑满可见高度，空白处照样能拖；
+  // 内容比窗口高时从顶上排起，不会因为上下居中被裁掉开头
   const body = (
-    <div data-tauri-drag-region className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-auto px-6 pb-10 text-center">
-      <div data-tauri-drag-region className="grid size-11 place-items-center rounded-xl border border-dashed border-warn/50 bg-background text-warn [&_svg]:size-5">
-        <TriangleAlert className="pointer-events-none" />
+    <div className="grid min-h-0 flex-1 overflow-auto">
+      <div data-tauri-drag-region className="flex flex-col items-center justify-center gap-3 px-6 pb-10 text-center">
+        <div data-tauri-drag-region className="grid size-11 place-items-center rounded-xl border border-dashed border-warn/50 bg-background text-warn [&_svg]:size-5">
+          <TriangleAlert className="pointer-events-none" />
+        </div>
+        <p id={titleId} role="alert" data-tauri-drag-region className="text-[14px] font-semibold">{title}</p>
+        {summaryLine}
+        {buttons}
+        {manual}
+        <p data-tauri-drag-region className="max-w-[300px] text-[12px] leading-relaxed text-faint">{hint}</p>
       </div>
-      <p id={titleId} role="alert" data-tauri-drag-region className="text-[14px] font-semibold">{title}</p>
-      {summaryLine}
-      {buttons}
-      {manual}
-      <p data-tauri-drag-region className="max-w-[300px] text-[12px] leading-relaxed text-faint">{hint}</p>
     </div>
   );
 

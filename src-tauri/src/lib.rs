@@ -1,4 +1,5 @@
 //! FreeMail 桌面外壳。这里只做三件事：启动、把核心库的操作注册成命令、把进度推给界面。
+//! 启动时数据目录、数据库或钥匙串打不开，不再直接退出：跳过所有后台任务，只照常开窗显示说明页（见 `startup.rs`）。
 
 mod attachments;
 mod auto_receive;
@@ -10,13 +11,17 @@ mod receive;
 mod dto;
 mod forward;
 mod local_api;
+mod startup;
 mod state;
 mod updates;
 mod watch;
 
+use std::path::PathBuf;
+
 use freemail_core::model::AccountState;
 use tauri::Manager;
 
+use crate::startup::StartupFailure;
 use crate::state::{AppState, start_probe_job};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -45,24 +50,53 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let mut data_dir = app.path().app_data_dir()?;
-            // 开发构建的数据单独存放，不和正式安装的数据混在一起
-            if cfg!(debug_assertions) {
-                data_dir.push("dev");
-            }
-            let state = AppState::open(&data_dir, &app.config().identifier)?;
+            // 打不开数据时登记说明页要用的情况，跳过后面所有后台任务，只照常开窗。说明里的家目录已换成 ~
+            let home = app.path().home_dir().ok();
+            let version = app.package_info().version.to_string();
+            let fail = |app: &mut tauri::App, failure: StartupFailure| {
+                eprintln!("启动失败（{}）：{}", failure.code, failure.detail);
+                app.manage(failure);
+            };
+            let app_data_dir = match app.path().app_data_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    fail(app, StartupFailure::without_data_dir(&error.to_string(), home.as_deref(), &version));
+                    return Ok(());
+                }
+            };
+            // 开发构建的数据单独存放，不和正式安装的数据混在一起。
+            // 开发构建另外认 FREEMAIL_DEV_DATA_DIR：指向临时目录，方便在那里造出各种打不开的情况点验说明页
+            let data_dir = if cfg!(debug_assertions) {
+                std::env::var_os("FREEMAIL_DEV_DATA_DIR")
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| app_data_dir.join("dev"))
+            } else {
+                app_data_dir
+            };
+            let state = match AppState::open(&data_dir, &app.config().identifier) {
+                Ok(state) => state,
+                Err(error) => {
+                    let key_file = state::uses_key_file(&data_dir);
+                    fail(app, StartupFailure::from_error(&error, &data_dir, key_file, home.as_deref(), &version));
+                    return Ok(());
+                }
+            };
             app.manage(state.clone());
 
-            // 上次导入后还没来得及探测的账号，启动时接着探测
-            let unprobed: Vec<i64> = state
-                .core
-                .list_accounts()?
-                .into_iter()
-                .filter(|account| account.state == AccountState::New)
-                .map(|account| account.id)
-                .collect();
-            if !unprobed.is_empty() {
-                start_probe_job(app.handle().clone(), state.clone(), unprobed);
+            // 上次导入后还没来得及探测的账号，启动时接着探测。读不出账号列表时只跳过这一步
+            match state.core.list_accounts() {
+                Ok(accounts) => {
+                    let unprobed: Vec<i64> = accounts
+                        .into_iter()
+                        .filter(|account| account.state == AccountState::New)
+                        .map(|account| account.id)
+                        .collect();
+                    if !unprobed.is_empty() {
+                        start_probe_job(app.handle().clone(), state.clone(), unprobed);
+                    }
+                }
+                Err(error) => eprintln!("读取账号列表失败，跳过补测：{error}"),
             }
             // 升级前收下来的旧邮件还没识别过验证码，在后台补上
             receive::backfill_verifications(app.handle().clone(), state.clone());
@@ -76,10 +110,14 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             // 设置里开了「留在托盘」时，关主窗口只是把它藏起来，程序接着在后台收取。
-            // 恢复完备份、等着重启时不藏：留在托盘里的程序数据库只读、后台全停，没有意义
+            // 恢复完备份、等着重启时不藏：留在托盘里的程序数据库只读、后台全停，没有意义。
+            // 启动失败时没有登记状态，按「没恢复备份」处理；那时托盘也没放，照常关窗退出
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
-                && !window.app_handle().state::<std::sync::Arc<AppState>>().backup.restored()
+                && !window
+                    .app_handle()
+                    .try_state::<std::sync::Arc<AppState>>()
+                    .is_some_and(|state| state.backup.restored())
                 && auto_receive::keeps_in_tray(window.app_handle())
             {
                 api.prevent_close();
@@ -87,6 +125,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            startup::startup_failure,
+            startup::startup_restart,
+            startup::startup_reveal_data_dir,
+            startup::startup_quit,
             backup::backup_estimate,
             backup::backup_create,
             backup::backup_cancel,

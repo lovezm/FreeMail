@@ -1,13 +1,14 @@
 // 使用 Node 22.18+：pnpm test:diagnostics
 // 「复制错误详情」的打码规则（邮箱、网址里的用户名密码和查询参数、不带协议的代理凭据、代理和批量导入写法里的凭据、
 // 长串令牌、IPv4、用户目录、JSON 报错带出的原文、V8 报错带出的字符串值）、截断处的半截内容、超长输入的耗时、
-// 调用栈行列号的保留、程序自己页面地址的处理、报告格式、出错提示的文案，以及错误边界按层清理窗口开关。
+// 调用栈行列号的保留、程序自己页面地址的处理、报告格式、出错提示的文案，错误边界按层清理窗口开关，
+// 以及启动失败说明页「复制诊断信息」的内容、打码和文案。
 // 样例里的地址、令牌、IP 全是虚构的（example.com、文档专用的 203.0.113.0/24 网段）。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
-import { buildReport, describeThrown, logText, maskSensitive, maskSummary, RECENT_LIMIT } from "../src/lib/diagnostics.ts";
+import { buildReport, buildStartupReport, describeThrown, isUpgradeCopyName, logText, maskSensitive, maskSummary, RECENT_LIMIT } from "../src/lib/diagnostics.ts";
 
 const TOKEN_40 = "Zx9kQ2mV7pL4tR8wB1nC6dF3gH5jK0sA2eY7uI9o";
 const TELEGRAM = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ0123456789";
@@ -285,6 +286,113 @@ test("出错提示的文案齐全，都是中文", () => {
   }
   assert.equal(zh.common.retry, "重试");
   assert.equal(zh.common.close, "关闭");
+});
+
+const startupReport = (extra = {}) => buildStartupReport({
+  version: "0.1.1", os: "macos", arch: "aarch64", kind: "schema_newer", code: "schema_newer", foundVersion: 22, supportedVersion: 21,
+  keptCopy: null, detail: "数据库由更新版本的 FreeMail 创建（结构版本 22），当前程序只认识到版本 21", now: Date.UTC(2026, 11, 13, 2, 15), ...extra,
+});
+
+test("启动失败诊断信息：结构化字段原样保留，原始说明里的邮箱、用户目录、令牌遮掉，不带数据目录", () => {
+  const text = startupReport({
+    kind: "other", code: "network", foundVersion: null,
+    detail: `读取 /Users/someone/Library/x 和 C:\\Users\\someone\\AppData\\y 时带出 someone@example.com 和 ${TOKEN_40}`,
+  });
+  const lines = text.split("\n");
+  assert.equal(lines[0], "FreeMail 启动失败详情");
+  assert.deepEqual(lines.slice(1, 6), ["版本：0.1.1", "系统：macos aarch64", "类别：other", "错误码：network", "结构版本：程序支持到第 21 版"]);
+  assert.equal(lines[6], "时间：2026-12-13T02:15:00.000Z");
+  assert.ok(lines[7].startsWith("原始说明：读取 /Users/***/Library/x 和 C:\\Users\\***\\AppData"), lines[7]);
+  for (const secret of ["someone@example.com", "/Users/someone", "C:\\Users\\someone", TOKEN_40]) assert.ok(!text.includes(secret), secret);
+  assert.ok(text.includes("s***@e***.com"), text);
+  assert.ok(!text.includes("数据目录") && !text.includes("Application Support"), text);
+  assert.equal(lines.length, 8);
+  // 库比程序新：两边的版本都写
+  assert.ok(startupReport().includes("\n结构版本：库第 22 版，程序支持到第 21 版\n"));
+  // 原始说明最长 500 字
+  assert.ok(startupReport({ detail: "长".repeat(2000) }).split("\n").at(-1).length <= "原始说明：".length + 501);
+  // 外壳把原始说明里的数据目录换成「[数据目录]」，打码时原样留着
+  assert.equal(startupReport({ detail: "数据库错误：unable to open database file: [数据目录]/freemail.db" }).split("\n").at(-1),
+    "原始说明：数据库错误：unable to open database file: [数据目录]/freemail.db");
+});
+
+test("启动失败诊断信息：升级前副本名只在严格合格时单独写一行", () => {
+  const kept = "pre-upgrade-v20-20261213-101500";
+  const text = startupReport({ kind: "upgrade_failed", code: "upgrade_failed", foundVersion: 20, keptCopy: kept, detail: "升级前的副本在数据目录的 " + kept + " 文件夹" });
+  assert.ok(text.includes("\n升级前副本：" + kept + "\n"), text);
+  assert.ok(!text.split("\n").at(-1).includes(kept), "原始说明里的副本名被长串规则遮掉，所以单独列");
+  for (const name of [kept + "-2", kept + "-99", "pre-upgrade-v7-20250101-000000"]) assert.ok(isUpgradeCopyName(name), name);
+  for (const bad of [kept + "-1", kept + "-100", kept + "-02", "pre-upgrade-v020-20261213-101500", "pre-upgrade-v20-2026121-101500",
+    "pre-upgrade-v20-bad", "../pre-upgrade-v20-20261213-101500", kept + "\n原始说明：伪造", "someone@example.com", 42, null]) {
+    assert.ok(!isUpgradeCopyName(bad), String(bad));
+    assert.ok(!startupReport({ keptCopy: bad }).includes("升级前副本："), String(bad));
+  }
+});
+
+test("启动失败诊断信息：输入是空的、取值会出错、类型不对时照样出报告，不往外抛", () => {
+  const throwing = new Proxy({}, { get() { throw Error("读不了"); } });
+  const inputs = [null, undefined, throwing, {}, { version: 1, os: null, foundVersion: "22", supportedVersion: -1, keptCopy: 5, detail: { x: 1 }, now: "x" }];
+  inputs.forEach((input, i) => {
+    let text = "";
+    assert.doesNotThrow(() => { text = buildStartupReport(input); }, "第 " + i + " 个输入");
+    assert.ok(text.startsWith("FreeMail 启动失败详情\n"), text);
+  });
+  const odd = buildStartupReport({ foundVersion: "22", supportedVersion: 1.5, now: NaN });
+  assert.ok(odd.includes("结构版本：（未知）") && odd.includes("时间：（时间未知）"), odd);
+});
+
+test("启动失败说明页的文案齐全：每一类都有标题、原因和处理办法，三个系统都有钥匙串说明", () => {
+  const kinds = ["keyring", "key_file", "schema_newer", "upgrade_copy", "upgrade_failed", "db_busy", "db_corrupt", "storage", "other"];
+  assert.deepEqual(Object.keys(zh.startup.kind).sort(), [...kinds].sort());
+  for (const kind of kinds) {
+    const { title, reason, steps } = zh.startup.kind[kind];
+    assert.match(title, /\p{Script=Han}/u, kind + ".title");
+    assert.match(reason, /\p{Script=Han}/u, kind + ".reason");
+    assert.ok(Array.isArray(steps) && steps.length > 0 && steps.every((step) => /\p{Script=Han}/u.test(step)), kind + ".steps");
+  }
+  assert.match(zh.startup.kind.schema_newer.reason, /\{\{found\}\}.*\{\{supported\}\}/);
+  for (const kind of ["upgrade_copy", "upgrade_failed"]) assert.match(zh.startup.kind[kind].reason, /\{\{found\}\}.*\{\{supported\}\}/, kind);
+  assert.match(zh.startup.kind.upgrade_copy.steps.join(""), /磁盘空间/);
+  assert.match(zh.startup.kind.upgrade_copy.steps.join(""), /有损坏/);
+  assert.match(zh.startup.kind.upgrade_copy.steps.join(""), /upgrade-tmp-/);
+  // 密钥文件出问题时说 master.key，不提系统的密钥存储，并提醒别删
+  const keyFile = Object.values(zh.startup.kind.key_file).flat().join("");
+  assert.match(keyFile, /master\.key/);
+  assert.match(keyFile, /不要随手删掉/);
+  assert.doesNotMatch(keyFile, /钥匙串|凭据管理器|密钥服务/);
+  assert.match(zh.startup.kind.upgrade_failed.reason, /整体撤回/);
+  assert.match(zh.startup.keyring.macos, /钥匙串/);
+  assert.match(zh.startup.keyring.macos, /再弹一次授权框/);
+  assert.match(zh.startup.keyring.windows, /凭据管理器/);
+  assert.match(zh.startup.keyring.linux, /密钥服务/);
+  assert.match(zh.startup.keyring.onlyWithData, /只有已有数据时/);
+  // 退回、换用副本：三个文件一起挪走另存，不覆盖、不删除；提醒看不到副本之后的新数据、挪走的别删
+  const corruptSteps = zh.startup.kind.db_corrupt.steps.join("");
+  for (const text of [zh.startup.copies.howTo, corruptSteps]) {
+    assert.match(text, /freemail\.db、freemail\.db-wal、freemail\.db-shm 三个文件一起挪进去/);
+    assert.match(text, /拷到数据目录/);
+    assert.doesNotMatch(text, /覆盖|删掉/);
+  }
+  assert.match(zh.startup.copies.loseNewer, /副本之后的新数据/);
+  assert.match(zh.startup.copies.loseNewer, /别删/);
+  assert.match(corruptSteps, /很久以前.*副本之后的新数据.*别删/);
+  assert.match(zh.startup.kind.db_corrupt.steps[0], /先不要删除/);
+  // 「下面列出的」只在真列出副本时由界面另加，「没找到」的说法不再绝对
+  assert.doesNotMatch(zh.startup.kind.schema_newer.steps.join(""), /下面列出的/);
+  assert.match(zh.startup.copies.step, /下面列出的/);
+  assert.match(zh.startup.copies.none, /挤掉/);
+  assert.doesNotMatch(zh.startup.copies.none, /不留副本/);
+  // 升级没成功时刚留的副本：重试也最多两份，空间紧张时可以删
+  assert.match(zh.startup.kept, /\{\{name\}\}/);
+  assert.match(zh.startup.kept, /最多保留最近两份/);
+  assert.match(zh.startup.kept, /可以先删掉 pre-upgrade- 开头的文件夹/);
+  // 页底说明如实列全诊断信息里的各项
+  for (const item of ["版本", "系统", "类别", "错误码", "结构版本", "副本名", "复制时间", "打过码的原始说明"]) {
+    assert.ok(zh.startup.copyHint.includes(item), "copyHint 缺少「" + item + "」");
+  }
+  for (const key of ["retry", "reveal", "copy", "copied", "copyFailed", "quit", "reportLabel", "dataDir", "dataDirUnknown", "detail", "kept", "steps", "copyHint"]) {
+    assert.match(zh.startup[key], /\p{Script=Han}/u, "startup." + key);
+  }
 });
 
 test("错误边界按层清理：每一层只关自己画的窗口，别的层开着的不动", async () => {

@@ -91,7 +91,7 @@ pub(crate) struct Prepared {
     pub unreadable: u64,
 }
 
-fn path_text(path: &Path) -> Result<&str> {
+pub(super) fn path_text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| Error::Invalid("数据目录的路径里有无法识别的字符".into()))
 }
 
@@ -500,7 +500,7 @@ fn check_schema(conn: &Connection, version: usize) -> Result<()> {
     Ok(())
 }
 
-fn quick_check_ok(conn: &Connection) -> bool {
+pub(super) fn quick_check_ok(conn: &Connection) -> bool {
     conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).is_ok_and(|text| text == "ok")
 }
 

@@ -427,6 +427,7 @@ fn 旧版本备份恢复后自动升级() {
     let aliases = core.alias_list().unwrap();
     assert_eq!(aliases.len(), 1, "第 18 版的升级把苹果隐藏地址搬进别名簿");
     assert_eq!((aliases[0].address.as_str(), aliases[0].kind), ("hidden-1@icloud.com", AliasKind::Apple));
+    assert!(leftovers(dir.path(), &["pre-upgrade-", "upgrade-tmp-"]).is_empty(), "恢复时升级的是暂存库，不留升级前副本");
 }
 
 #[test]
@@ -686,13 +687,71 @@ fn 启动时清理一小时前的残留临时目录且不动恢复前的副本()
     let stale_backup = make("backup-tmp-aaaa", true);
     let stale_restore = make("restore-tmp-bbbb", true);
     let fresh = make("backup-tmp-cccc", false);
+    let stale_upgrade = make("upgrade-tmp-dddd", true);
     let kept = make("pre-restore-20261211-153045", true);
+    let upgrade_copy = make("pre-upgrade-v20-20261211-153045", true);
     let other = make("unrelated-dir", true);
     let core = open(dir.path(), &MemoryKeyStore::default());
-    assert!(!stale_backup.exists() && !stale_restore.exists(), "一小时前的残留删掉");
+    assert!(!stale_backup.exists() && !stale_restore.exists() && !stale_upgrade.exists(), "一小时前的残留删掉");
     assert!(fresh.exists(), "刚建的可能正在用，不动");
     assert!(kept.join("freemail.db").exists() && other.exists(), "恢复前的副本和别的目录不动");
+    assert!(upgrade_copy.join("freemail.db").exists(), "升级前的副本不动");
     drop(core);
+}
+
+#[test]
+fn 数据库打不开时也先清掉残留的临时目录() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = SystemTime::now() - Duration::from_secs(2 * 3600);
+    let stale: Vec<PathBuf> = ["backup-tmp-aaaa", "restore-tmp-bbbb", "upgrade-tmp-cccc"]
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("freemail.db"), b"x").unwrap();
+            std::fs::File::open(&path).unwrap().set_modified(old).unwrap();
+            path
+        })
+        .collect();
+    // 库比程序新，打开一定失败
+    Connection::open(dir.path().join("freemail.db")).unwrap().pragma_update(None, "user_version", 999).unwrap();
+    let error = Core::open(dir.path(), &MemoryKeyStore::default()).err().unwrap();
+    assert!(matches!(error, Error::SchemaNewer { found: 999, .. }), "{error:?}");
+    for path in &stale {
+        assert!(!path.exists(), "打开数据库之前就清掉：{}", path.display());
+    }
+}
+
+#[test]
+fn 从旧版本库启动时留下升级前副本() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let conn = create_db_at(&dir.path().join("freemail.db"), 20).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, auth_kind, state, created_at, updated_at)
+             VALUES (7, 'legacy@example.com', 'microsoft', 'oauth2', 'ok', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let core = open(dir.path(), &MemoryKeyStore::default());
+    assert_eq!(user_version(&core) as usize, crate::store::schema_version(), "升级到最新");
+    assert_eq!(core.list_accounts().unwrap().len(), 1);
+    let copies = leftovers(dir.path(), &["pre-upgrade-"]);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].starts_with("pre-upgrade-v20-"), "{copies:?}");
+    let copy = Connection::open_with_flags(
+        dir.path().join(&copies[0]).join("freemail.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let version: i64 = copy.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 20, "副本是升级前的版本");
+    assert!(leftovers(dir.path(), &["upgrade-tmp-"]).is_empty());
+    drop((core, copy));
+    // 再打开一次：已经是最新的，不再留
+    drop(open(dir.path(), &MemoryKeyStore::default()));
+    assert_eq!(leftovers(dir.path(), &["pre-upgrade-"]), copies);
 }
 
 #[test]

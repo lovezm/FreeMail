@@ -127,6 +127,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 数据目录里的本地密钥文件。
+const KEY_FILE: &str = "master.key";
+
+/// 主密钥直接用数据目录里的 master.key、不去系统的密钥存储：开发构建，或者这个文件已经在了。
+/// 启动失败的说明页用同一个判断区分是钥匙串的问题还是密钥文件的问题。
+pub(crate) fn uses_key_file(data_dir: &Path) -> bool {
+    cfg!(debug_assertions) || data_dir.join(KEY_FILE).exists()
+}
+
 /// 决定主密钥放在哪里，然后打开核心库。
 ///
 /// - 开发构建一律用本地密钥文件：未签名的程序每次重新编译后访问钥匙串都会弹授权框。
@@ -134,9 +143,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// - 全新安装而系统又没有可用的密钥服务时（常见于精简的 Linux 环境），退回到本地密钥文件；
 ///   之后只要这个文件存在就一直用它，不会在两种方式之间来回切换。
 fn open_core(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<Core> {
-    let key_file = data_dir.join("master.key");
+    let key_file = data_dir.join(KEY_FILE);
     let file_store = FileKeyStore::new(&key_file);
-    if cfg!(debug_assertions) || key_file.exists() {
+    if uses_key_file(data_dir) {
         return Core::open(data_dir, &file_store);
     }
 

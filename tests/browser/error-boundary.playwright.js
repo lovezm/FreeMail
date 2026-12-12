@@ -1,7 +1,7 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
 // 覆盖界面局部出错不白屏（错误边界）：
 // 全局错误（页面错误、未处理的 Promise 拒绝）只记在内存里、记录前打码、不弹提示条；
-// 阅读窗格出错时只有这一栏换成出错提示（可拖动的顶部条带、摘要、重试、复制错误详情、重新载入窗口、后台收取不受影响），
+// 阅读窗格出错时只有这一栏换成出错提示（可拖动的顶部条带、能滚动的容器本身不设拖动区域、摘要、重试、复制错误详情、重新载入窗口、后台收取不受影响），
 // 侧栏和列表照常能用（搜索账号、按 J 移动并打开下一封，换了信出错提示随之消失，点回坏的那封又出错），焦点不被抢走；复制出来的详情有错误、调用栈行列号、组件栈、版本、平台、
 // 打过码的全局错误，没有邮箱地址、主题、正文、密钥和程序页面的地址，也不重复列这次自己的错；剪贴板写不进时给全选好的只读文本框；
 // 重试以后邮件还是坏的，焦点落在新提示的「重试」上；换一封邮件自动恢复；换范围时提示不会卡住，回到原范围又出错；换文件夹清掉选中；
@@ -101,6 +101,8 @@ async (p) => {
   const heading = () => p.locator("article h2").innerText().catch(() => "");
   const crashCount = () => p.locator("[data-crash]").count();
   const labels = (scope) => scope.locator("button").evaluateAll(els => els.map(el => el.textContent.trim()));
+  // 出错提示里能滚动、又设了拖动区域的元素个数：Windows、Linux 上点这种元素的滚动条会变成拖窗口
+  const scrollDrag = (scope) => scope.locator("[data-tauri-drag-region]").evaluateAll(els => els.filter(el => ["auto", "scroll"].includes(getComputedStyle(el).overflowY)).length);
   const pointerEvents = () => p.evaluate(() => document.body.style.pointerEvents);
   // 开着几个对话框。用 CSS 选择器数：又开一个模态窗口时 Radix 给别的加 aria-hidden，按角色数会漏掉
   const dialogCount = () => p.locator('[role="dialog"]').count();
@@ -169,6 +171,7 @@ async (p) => {
   const summary = await reader.locator("[data-crash-summary]").innerText();
   assert(summary.includes("matchAll"), "摘要应写明原因：" + summary);
   assert(await reader.locator("header[data-tauri-drag-region]").count() === 1, "出错提示顶部应留可拖动窗口的条带");
+  assert(await scrollDrag(reader) === 0, "能滚动的容器本身不能设拖动区域（点滚动条会变成拖窗口）");
   assert(JSON.stringify(await labels(reader)) === JSON.stringify(["重试", "复制错误详情", "重新载入窗口"]), "按钮：" + JSON.stringify(await labels(reader)));
   assert(await reader.getByText("后台收取不受影响", { exact: false }).count() === 1, "应说明后台收取不受影响");
   assert(await p.locator("[data-account-id]").count() > 0, "侧栏应还在");
@@ -418,6 +421,7 @@ async (p) => {
   assert(await root.getByRole("alert").innerText() === "界面出错了", "全窗口标题");
   assert(JSON.stringify(await labels(root)) === JSON.stringify(["复制错误详情", "重新载入窗口"]), "全窗口按钮：" + JSON.stringify(await labels(root)));
   assert(await root.locator("header[data-tauri-drag-region]").count() === 1, "全窗口出错提示顶部应留可拖动窗口的条带");
+  assert(await scrollDrag(root) === 0, "全窗口出错提示里能滚动的容器本身不能设拖动区域");
   const rootBefore = await copiedCount();
   await root.getByRole("button", { name: "复制错误详情" }).click();
   await until(async () => await copiedCount() === rootBefore + 1, "最外层复制了一份");

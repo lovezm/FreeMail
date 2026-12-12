@@ -57,6 +57,7 @@ import type {
   ReceiveSettings,
   ReceiveStatus,
   SeenOutcome,
+  StartupFailure,
   ReadAllOutcome,
   RestoreResult,
   ServerDto,
@@ -102,6 +103,16 @@ export interface Api {
   appVersion(): Promise<string>;
   checkAppUpdate(): Promise<UpdateCheckResult>;
   openAppReleases(): Promise<void>;
+
+  // ---------- 启动失败 ----------
+  /** 启动时数据目录、数据库或钥匙串打不开的情况；正常启动时为 null。界面挂载前先问一次 */
+  startupFailure(): Promise<StartupFailure | null>;
+  /** 重新启动程序再试一次。下面三个只在启动失败时可用，正常运行时报错 */
+  startupRestart(): Promise<void>;
+  /** 在访达（资源管理器）里显示数据目录 */
+  startupRevealDataDir(): Promise<void>;
+  /** 退出程序 */
+  startupQuit(): Promise<void>;
 
   // ---------- 整库备份与恢复 ----------
   /** 估算备份大小和上次备份的时间 */

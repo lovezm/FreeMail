@@ -1,7 +1,9 @@
 //! 整库加密备份与恢复：把文件格式（`crate::backup`）和数据库这一侧（`store/backup.rs`）串起来。
 //!
 //! 工作目录都建在数据目录里，和数据库同等保护；出错、取消时随临时目录一起删掉，
-//! 上次崩溃留下的在下次启动时清理。输出文件先写同目录的临时文件再改名，不会留下半个文件。
+//! 上次崩溃留下的（连同升级前拷副本用的 `upgrade-tmp-*`）在下次启动时清理。
+//! 恢复前另存的 `pre-restore-*` 和升级前留的 `pre-upgrade-*` 一律不碰。
+//! 输出文件先写同目录的临时文件再改名，不会留下半个文件。
 
 use std::cell::Cell;
 use std::fs::File;
@@ -19,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::local_api::LocalApiSettings;
 use crate::model::now_ms;
 use crate::store::backup::LAST_BACKUP_SETTING;
+use crate::store::upgrade::{UPGRADE_WORK_PREFIX, claim_stamped_dir, stamp};
 
 const BACKUP_WORK_PREFIX: &str = "backup-tmp-";
 const RESTORE_WORK_PREFIX: &str = "restore-tmp-";
@@ -88,19 +91,13 @@ pub(super) fn pre_restore_dir<Tz: chrono::TimeZone>(data_dir: &Path, now: chrono
 where
     Tz::Offset: std::fmt::Display,
 {
-    let base = format!("{PRE_RESTORE_PREFIX}{}", now.format("%Y%m%d-%H%M%S"));
-    for n in 1..=99 {
-        let dir = data_dir.join(if n == 1 { base.clone() } else { format!("{base}-{n}") });
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(Error::Invalid("无法建立恢复前另存数据的目录".into()))
+    let base = format!("{PRE_RESTORE_PREFIX}{}", stamp(&now.naive_local()));
+    claim_stamped_dir(data_dir, &base, |dir| std::fs::create_dir(dir))?
+        .ok_or_else(|| Error::Invalid("无法建立恢复前另存数据的目录".into()))
 }
 
-/// 启动时调用：删掉上次崩溃留下的备份、恢复工作目录。`pre-restore-*` 一律不碰。出错只忽略。
+/// 启动时调用：删掉上次崩溃留下的备份、恢复、升级前拷副本的工作目录。
+/// `pre-restore-*`、`pre-upgrade-*` 一律不碰。出错只忽略。
 pub(crate) fn sweep_stale_work_dirs(data_dir: &Path) {
     sweep_older_than(data_dir, STALE_AFTER);
 }
@@ -111,7 +108,7 @@ fn sweep_older_than(data_dir: &Path, age: Duration) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with(BACKUP_WORK_PREFIX) || name.starts_with(RESTORE_WORK_PREFIX)) {
+        if ![BACKUP_WORK_PREFIX, RESTORE_WORK_PREFIX, UPGRADE_WORK_PREFIX].iter().any(|prefix| name.starts_with(prefix)) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };

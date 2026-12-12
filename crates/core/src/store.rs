@@ -7,15 +7,17 @@ pub(crate) mod backup;
 mod claim;
 pub(crate) mod forward;
 mod proxy;
+pub(crate) mod upgrade;
 
 pub(crate) use attachment::AttachmentState;
 pub use claim::{Claim, Claimed};
+pub use upgrade::{UpgradeCopyInfo, rollback_copies};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
 use crate::model::{
@@ -49,6 +51,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Schema(include_str!("../migrations/0021_account_used.sql")),
 ];
 
+#[derive(Clone, Copy)]
 enum Migration {
     Schema(&'static str),
     SchemaAndProviders(&'static str),
@@ -111,15 +114,9 @@ pub(crate) enum ReceiveResult<'a> {
 }
 
 impl Store {
-    /// 打开（必要时创建）数据库文件，并升级到最新结构。
+    /// 打开（必要时创建）数据库文件，并升级到最新结构。升级前不留副本，正式启动用 `open_for_app`。
     pub fn open(path: &Path, cipher: Cipher) -> Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        Self::init(conn, cipher)
+        Self::init(open_file(path)?, cipher)
     }
 
     /// 内存数据库，供测试使用。
@@ -128,8 +125,7 @@ impl Store {
     }
 
     fn init(mut conn: Connection, cipher: Cipher) -> Result<Self> {
-        conn.pragma_update(None, "foreign_keys", true)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        prepare(&conn)?;
         migrate(&mut conn, MIGRATIONS)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1117,29 +1113,59 @@ fn sealed_setting_context(key: &str) -> Vec<u8> {
     format!("freemail:setting:{key}:1").into_bytes()
 }
 
+/// 打开（必要时创建）数据库文件：建好所在目录，用 WAL 日志。
+fn open_file(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(conn)
+}
+
+/// 每条主连接打开后先做的设置：外键检查、遇到锁时等一会儿。
+fn prepare(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(())
+}
+
+/// 库里记的结构版本（`user_version`）。负数说明不是本程序写的，当成比哪个版本都新。
+fn stored_version(conn: &Connection) -> Result<usize> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(usize::try_from(version).unwrap_or(usize::MAX))
+}
+
 /// 把数据库升级到最新结构。`user_version` 记录已经执行到第几个脚本。
+/// 这一次要执行的脚本放在同一个事务里：任何一个出错都整体撤回，库停在原来的版本，
+/// 不会停在半路的中间版本。先拿写锁再读一次版本，两个进程同时打开时不会把脚本执行两遍。
 fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<()> {
-    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let current = usize::try_from(current).unwrap_or(usize::MAX);
+    let newer = |found: usize| Error::SchemaNewer { found, supported: migrations.len() };
+    let current = stored_version(conn)?;
     if current > migrations.len() {
-        return Err(Error::Invalid(format!(
-            "数据库由更新版本的 FreeMail 创建（结构版本 {current}），当前程序只认识到版本 {}",
-            migrations.len()
-        )));
+        return Err(newer(current));
+    }
+    // 已经是最新的不拿写锁
+    if current == migrations.len() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = stored_version(&tx)?;
+    if current > migrations.len() {
+        return Err(newer(current));
     }
     for (index, script) in migrations.iter().enumerate().skip(current) {
-        let version = index + 1;
-        let tx = conn.transaction()?;
         match script {
             Migration::Schema(sql) => tx.execute_batch(sql)?,
             Migration::SchemaAndProviders(sql) => {
                 tx.execute_batch(sql)?;
-                insert_default_providers(&tx, version)?;
+                insert_default_providers(&tx, index + 1)?;
             }
         }
-        tx.pragma_update(None, "user_version", version as i64)?;
-        tx.commit()?;
     }
+    tx.pragma_update(None, "user_version", migrations.len() as i64)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -2333,7 +2359,117 @@ pub(crate) mod tests {
     fn 拒绝打开更新版本创建的数据库() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "user_version", 99).unwrap();
-        assert!(matches!(migrate(&mut conn, MIGRATIONS), Err(Error::Invalid(_))));
+        let error = migrate(&mut conn, MIGRATIONS).unwrap_err();
+        assert!(
+            matches!(error, Error::SchemaNewer { found: 99, supported } if supported == MIGRATIONS.len()),
+            "{error:?}"
+        );
+        // 说明文字和以前报 Invalid 时一样
+        assert_eq!(
+            error.to_string(),
+            format!("数据库由更新版本的 FreeMail 创建（结构版本 99），当前程序只认识到版本 {}", MIGRATIONS.len())
+        );
+    }
+
+    fn test_cipher() -> Cipher {
+        Cipher::load_or_create(&MemoryKeyStore::default()).unwrap()
+    }
+
+    fn file_version(path: &Path) -> i64 {
+        Connection::open(path).unwrap().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn 库比程序新时打开报更新版本() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("freemail.db");
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
+        let error = Store::open(&path, test_cipher()).err().unwrap();
+        assert!(matches!(error, Error::SchemaNewer { found: 99, .. }), "{error:?}");
+        assert_eq!(error.startup_kind(), "schema_newer");
+        assert_eq!(file_version(&path), 99, "库没有被改动");
+    }
+
+    #[test]
+    fn 打开不是数据库的文件归为损坏() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("freemail.db");
+        std::fs::write(&path, b"this is not a sqlite database, just some bytes to fill the header page").unwrap();
+        let error = Store::open(&path, test_cipher()).err().unwrap();
+        assert_eq!(error.startup_kind(), "db_corrupt", "{error:?}");
+    }
+
+    /// 读 accounts 表有哪些列。
+    fn account_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM pragma_table_info('accounts')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn 一次启动的脚本任一出错整体撤回() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("freemail.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..19]).unwrap();
+        let mut broken = MIGRATIONS[..21].to_vec();
+        broken.push(Migration::Schema("INSERT INTO no_such_table VALUES (1)"));
+        assert!(migrate(&mut conn, &broken).is_err());
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 19, "版本停在原来的第 19 版，不停在中间版本");
+        let columns = account_columns(&conn);
+        assert!(!columns.iter().any(|c| c == "used_at"), "0021 加的列跟着撤回：{columns:?}");
+        assert!(!columns.iter().any(|c| c == "last_receive_at"), "0020 加的列也撤回：{columns:?}");
+        drop(conn);
+        assert_eq!(file_version(&path), 19);
+    }
+
+    /// 两条连接同时打开第 20 版的库：连接 B 先拿到写锁，把库改成 `finish` 写的样子后提交；
+    /// 连接 A 在 B 拿着锁时开始升级，第一次读到的是 20，要等 B 提交后才拿到写锁。返回 A 的升级结果和 A 本身。
+    fn migrate_while_other_holds_lock(finish: fn(&rusqlite::Transaction<'_>)) -> (Result<()>, Connection, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("freemail.db");
+        let mut other = backup::create_db_at(&path, 20).unwrap();
+        other.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        prepare(&conn).unwrap();
+        let (locked, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let tx = other.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            finish(&tx);
+            tx.commit().unwrap();
+        });
+        wait.recv().unwrap();
+        let result = migrate(&mut conn, MIGRATIONS);
+        holder.join().unwrap();
+        (result, conn, dir)
+    }
+
+    #[test]
+    fn 拿到写锁后再读版本且别人先升完时不再执行脚本() {
+        let (result, conn, _dir) = migrate_while_other_holds_lock(|tx| {
+            let Migration::Schema(sql) = MIGRATIONS[20] else { panic!("第 21 个脚本只改结构") };
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", 21).unwrap();
+        });
+        result.expect("别人已经升到第 21 版，不再执行第 21 个脚本");
+        assert_eq!(account_columns(&conn).iter().filter(|c| *c == "used_at").count(), 1);
+        assert_eq!(stored_version(&conn).unwrap(), 21);
+    }
+
+    #[test]
+    fn 拿到写锁后再读版本且别人先升到更新版本时报库比程序新() {
+        let (result, conn, _dir) = migrate_while_other_holds_lock(|tx| tx.pragma_update(None, "user_version", 99).unwrap());
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::SchemaNewer { found: 99, .. }), "{error:?}");
+        assert_eq!(stored_version(&conn).unwrap(), 99, "没有把版本改回去");
+        assert!(!account_columns(&conn).iter().any(|c| c == "used_at"), "没有执行第 21 个脚本");
     }
 
     #[test]

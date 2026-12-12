@@ -1,6 +1,6 @@
 // 「复制错误详情」用的打码和报告拼接。纯函数，不 import 任何运行时模块，也不碰 navigator、location、
 // 版本常量和文案，Node 测试直接引用（tests/diagnostics.test.mjs）；版本、平台和程序页面的地址由调用方传进来。
-// 以后启动失败的说明页也用这里的打码规则和报告格式。
+// 启动失败的说明页也用这里的打码规则，它的「复制诊断信息」由 buildStartupReport 拼出来。
 //
 // 写法限制：
 // · 正则不用后行断言。老版本 WebKit 解析不了，整个模块加载失败，等于白屏。
@@ -33,6 +33,28 @@ export interface ReportInput {
   origin: string;
   /** 最近的全局错误，已在记录时打过码 */
   recent: readonly LoggedError[];
+  now: number;
+}
+
+/** 启动失败时「复制诊断信息」要用的内容，都来自后端的 StartupFailure */
+export interface StartupReportInput {
+  /** 程序版本 */
+  version: string;
+  /** 系统和芯片架构，例如 macos、aarch64 */
+  os: string;
+  arch: string;
+  /** 说明页的类别 */
+  kind: string;
+  /** 后端的错误码 */
+  code: string;
+  /** 库里的结构版本，不知道时为 null */
+  foundVersion: number | null;
+  /** 程序支持到的结构版本 */
+  supportedVersion: number;
+  /** 升级没成功时刚留下的副本目录名 */
+  keptCopy: string | null;
+  /** 原始说明，外壳已把家目录换成 ~，这里再兜底打一遍码 */
+  detail: string;
   now: number;
 }
 
@@ -268,6 +290,52 @@ function attempt<T>(run: () => T, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+// 升级前副本的目录名，和 crates/core/src/store/upgrade.rs 的 parse_copy_name 同样严格
+const UPGRADE_COPY_NAME = /^pre-upgrade-v[1-9]\d{0,8}-\d{8}-\d{6}(?:-(?:[2-9]|[1-9]\d))?$/;
+
+/** 是不是严格合格的升级前副本目录名。说明页和诊断信息只显示合格的名字 */
+export function isUpgradeCopyName(name: unknown): name is string {
+  return typeof name === "string" && UPGRADE_COPY_NAME.test(name);
+}
+
+/** 结构版本：只认有限的非负整数 */
+function versionText(value: unknown): string {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? String(value) : "";
+}
+
+/**
+ * 拼出启动失败说明页「复制诊断信息」的文字：版本、系统、类别、错误码、结构版本、升级前副本、时间和打过码的原始说明。
+ * 不写数据目录。副本名单独列一行、只在名字严格合格时写：原始说明里的副本名会被长串规则遮成 ***。
+ * 原始说明用 maskLine 截短打码，最长 500 字。输入是什么都照样出报告，绝不往外抛。
+ */
+export function buildStartupReport(input: StartupReportInput): string {
+  return attempt(() => {
+    const field = (read: () => unknown) => attempt(() => clip(String(read() ?? ""), LINE_LIMIT), "");
+    const found = attempt(() => versionText(input.foundVersion), "");
+    const supported = attempt(() => versionText(input.supportedVersion), "");
+    const schema = [found && "库第 " + found + " 版", supported && "程序支持到第 " + supported + " 版"].filter(Boolean).join("，");
+    const kept = attempt(() => {
+      const name = input.keptCopy;
+      return isUpgradeCopyName(name) ? name : "";
+    }, "");
+    const detail = attempt(() => {
+      const text = input.detail;
+      return maskLine(typeof text === "string" ? text : String(text ?? ""), "", SUMMARY_LIMIT);
+    }, UNREADABLE);
+    return [
+      "FreeMail 启动失败详情",
+      "版本：" + field(() => input.version),
+      "系统：" + [field(() => input.os), field(() => input.arch)].filter(Boolean).join(" "),
+      "类别：" + field(() => input.kind),
+      "错误码：" + field(() => input.code),
+      "结构版本：" + (schema || "（未知）"),
+      ...(kept ? ["升级前副本：" + kept] : []),
+      "时间：" + isoTime(attempt(() => input.now, NaN)),
+      "原始说明：" + detail,
+    ].join("\n");
+  }, "FreeMail 启动失败详情\n（没能生成详情）");
 }
 
 /** 记进错误记录的文字：摘要和前 5 行调用栈，打过码，最长 1000 字 */

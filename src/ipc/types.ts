@@ -866,3 +866,51 @@ export interface RestoreResult {
   /** 备份里本地 API 是开着的，恢复时关掉了 */
   localApiDisabled: boolean;
 }
+
+// ---------- 启动失败 ----------
+
+/**
+ * 启动失败的类别，说明页按它写原因和处理办法：
+ * keyring 钥匙串或密钥服务；key_file 主密钥放在数据目录的 master.key 里，这个文件读不出或内容不对；
+ * schema_newer 数据由更新版本的程序建的；upgrade_copy 升级前没能留下副本，没有升级；
+ * upgrade_failed 升级没成功、已整体撤回；db_busy 数据库被别的程序占着；db_corrupt 数据库损坏或不是数据库；
+ * storage 磁盘满、只读、没有权限、打不开；other 其他
+ */
+export type StartupKind =
+  | "keyring" | "key_file" | "schema_newer" | "upgrade_copy" | "upgrade_failed" | "db_busy" | "db_corrupt" | "storage" | "other";
+
+/** 数据目录里一份升级前留下的副本 */
+export interface UpgradeCopy {
+  /** 副本目录名，形如 pre-upgrade-v20-20261213-101500 */
+  name: string;
+  /** 副本里数据库的结构版本 */
+  version: number;
+  /** 创建时间（本机时间），形如 2026-12-13 10:15:00 */
+  createdAt: string;
+  /** 和当前程序的结构版本一样：退回后当前程序直接能打开 */
+  sameVersion: boolean;
+}
+
+/** 启动失败的情况。字段与 src-tauri/src/startup.rs 的 StartupFailure 一一对应 */
+export interface StartupFailure {
+  /** 后端给的类别；界面不认识的按 other 处理 */
+  kind: StartupKind | (string & {});
+  /** 后端的错误码；拿不到数据目录时为 data_dir */
+  code: string;
+  /** 原始说明，数据目录已换成「[数据目录]」，家目录已换成 ~ */
+  detail: string;
+  /** 数据目录，家目录已换成 ~；拿不到数据目录时为 null */
+  dataDir: string | null;
+  /** 库里的结构版本：库比程序新时是库的版本，升级没成功时是升级前的版本 */
+  foundVersion: number | null;
+  /** 当前程序支持到的结构版本 */
+  supportedVersion: number;
+  /** 升级没成功时刚留下的副本目录名 */
+  keptCopy: string | null;
+  /** 库比程序新时，数据目录里可以退回的升级前副本，从新到旧 */
+  copies: UpgradeCopy[];
+  appVersion: string;
+  /** 系统：macos、windows、linux 等 */
+  os: string;
+  arch: string;
+}

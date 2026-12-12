@@ -136,12 +136,14 @@ pub struct Core {
 }
 
 impl Core {
-    /// 打开数据目录下的数据库，准备好访问网络的各个部件。
+    /// 打开数据目录下的数据库，准备好访问网络的各个部件。需要升级数据库时先在数据目录留一份副本
+    /// （见 `store/upgrade.rs`），留不成就不升级。
     pub fn open(data_dir: &Path, key_store: &dyn KeyStore) -> Result<Self> {
-        let cipher = Cipher::load_or_create(key_store)?;
-        let store = Arc::new(Store::open(&data_dir.join("freemail.db"), cipher)?);
-        // 上次备份或恢复到一半时退出留下的工作目录
+        // 上次备份、恢复或拷升级前副本到一半时退出留下的工作目录。放在打开数据库之前：
+        // 它们可能正占着磁盘，让这次升级前的拷贝失败；放在后面的话打不开就永远轮不到清理。只读目录，不碰数据库
         backup::sweep_stale_work_dirs(data_dir);
+        let cipher = Cipher::load_or_create(key_store)?;
+        let store = Arc::new(Store::open_for_app(&data_dir.join("freemail.db"), cipher)?);
         let http: Arc<dyn HttpClient> = Arc::new(ReqwestClient::new()?);
         let tester = Arc::new(LiveTester::new(http.clone()));
         Ok(Self::with_parts(store, http, tester))

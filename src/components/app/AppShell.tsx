@@ -1,11 +1,11 @@
 import { useTranslation } from "react-i18next";
 import { AccountSidebar } from "@/features/accounts/AccountSidebar";
 import { MessageListPane } from "@/features/mail/MessageListPane";
-import { isTauri } from "@/ipc";
 import { ReadingPane } from "@/features/mail/ReadingPane";
 import { useVisibleMail } from "@/features/mail/useMailbox";
 import { LIST_WIDTH, SIDEBAR_WIDTH, useUi } from "@/stores/ui";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { PreviewBanner } from "./PreviewBanner";
 import { ResizeHandle } from "./ResizeHandle";
 
 /** 阅读窗格至少保留的宽度；拖动左边两栏时不会把它挤得比这更窄。 */
@@ -35,15 +35,7 @@ export function AppShell() {
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
-      {/* 在普通浏览器里运行时用的是模拟数据，必须让人一眼看出来，免得当成真实程序去操作 */}
-      {!isTauri && (
-        <div
-          role="status"
-          className="shrink-0 border-b border-amber-500/40 bg-amber-500/15 px-4 py-1.5 text-center text-xs font-medium text-amber-900 dark:text-amber-200"
-        >
-          {t("shell.previewBanner")}
-        </div>
-      )}
+      <PreviewBanner />
       <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* data-shortcut-area 标出焦点在哪一栏，快捷键据此决定生不生效 */}
       <aside

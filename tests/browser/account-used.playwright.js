@@ -8,6 +8,8 @@
 // 最近一次收取失败的跳过，取不到时提示里有各类的个数；只剩待检测的时候提示里有待检测的个数，「检测这些邮箱」能开始检测；
 // 写库失败时报错（写明是哪个邮箱）、不留标记，再按 N 取到的还是它；连取时先取的那个写库失败，后取那个的提示和撤销还在；
 // 剪贴板写不进时提示换成没复制上，带复制和撤销；
+// 按 N 取到的号刚被本地 API 的脚本领走：提示剪贴板里的地址不要用、没有撤销、库里仍是已用不撤回，点「取下一个」在点击当下复制下一个；
+// 连按两次、先取的那个被领走时，撞号提示点一次「取下一个」就收起，只多取一个；
 // 焦点在搜索框里按 N 是打字，开着快捷键说明时、按住重复时不触发；悬停提示里有已用的时刻；侧栏拖到最窄时页签和开关的字不挤。
 // 地址参数（脚本会自己带上刷新页面）：?count=42&fail=0
 // 启动 pnpm dev 后，在项目根目录运行：
@@ -487,6 +489,60 @@ async (p) => {
   await toastButton("撤销").click();
   await until(async () => (await accountOf(want.id)).usedAt === null, "复制失败的提示里也能撤销");
   await toastWith("恢复为未用", "副按钮撤销以后也有提示");
+
+  at("被脚本领走：提示剪贴板里的不要用，不撤回，点「取下一个」重新取");
+  await ui("showAllInboxes");
+  want = await expected(undefined);
+  await accountControl("stealTake", 1);
+  before = await copiedCount();
+  await pressN();
+  copy = await nextCopy(before, "按 N 当下复制了");
+  assert(copy.text === want.email && copy.during === "keydown", "复制的是挑到的号：" + JSON.stringify(copy));
+  text = await toastWith("刚被脚本领走了", "撞号的提示");
+  assert(text.includes(want.email) && text.includes("剪贴板里的这个地址不要用"), "提示写明是哪个、剪贴板里的不要用：" + text);
+  const lost = toast().filter({ hasText: "刚被脚本领走了" }).first();
+  assert(await lost.getByRole("button", { name: "撤销", exact: true }).count() === 0, "没有撤销");
+  assert(await lost.getByRole("button", { name: "取下一个", exact: true }).count() === 1, "给「取下一个」");
+  await p.waitForTimeout(400);
+  assert((await accountOf(want.id)).usedAt !== null, "库里仍是已用，没有被撤回成未用");
+  const nextUp = await expected(undefined);
+  assert(nextUp && nextUp.id !== want.id, "下一个能取的是别的号");
+  before = await copiedCount();
+  await lost.getByRole("button", { name: "取下一个", exact: true }).click();
+  copy = await nextCopy(before, "点「取下一个」当下复制");
+  assert(copy.text === nextUp.email && copy.during === "click", "点击当下复制下一个地址：" + JSON.stringify(copy));
+  await until(async () => (await accountOf(nextUp.id)).usedAt !== null, "下一个也标上了");
+  await toastWith("已取 " + nextUp.email, "提示换成已取下一个");
+  assert((await accountOf(want.id)).usedAt !== null, "被领走的那个仍是已用");
+  results.stolen = want.email;
+
+  at("连按两次、先取的被脚本领走：点一次「取下一个」撞号提示就收起，只多取一个");
+  // 先取的那次写库回来时主编号已归后一次，撞号提示落在先取那次自己的编号上，下一次取号的提示换不掉它
+  await ui("showAllInboxes");
+  await accountControl("slowUsed", 600);
+  await accountControl("stealTake", 1);
+  before = await copiedCount();
+  await toBody();
+  await p.keyboard.press("n");
+  await p.waitForTimeout(80);
+  await p.keyboard.press("n");
+  await until(async () => await copiedCount() >= before + 2, "连按两次都复制了");
+  const [stolenFirst, keptSecond] = (await copied()).slice(before, before + 2).map(c => c.text);
+  await toastWith("刚被脚本领走了", "先取的那个撞号");
+  await until(async () => (await byEmail(keptSecond)).usedAt !== null, "后取的那个标上了", 8000);
+  await accountControl("slowUsed", null);
+  const lostOwn = toast().filter({ hasText: "刚被脚本领走了" }).first();
+  assert((await lostOwn.innerText()).includes(stolenFirst), "撞号提示写的是先取的那个：" + await lostOwn.innerText());
+  const usedNow = async () => (await accounts()).filter(a => a.usedAt !== null).length;
+  const usedTwo = await usedNow();
+  before = await copiedCount();
+  await lostOwn.getByRole("button", { name: "取下一个", exact: true }).click();
+  copy = await nextCopy(before, "点「取下一个」当下复制");
+  assert(copy.during === "click", "点击当下复制：" + JSON.stringify(copy));
+  await until(async () => await toast().filter({ hasText: "刚被脚本领走了" }).count() === 0, "点过以后撞号提示收起，不能再点");
+  await until(async () => await usedNow() === usedTwo + 1, "多标了一个");
+  await p.waitForTimeout(400);
+  assert(await usedNow() === usedTwo + 1 && await copiedCount() === before + 1, "只多取了一个");
 
   at("不该触发的情况：搜索框里、开着快捷键说明、按住重复");
   before = await copiedCount();

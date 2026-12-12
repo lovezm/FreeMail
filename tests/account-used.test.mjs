@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
+import shared from "./fixtures/take-next-cases.json" with { type: "json" };
 import { BLOCKERS, bucketOf, bucketize, pickNext, takeBlocker } from "../src/features/accounts/takeNext.ts";
 
 const groups = [{ id: 10, name: "注册" }, { id: 20, name: "备用" }, { id: 30, name: "空的" }];
@@ -99,6 +100,22 @@ test("三种取不到的原因、各项计数，以及检测后能取的只含�
   assert.deepEqual(result.counts, { used: 1, probing: 1, pending: 2, problem: 1, receiveFailed: 1 });
   assert.deepEqual(result.retry, [3, 6, 1], "按侧栏顺序，不含正在检测和异常的");
   assert.deepEqual(BLOCKERS, ["used", "probing", "pending", "problem", "receiveFailed"]);
+});
+
+test("和 Rust 共用的取号样例：找到的编号，或者取不到的原因、总数和各项计数一致", () => {
+  // 同一份样例也由 crates/core/src/take.rs 的测试跑一遍，本地 API 的领取和界面按 N 取号规则一致
+  const sharedGroups = shared.groups.map((id) => ({ id }));
+  assert.ok(shared.cases.length >= 10);
+  for (const { name, accounts, range, expect } of shared.cases) {
+    const result = pickNext({ accounts, groups: sharedGroups, range });
+    if ("found" in expect) {
+      assert.equal(result.kind, "found", name);
+      assert.equal(result.account.id, expect.found, name);
+    } else {
+      assert.equal(result.kind, "none", name);
+      assert.deepEqual([result.reason, result.total, result.counts], [expect.reason, expect.total, expect.counts], name);
+    }
+  }
 });
 
 test("取号、已用标记、按清单选中的文案和插值占位都在", () => {

@@ -192,6 +192,7 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     }
     let api = target.local_api_settings().unwrap();
     assert_eq!((api.key.as_str(), api.enabled, api.port), (API_KEY_PLAIN, false, 18765), "密钥和端口保留，服务先关");
+    assert!(!api.allow_claim, "备份里打开的领取开关恢复后也关掉，要在这台机器上重新打开");
     let receive = target.receive_settings().unwrap();
     assert!(receive == source.receive_settings().unwrap(), "收发设置一致");
     assert_eq!((receive.proxy_url.as_deref(), receive.concurrency, receive.auto_receive), (Some(RECEIVE_PROXY_PLAIN), 7, true));

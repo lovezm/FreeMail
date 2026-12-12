@@ -89,6 +89,11 @@ impl AppState {
         self.probing.lock().unwrap().contains(&account_id)
     }
 
+    /// 现在正在检测的账号编号（复制一份，不拿着锁）。本地 API 领取时跳过它们。
+    pub fn probing_ids(&self) -> HashSet<i64> {
+        self.probing.lock().unwrap().clone()
+    }
+
     pub fn register_login(&self, flow_id: &str, cancel: oneshot::Sender<()>) {
         self.logins.lock().unwrap().insert(flow_id.to_string(), cancel);
     }

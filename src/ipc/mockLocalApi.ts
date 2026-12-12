@@ -28,7 +28,8 @@ function validated(settings: LocalApiSettings): LocalApiSettings {
   if (!Number.isInteger(settings.port) || settings.port < 1 || settings.port > 65535) throw invalid("端口要在 1 到 65535 之间");
   const key = settings.key.trim();
   if (!KEY_PATTERN.test(key)) throw invalid("访问密钥要 16 到 128 位，只能用字母、数字和 - . _ ~");
-  return { ...settings, host: bare, key };
+  // 和后端一样：领取和标记只认访问密钥本身，不验证时开关一并关掉
+  return { ...settings, host: bare, key, allowClaim: settings.auth === "none" ? false : !!settings.allowClaim };
 }
 
 function statusOf(settings: LocalApiSettings): LocalApiStatus {
@@ -39,7 +40,7 @@ function statusOf(settings: LocalApiSettings): LocalApiStatus {
 
 /** 另外给出 enabled()：设置里是不是开着。模拟的备份生成时记下它（真实的备份里带着这份设置） */
 export function createMockLocalApi(): Pick<Api, "localApiState" | "localApiSave" | "localApiNewKey" | "localApiToken"> & { enabled(): boolean } {
-  let settings: LocalApiSettings = { enabled: false, host: "0.0.0.0", port: 18765, auth: "token", key: newKey() };
+  let settings: LocalApiSettings = { enabled: false, host: "0.0.0.0", port: 18765, auth: "token", key: newKey(), allowClaim: false };
   const state = (): LocalApiState => ({ settings: { ...settings }, status: statusOf(settings) });
   // 地址里带 ?localApiFail=1 时，开头两次读取设置失败（侧栏按钮一次、打开窗口一次），用来看窗口的出错和重试
   let failures = new URLSearchParams(location.search).get("localApiFail") === "1" ? 2 : 0;

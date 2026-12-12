@@ -1,4 +1,4 @@
-//! 本地 API：让本机或同一网络里的脚本用一个 GET 请求读邮件。
+//! 本地 API：让本机或同一网络里的脚本读邮件。读邮件只用 GET；打开开关后，带访问密钥的脚本可以用 POST 领取和标记邮箱。
 //!
 //! 这里只管"拿到一个请求，给出一个应答"：验证、找邮箱、读本机缓存、按需触发一次增量收取。
 //! 不碰套接字，监听端口由外壳负责，所以全部规则都能脱离网络测试。
@@ -11,8 +11,11 @@
 //!   `*@域名` 的令牌能读这个邮箱里寄到整个域名的邮件。
 //!
 //! 令牌放在查询参数 `token` 或请求头 `Authorization: Bearer` 里。完整说明见 `docs/local-api.md`。
+//!
+//! 领取（`/api/accounts/claim`）和标记（`/api/accounts/used`）两个写接口默认关闭，只认访问密钥本身，
+//! 不验证模式下一律拒绝；参数只能写在地址里，写错一律 400，免得悄悄领错号。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
@@ -33,6 +36,8 @@ use crate::receive::{FolderKind, FolderView, MailFilter, MailRow, MailScope, Rec
 use crate::secrets::{hex, unhex};
 use crate::service::watch::{WAIT_LOOKBACK_MS, WAIT_POLL, WAIT_TICK};
 use crate::service::{Core, ListState};
+use crate::store::Claim;
+use crate::take::{NoneReason, Shortage, TakeRange};
 use crate::{Error, Result};
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
@@ -63,6 +68,16 @@ pub const API_ATTACHMENT_LIMIT: u64 = 100 * 1024 * 1024;
 const API_DOWNLOADS: usize = 4;
 const LEGACY_ATTACHMENTS: &str = "这封邮件来自旧版缓存，重新收取这个邮箱后才能看附件";
 
+/// 领取一个未用邮箱（同时标为已用）。
+pub const CLAIM_PATH: &str = "/api/accounts/claim";
+/// 把邮箱标为已用或取消已用。
+pub const USED_PATH: &str = "/api/accounts/used";
+
+/// 这个路径该用的请求方法：两个写接口只认 POST，其余只认 GET。外壳据此写 405 应答的 Allow 头。
+pub fn allowed_method(path: &str) -> &'static str {
+    if matches!(path, CLAIM_PATH | USED_PATH) { "POST" } else { "GET" }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LocalApiAuth {
@@ -82,6 +97,10 @@ pub struct LocalApiSettings {
     pub auth: LocalApiAuth,
     /// 访问密钥。改成不验证时也保留着，切回来还是原来那把。
     pub key: String,
+    /// 允许带访问密钥的脚本领取和标记邮箱（POST）。默认关闭；不验证时强制关闭。
+    /// 旧版本存下的设置里没有这一项，读出来是关闭：解析失败会被当成解密失败，整份设置连同访问密钥都会被换掉
+    #[serde(default)]
+    pub allow_claim: bool,
 }
 
 impl LocalApiSettings {
@@ -93,6 +112,7 @@ impl LocalApiSettings {
             port: DEFAULT_PORT,
             auth: LocalApiAuth::Token,
             key: generate_key()?,
+            allow_claim: false,
         })
     }
 
@@ -118,6 +138,10 @@ impl LocalApiSettings {
                 KEY_LENGTH.start(),
                 KEY_LENGTH.end()
             )));
+        }
+        // 领取和标记只认访问密钥本身：不验证时没有密钥可认，开关一并关掉，换回验证令牌时要重新打开
+        if self.auth == LocalApiAuth::None {
+            self.allow_claim = false;
         }
         Ok(self)
     }
@@ -186,6 +210,8 @@ pub struct ApiRequest {
     pub origin: Option<String>,
     /// 请求头 `Sec-Fetch-Site`：浏览器用它说明请求是谁发起的
     pub fetch_site: Option<String>,
+    /// 请求带了请求体（Content-Length 大于 0，或者带 Transfer-Encoding）。只有写接口看它：参数要写在地址里
+    pub has_body: bool,
 }
 
 /// 应答：状态码加一个 JSON 对象。对象里总有 `ok`，失败时还有 `error`。
@@ -242,6 +268,21 @@ impl Query {
             Some("1" | "true") => Ok(true),
             Some(_) => Err(bad(format!("{name} 只能是 1 或 0"))),
         }
+    }
+
+    /// 写接口的参数要写得一丝不差：出现不认识的参数名、同名参数写了几次、值为空或全是空白，都回 400。
+    /// 读接口宽松（空值当作没写、多余的参数忽略），写接口这样会悄悄领错号。报错不回显请求里的参数名和值
+    fn strict(&self, allowed: &[&str]) -> std::result::Result<(), ApiResponse> {
+        let mut seen = HashSet::new();
+        for (name, value) in &self.0 {
+            if !allowed.contains(&name.as_str()) || !seen.insert(name.as_str()) || value.trim().is_empty() {
+                return Err(bad(format!(
+                    "这个接口只认 {} 这几个参数，每个只能写一次，而且不能是空值",
+                    allowed.join("、")
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 三态开关：没写或空值是 `None`（不限），写法和 `flag` 认的一致，写错时报错不回显请求里的值。
@@ -440,10 +481,15 @@ fn replay(error: &Error) -> Error {
     }
 }
 
-/// 由外壳提供：对一个账号做一次增量收取。
+/// 由外壳提供：对一个账号做一次增量收取，以及领取、标记要用到的两件事。
+/// 后两个方法故意不给默认实现，免得忘了接。
 pub trait MailRefresher: Send + Sync {
     /// 返回的任务会被放到后台跑完，即使发起它的请求已经等到超时返回了。
     fn refresh(&self, account: Account, folders: ReceiveFolders) -> BoxFuture<'static, std::result::Result<(), String>>;
+    /// 现在正在检测的账号编号（快照）。领取时跳过它们，和界面取号的口径一致
+    fn probing(&self) -> HashSet<i64>;
+    /// 领取或标记改了已用标记以后调用，让界面刷新侧栏
+    fn accounts_changed(&self);
 }
 
 type Outcome = std::result::Result<(), String>;
@@ -509,8 +555,10 @@ struct Gate {
 
 /// 所有接口共用的几项检查：请求方法、Origin、Sec-Fetch-Site、不验证时的 Host。
 fn gate(settings: &LocalApiSettings, request: &ApiRequest) -> std::result::Result<Gate, ApiResponse> {
-    if !request.method.eq_ignore_ascii_case("GET") {
-        return Err(fail(405, "method_not_allowed", "只支持 GET 请求"));
+    let allowed = allowed_method(&request.path);
+    if !request.method.eq_ignore_ascii_case(allowed) {
+        let message = if allowed == "GET" { "只支持 GET 请求" } else { "这个接口只支持 POST 请求" };
+        return Err(fail(405, "method_not_allowed", message));
     }
     // 浏览器里的网页脚本跨站请求时会带 Origin；这个接口是给脚本和命令行用的
     if request.origin.is_some() {
@@ -611,6 +659,85 @@ fn account_list(core: &Core, query: &Query) -> std::result::Result<ApiResponse, 
     Ok(done(json!({ "accounts": accounts })))
 }
 
+fn no_group() -> ApiResponse {
+    fail(404, "not_found", "FreeMail 里没有这个分组")
+}
+
+/// 领取不到时的 409：说明原因，另带原因、范围里的邮箱数和各原因的计数，不列地址。
+fn none_available(shortage: &Shortage) -> ApiResponse {
+    let message = match shortage.reason {
+        NoneReason::Empty => "这个范围里没有邮箱".to_owned(),
+        NoneReason::AllUsed => format!("这个范围里全部 {} 个邮箱都已用过", shortage.total),
+        NoneReason::NotReady => {
+            "这个范围里没有能直接用的未用邮箱：都在待检测、正在检测、状态异常或最近一次收取失败".to_owned()
+        }
+    };
+    let mut response = fail(409, "none_available", message);
+    response.body["reason"] = json!(shortage.reason.as_str());
+    response.body["total"] = json!(shortage.total);
+    response.body["counts"] = json!(shortage.counts);
+    response
+}
+
+/// `/api/accounts/claim`：在范围里按侧栏顺序领取一个未用邮箱，同时标为已用。调用前已经核对过访问密钥、开关和参数名。
+///
+/// 范围：`group=分组名`（比对和 `/api/accounts` 一致）、`ungrouped=1`，都不写是全部邮箱。
+fn claim_account(core: &Core, query: &Query, refresher: &dyn MailRefresher) -> std::result::Result<ApiResponse, Reply> {
+    let ungrouped = query.flag("ungrouped")?;
+    let groups = core.list_groups()?;
+    let range = match (query.get("group"), ungrouped) {
+        (Some(_), true) => return Ok(bad("group 和 ungrouped=1 不能同时用")),
+        (Some(name), false) => match groups.iter().find(|g| g.name.trim().eq_ignore_ascii_case(name)) {
+            Some(group) => TakeRange::Group(Some(group.id)),
+            None => return Ok(no_group()),
+        },
+        (None, true) => TakeRange::Group(None),
+        (None, false) => TakeRange::All,
+    };
+    // 别名先读好：领到以后再出错的话，号已经领走了，脚本却不知道是哪一个
+    let aliases = core.alias_list()?;
+    let claim = match core.claim_account(range, &refresher.probing()) {
+        // 分组在领取开始以后才删掉：不落到未分组里领错号
+        Err(Error::NotFound) => return Ok(no_group()),
+        other => other?,
+    };
+    match claim {
+        Claim::Taken(claimed) => {
+            refresher.accounts_changed();
+            let group = claimed.group_id.and_then(|id| groups.iter().find(|g| g.id == id)).map(|g| g.name.as_str());
+            let owned: Vec<&str> =
+                aliases.iter().filter(|a| a.account_id == claimed.id).map(|a| a.address.as_str()).collect();
+            Ok(done(json!({ "email": claimed.email, "group": group, "aliases": owned })))
+        }
+        Claim::None(shortage) => Ok(none_available(&shortage)),
+    }
+}
+
+/// `/api/accounts/used?email=…&used=1|0`：把一个邮箱标为已用或取消。只认邮箱本身的地址，不认别名；
+/// 标为已用时保留第一次的时刻。调用前已经核对过访问密钥、开关和参数名。
+fn mark_used(core: &Core, gate: &Gate, query: &Query, refresher: &dyn MailRefresher) -> std::result::Result<ApiResponse, Reply> {
+    let used = match query.get("used") {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        _ => return Ok(bad("请用 used=1 标为已用，或 used=0 取消")),
+    };
+    let Some(email) = gate.email.as_deref().filter(|e| e.contains('@') && e.len() <= 254) else {
+        return Ok(bad("请用 email 参数给出完整的邮箱地址"));
+    };
+    let not_found = || fail(404, "not_found", "FreeMail 里没有这个邮箱；这里只认邮箱本身的地址，不认别名");
+    let Some(account) = core.find_account_by_email(email)? else {
+        return Ok(not_found());
+    };
+    match core.set_accounts_used(&[account.id], used) {
+        Ok(_) => {}
+        // 账号在这中间被删了
+        Err(Error::Invalid(_)) => return Ok(not_found()),
+        Err(error) => return Err(error.into()),
+    }
+    refresher.accounts_changed();
+    Ok(done(json!({ "email": account.email, "used": used })))
+}
+
 impl LocalApi {
     /// 处理一个请求。任何情况下都给出应答，不会把内部错误原样抛给调用方。
     pub async fn handle(
@@ -644,6 +771,32 @@ impl LocalApi {
                 "version": env!("CARGO_PKG_VERSION"),
                 "auth": if open { "none" } else { "token" },
             }))),
+            path @ (CLAIM_PATH | USED_PATH) => {
+                if open {
+                    return Ok(fail(403, "forbidden", "不验证令牌时不能领取或标记邮箱；需要时请改用令牌验证"));
+                }
+                // 先验访问密钥再看开关：没有密钥的人探不出开关开没开
+                if check_token(&settings.key, token, None) != Some(Access::All) {
+                    return Ok(denied());
+                }
+                if !settings.allow_claim {
+                    return Ok(fail(
+                        403,
+                        "forbidden",
+                        "领取和标记邮箱没有打开：请在 FreeMail 的「本地 API 服务」设置里打开「允许脚本领取和标记邮箱」",
+                    ));
+                }
+                if request.has_body {
+                    return Ok(bad("参数要写在地址里，这个接口不读请求体"));
+                }
+                if path == CLAIM_PATH {
+                    query.strict(&["token", "group", "ungrouped"])?;
+                    claim_account(core, query, refresher)
+                } else {
+                    query.strict(&["token", "email", "used"])?;
+                    mark_used(core, &gate, query, refresher)
+                }
+            }
             "/api/accounts" => {
                 if open {
                     return Ok(fail(403, "forbidden", "不验证令牌时不提供邮箱清单；需要清单请改用令牌验证"));

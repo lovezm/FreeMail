@@ -1,4 +1,5 @@
-// 列表上方的等待条：「正在等验证码 · 邮箱 · 剩 0:42 · 取消」。自己订阅完整的等待状态，每秒更新也只重渲染这一条。
+// 列表上方的等待条：「正在等验证码或验证链接 · 邮箱 · 剩 0:42 · 取消」（只等验证码时写「正在等验证码」）。
+// 自己订阅完整的等待状态，每秒更新也只重渲染这一条。
 
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -21,7 +22,7 @@ export function CodeWatchStrip() {
     <div className="flex items-center justify-between gap-2">
       <span role="status" className="flex min-w-0 items-center gap-1.5 font-medium">
         <Timer aria-hidden className="size-3.5 shrink-0 animate-pulse text-primary" />
-        <span className="shrink-0">{t("mail.watch.waiting")}</span>
+        <span className="shrink-0">{t(status.want === "code" ? "mail.watch.waiting" : "mail.watch.waitingAny")}</span>
         {target && <span className="min-w-0 truncate font-normal text-muted-foreground">· <bdi>{target}</bdi></span>}
       </span>
       <span className="flex shrink-0 items-center gap-2">

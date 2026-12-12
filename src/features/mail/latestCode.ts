@@ -1,4 +1,5 @@
-// 一键复制当前范围最新的验证码（Shift+C、工具条按钮、命令面板）：查哪些邮件、取哪一封、提示里写来自哪个地址。
+// 一键复制当前范围最新的验证码（Shift+C、工具条按钮、命令面板）和最新的验证链接（Shift+L、命令面板）：
+// 查哪些邮件、取哪一封、提示里写来自哪个地址。两者查的是同一批邮件，只是取的那一封不同。
 // 纯函数，Node 测试直接引用（tests/latest-code.test.mjs），所以除了同样是纯函数的 aliasMatch.ts 只用类型导入；
 // 查邮件的函数由调用方传进来。
 
@@ -16,12 +17,21 @@ export class NoRecentCode extends Error {
   }
 }
 
+/** 最新的那些带验证码或验证链接的邮件里没有验证链接。界面据此提示「没有找到验证链接」，不当成复制失败 */
+export class NoRecentLink extends Error {
+  constructor() {
+    super("没有找到验证链接");
+    this.name = "NoRecentLink";
+  }
+}
+
 /** 当前列表的范围、文件夹、收件地址下拉框和搜索条件 */
 export interface LatestCodeArgs { scope: MailScope; folder: MailFolder; recipient: string | null; query: MailQuery | null }
 
 export type MailListFn = (scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null, query?: MailQuery | null) => Promise<MailPage>;
 
 type CodeRow = MailRow & { code: string };
+type LinkRow = MailRow & { link: string };
 
 const NO_QUERY: MailQuery = { text: "", addresses: [], unread: false, since: null, verification: false, attachments: false };
 
@@ -44,6 +54,19 @@ export async function findLatestCode(list: MailListFn, args: LatestCodeArgs): Pr
   const page = await list(...latestCodeRequest(args));
   const row = pickLatestCode(page.items);
   if (!row) throw new NoRecentCode();
+  return row;
+}
+
+/** 第一封认出了验证链接的；同时带验证码的也算 */
+export function pickLatestLink(rows: readonly MailRow[]): LinkRow | null {
+  return rows.find((row): row is LinkRow => !!row.link) ?? null;
+}
+
+/** 查一次，取最新的验证链接邮件；没有时抛 NoRecentLink，不翻页 */
+export async function findLatestLink(list: MailListFn, args: LatestCodeArgs): Promise<LinkRow> {
+  const page = await list(...latestCodeRequest(args));
+  const row = pickLatestLink(page.items);
+  if (!row) throw new NoRecentLink();
   return row;
 }
 

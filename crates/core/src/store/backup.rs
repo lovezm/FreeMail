@@ -776,6 +776,7 @@ pub(crate) mod tests {
             port: 18765,
             auth: LocalApiAuth::Token,
             key: API_KEY_PLAIN.into(),
+            allow_claim: true,
         };
         store.save_sealed_setting("local-api", &api).unwrap();
         store

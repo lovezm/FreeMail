@@ -21,6 +21,10 @@ struct FakeRefresher {
     gate: Option<Arc<tokio::sync::Notify>>,
     /// 第几次被叫时顺手做点什么，比如让一封新邮件"到达"
     on_call: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// 扮演外壳里正在检测的账号
+    probing: HashSet<i64>,
+    /// 领取、标记以后通知了几次界面
+    changed_accounts: Arc<AtomicUsize>,
 }
 
 impl MailRefresher for FakeRefresher {
@@ -40,6 +44,14 @@ impl MailRefresher for FakeRefresher {
             error.map_or(Ok(()), Err)
         }
         .boxed()
+    }
+
+    fn probing(&self) -> HashSet<i64> {
+        self.probing.clone()
+    }
+
+    fn accounts_changed(&self) {
+        self.changed_accounts.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -127,6 +139,7 @@ impl Fixture {
             port: DEFAULT_PORT,
             auth: LocalApiAuth::Token,
             key: KEY.into(),
+            allow_claim: false,
         };
         // 时钟固定在示例邮件之后一分钟，等待时"邮件够不够新"的判断才有确定的结果
         let api = LocalApi { now: || NOW, ..LocalApi::default() };
@@ -165,6 +178,11 @@ fn request(target: &str) -> ApiRequest {
         host: Some("127.0.0.1:18765".into()),
         ..Default::default()
     }
+}
+
+/// 和 `request` 一样，只是方法是 POST。
+fn post(target: &str) -> ApiRequest {
+    ApiRequest { method: "POST".into(), ..request(target) }
 }
 
 fn subjects(response: &ApiResponse) -> Vec<&str> {
@@ -1375,7 +1393,14 @@ impl Attachments {
         }));
         let core = Core::with_parts(store.clone(), http.clone(), Arc::new(FakeTester::default()));
         core.alias_save(&AliasInput { address: ALIAS.into(), account_id: owner.id, kind: AliasKind::Apple, note: None }, false).unwrap();
-        let settings = LocalApiSettings { enabled: true, host: "0.0.0.0".into(), port: DEFAULT_PORT, auth: LocalApiAuth::Token, key: KEY.into() };
+        let settings = LocalApiSettings {
+            enabled: true,
+            host: "0.0.0.0".into(),
+            port: DEFAULT_PORT,
+            auth: LocalApiAuth::Token,
+            key: KEY.into(),
+            allow_claim: false,
+        };
         Self { core, api: LocalApi::default(), settings, owner, other, http, listing_fails }
     }
 
@@ -1544,4 +1569,247 @@ fn 附件应答头的文件名和类型() {
     assert_eq!(content_type("bad type/x"), "application/octet-stream");
     assert_eq!(content_type("text/plain\r\nX: y"), "application/octet-stream");
     assert_eq!(content_type("nothing"), "application/octet-stream");
+}
+
+// ---------- 领取与标记 ----------
+
+/// 领取、标记的请求：POST，带着访问密钥。
+fn claim(query: &str) -> ApiRequest {
+    post(&format!("/api/accounts/claim?{query}&token={KEY}"))
+}
+
+fn used_of(f: &Fixture, id: i64) -> Option<i64> {
+    f.store.get_account(id).unwrap().used_at
+}
+
+fn changed(f: &Fixture) -> usize {
+    f.refresher.changed_accounts.load(Ordering::SeqCst)
+}
+
+#[test]
+fn 旧格式的设置读出来访问密钥不变而领取开关是关的() {
+    let f = Fixture::new();
+    // 加这一项以前存下的设置：没有 allowClaim。解析失败会被当成解密失败、整份设置连同密钥换新
+    f.store
+        .save_sealed_setting("local-api", &json!({ "enabled": true, "host": "127.0.0.1", "port": 18765, "auth": "token", "key": KEY }))
+        .unwrap();
+    let settings = f.core.local_api_settings().unwrap();
+    assert_eq!((settings.key.as_str(), settings.enabled, settings.allow_claim), (KEY, true, false));
+    assert!(!LocalApiSettings::fresh().unwrap().allow_claim, "第一次使用时也是关的");
+    // 写回去带上这一项，旧版本读到多出来的字段照样能读
+    let raw = serde_json::to_value(&settings).unwrap();
+    assert_eq!(raw["allowClaim"], json!(false));
+}
+
+#[test]
+fn 不验证时保存会把领取开关关掉() {
+    let f = Fixture::new();
+    let base = LocalApiSettings { allow_claim: true, ..f.core.local_api_settings().unwrap() };
+    assert!(f.core.save_local_api_settings(base.clone()).unwrap().allow_claim, "验证令牌时可以打开");
+    assert!(f.core.local_api_settings().unwrap().allow_claim);
+    let open = f.core.save_local_api_settings(LocalApiSettings { auth: LocalApiAuth::None, ..base.clone() }).unwrap();
+    assert!(!open.allow_claim, "不验证时强制关闭");
+    assert!(!f.core.local_api_settings().unwrap().allow_claim);
+    // 换回验证令牌不会自己打开
+    let back = f.core.save_local_api_settings(LocalApiSettings { auth: LocalApiAuth::Token, ..open }).unwrap();
+    assert!(!back.allow_claim);
+}
+
+#[tokio::test]
+async fn 领取和标记只认post而其余接口照旧只认get() {
+    let mut f = Fixture::new();
+    f.settings.allow_claim = true;
+    assert_eq!((allowed_method(CLAIM_PATH), allowed_method(USED_PATH)), ("POST", "POST"));
+    for path in ["/api/accounts", "/api/mails", "/api/health", "/api/attachment", "/", "/api/nothing"] {
+        assert_eq!(allowed_method(path), "GET", "{path}");
+    }
+    for target in [format!("{CLAIM_PATH}?token={KEY}"), format!("{USED_PATH}?email=owner@example.test&used=1&token={KEY}")] {
+        let response = f.get(&target).await;
+        assert_eq!((response.status, error_code(&response)), (405, "method_not_allowed"), "{target}");
+        assert_eq!(response.body["error"]["message"], json!("这个接口只支持 POST 请求"));
+    }
+    for target in [
+        format!("/api/accounts?token={KEY}"),
+        format!("/api/mails?email=owner@example.test&token={KEY}"),
+        "/api/health".to_owned(),
+    ] {
+        let response = f.call(post(&target)).await;
+        assert_eq!((response.status, error_code(&response)), (405, "method_not_allowed"), "{target}");
+        assert_eq!(response.body["error"]["message"], json!("只支持 GET 请求"));
+    }
+    let attachment = f.api.attachment(&f.core, &f.settings, &post(&format!("/api/attachment?email=owner@example.test&id=1&part=2&token={KEY}"))).await;
+    assert_eq!(attachment.unwrap_err().status, 405);
+    // OPTIONS 预检同样 405，应答里没有允许跨域的东西
+    let options = f.call(ApiRequest { method: "OPTIONS".into(), origin: Some("https://example.com".into()), ..request(CLAIM_PATH) }).await;
+    assert_eq!(options.status, 405);
+    assert!(used_of(&f, f.owner.id).is_none() && used_of(&f, f.other.id).is_none());
+    assert_eq!(changed(&f), 0);
+}
+
+#[tokio::test]
+async fn 领取和标记先看模式再验访问密钥最后看开关() {
+    let mut f = Fixture::new();
+    let mark = format!("{USED_PATH}?email=owner@example.test&used=1");
+    // 不验证模式：带着访问密钥也一律 403（假如设置里残留着打开的开关）
+    f.settings.auth = LocalApiAuth::None;
+    f.settings.allow_claim = true;
+    for request in [claim(""), post(&format!("{mark}&token={KEY}")), post(CLAIM_PATH)] {
+        let response = f.call(request).await;
+        assert_eq!((response.status, error_code(&response)), (403, "forbidden"));
+        assert!(response.body["error"]["message"].as_str().unwrap().contains("不验证令牌"));
+    }
+    // 验证令牌、开关关着：没带密钥的人只看到 401，探不出开关开没开
+    f.settings.auth = LocalApiAuth::Token;
+    f.settings.allow_claim = false;
+    let absent = f.call(post(CLAIM_PATH)).await;
+    assert_eq!((absent.status, error_code(&absent)), (401, "unauthorized"));
+    assert_eq!(f.call(post(&mark)).await, absent);
+    assert_eq!(f.call(post(&format!("{CLAIM_PATH}?token=wrong-key-0000000000"))).await, absent);
+    // 带着访问密钥才告诉他开关没开、去哪里打开
+    let off = f.call(claim("")).await;
+    assert_eq!((off.status, error_code(&off)), (403, "forbidden"));
+    assert!(off.body["error"]["message"].as_str().unwrap().contains("本地 API 服务"), "{:?}", off.body);
+    let mut header = post(&mark);
+    header.authorization = Some(format!("Bearer {KEY}"));
+    assert_eq!(f.call(header.clone()).await, off, "请求头里的访问密钥一样");
+
+    f.settings.allow_claim = true;
+    // 单个邮箱的令牌：和邮箱清单一样 401
+    let own = mailbox_token(KEY, "owner@example.test");
+    assert_eq!(f.call(post(&format!("{mark}&token={own}"))).await, absent);
+    assert_eq!(f.call(post(&format!("{CLAIM_PATH}?email=owner@example.test&token={own}"))).await, absent);
+    // 网页发来的：带 Origin、Sec-Fetch-Site 是别的站点
+    let scripted = ApiRequest { origin: Some("https://example.com".into()), ..claim("") };
+    assert_eq!(f.call(scripted).await.status, 403);
+    let embedded = ApiRequest { fetch_site: Some("cross-site".into()), ..header.clone() };
+    assert_eq!(f.call(embedded).await.status, 403);
+    // 带请求体：参数要写在地址里
+    for request in [ApiRequest { has_body: true, ..claim("") }, ApiRequest { has_body: true, ..header }] {
+        let response = f.call(request).await;
+        assert_eq!((response.status, error_code(&response)), (400, "bad_request"));
+        assert!(response.body["error"]["message"].as_str().unwrap().contains("地址"));
+    }
+    assert!(used_of(&f, f.owner.id).is_none() && used_of(&f, f.other.id).is_none(), "一个邮箱都没标");
+    assert_eq!(changed(&f), 0, "没有通知界面");
+}
+
+#[tokio::test]
+async fn 领取和标记的参数写错一律400且不回显() {
+    let (mut f, _) = with_groups();
+    f.settings.allow_claim = true;
+    for query in [
+        "group=",
+        "group=%20",
+        "grp=Signup",
+        "group=Signup&group=%E5%A4%87%E7%94%A8",
+        "group=Signup&ungrouped=1",
+        "ungrouped=maybe",
+        "ungrouped=",
+        "SECRET-VALUE=1",
+        "group=Signup&note=SECRET-VALUE",
+        "ungrouped=SECRET-VALUE",
+    ] {
+        let response = f.call(claim(query)).await;
+        assert_eq!((response.status, error_code(&response)), (400, "bad_request"), "{query}");
+        assert!(!response.body.to_string().contains("SECRET-VALUE"), "{query}");
+    }
+    // 访问密钥也只能写一次
+    assert_eq!(f.call(post(&format!("{CLAIM_PATH}?token={KEY}&token={KEY}"))).await.status, 400);
+    for query in [
+        "email=owner@example.test&used=2",
+        "email=owner@example.test&used=SECRET-VALUE",
+        "email=owner@example.test",
+        "used=1",
+        "email=&used=1",
+        "email=not-an-address&used=1",
+        "email=owner@example.test&used=1&used=0",
+        "email=owner@example.test&used=1&group=Signup",
+    ] {
+        let response = f.call(post(&format!("{USED_PATH}?{query}&token={KEY}"))).await;
+        assert_eq!((response.status, error_code(&response)), (400, "bad_request"), "{query}");
+        assert!(!response.body.to_string().contains("SECRET-VALUE"), "{query}");
+    }
+    let missing = f.call(post(&format!("{USED_PATH}?email=owner@example.test&token={KEY}"))).await;
+    assert!(missing.body["error"]["message"].as_str().unwrap().contains("used=1"));
+    assert!(used_of(&f, f.owner.id).is_none());
+    assert_eq!(changed(&f), 0);
+}
+
+#[tokio::test]
+async fn 领取按侧栏顺序并在取不到时说明原因() {
+    let (mut f, third) = with_groups();
+    f.settings.allow_claim = true;
+    // owner 在第一个分组「Signup」里，可用；other 要重新授权、third 待检测，都在未分组里
+    let first = f.call(claim("")).await;
+    assert_eq!(first.status, 200, "{:?}", first.body);
+    assert_eq!(first.body, json!({ "ok": true, "email": "owner@example.test", "group": "Signup", "aliases": [ALIAS] }));
+    assert!(used_of(&f, f.owner.id).is_some(), "领到的同时标为已用");
+    assert_eq!(changed(&f), 1, "通知界面刷新一次");
+
+    let none = f.call(claim("")).await;
+    assert_eq!((none.status, error_code(&none)), (409, "none_available"));
+    assert_eq!(none.body["reason"], json!("notReady"));
+    assert_eq!(none.body["total"], json!(3));
+    assert_eq!(none.body["counts"], json!({ "used": 1, "probing": 0, "pending": 1, "problem": 1, "receiveFailed": 0 }));
+    // 只给计数，不列地址
+    assert!(!none.body.to_string().contains("@example.test"));
+    let signup = f.call(claim("group=signup")).await;
+    assert_eq!((signup.status, &signup.body["reason"], &signup.body["total"]), (409, &json!("allUsed"), &json!(1)));
+    assert!(signup.body["error"]["message"].as_str().unwrap().contains("1 个邮箱都已用过"));
+    let spare = f.call(claim("group=%E5%A4%87%E7%94%A8")).await;
+    assert_eq!((spare.status, &spare.body["reason"], &spare.body["total"]), (409, &json!("empty"), &json!(0)));
+    let nobody = f.call(claim("group=nobody")).await;
+    assert_eq!((nobody.status, error_code(&nobody)), (404, "not_found"));
+    assert!(!nobody.body.to_string().contains("nobody"));
+    let loose = f.call(claim("ungrouped=1")).await;
+    assert_eq!((loose.status, &loose.body["reason"], &loose.body["total"]), (409, &json!("notReady"), &json!(2)));
+    assert_eq!(changed(&f), 1, "领不到不通知");
+
+    // third 检测通过以后能领；ungrouped=0 等于没写
+    f.store.set_probe_result(third.id, Some(Channel::Graph), AccountState::Ok, None).unwrap();
+    let next = f.call(claim("ungrouped=0")).await;
+    assert_eq!(next.body, json!({ "ok": true, "email": "third@example.test", "group": null, "aliases": [] }));
+    assert_eq!(changed(&f), 2);
+}
+
+#[tokio::test]
+async fn 正在检测的邮箱不领() {
+    let mut f = Fixture::new();
+    f.settings.allow_claim = true;
+    f.refresher.probing.insert(f.owner.id);
+    let taken = f.call(claim("")).await;
+    assert_eq!(taken.body["email"], json!("other@example.test"), "owner 排在前面，但正在检测");
+    let none = f.call(claim("")).await;
+    assert_eq!(none.status, 409);
+    assert_eq!(none.body["counts"], json!({ "used": 1, "probing": 1, "pending": 0, "problem": 0, "receiveFailed": 0 }));
+    assert!(used_of(&f, f.owner.id).is_none());
+}
+
+#[tokio::test]
+async fn 标记已用和取消只认邮箱本身的地址() {
+    let mut f = Fixture::new();
+    f.settings.allow_claim = true;
+    let mark = |query: &str| post(&format!("{USED_PATH}?{query}&token={KEY}"));
+    // 大写地址也认，应答里是库里的写法
+    let marked = f.call(mark("email=OWNER@Example.TEST&used=1")).await;
+    assert_eq!(marked.body, json!({ "ok": true, "email": "owner@example.test", "used": true }));
+    assert!(used_of(&f, f.owner.id).is_some());
+    // 重复标记保留第一次的时刻
+    f.store.execute_for_test(&format!("UPDATE accounts SET used_at = 12345 WHERE id = {}", f.owner.id)).unwrap();
+    assert_eq!(f.call(mark("email=owner@example.test&used=true")).await.status, 200);
+    assert_eq!(used_of(&f, f.owner.id), Some(12345));
+    // 取消
+    let cleared = f.call(mark("email=owner@example.test&used=0")).await;
+    assert_eq!(cleared.body, json!({ "ok": true, "email": "owner@example.test", "used": false }));
+    assert_eq!(used_of(&f, f.owner.id), None);
+    assert_eq!(f.call(mark("email=owner@example.test&used=false")).await.status, 200, "已经是未用也照常成功");
+    assert_eq!(changed(&f), 4, "每次成功都通知界面");
+    // 别名、不存在的地址：404，不标任何邮箱
+    for query in [format!("email={ALIAS}&used=1"), "email=nobody@example.test&used=1".to_owned()] {
+        let response = f.call(mark(&query)).await;
+        assert_eq!((response.status, error_code(&response)), (404, "not_found"), "{query}");
+        assert!(response.body["error"]["message"].as_str().unwrap().contains("别名"));
+    }
+    assert_eq!(used_of(&f, f.owner.id), None);
+    assert_eq!(changed(&f), 4);
 }

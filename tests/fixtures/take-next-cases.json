@@ -1,0 +1,168 @@
+{
+  "groups": [10, 20, 30],
+  "cases": [
+    {
+      "name": "侧栏顺序：分组按分组列表的顺序，未分组排最后",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": 30, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 20, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "found": 3 }
+    },
+    {
+      "name": "侧栏顺序：指向已删分组的算未分组，组内保持原顺序",
+      "accounts": [
+        { "id": 4, "groupId": 99, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 5, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "found": 4 }
+    },
+    {
+      "name": "五种不能取的原因各一个，挑到后面能取的那个",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": 5, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": 10, "usedAt": null, "probing": true, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 10, "usedAt": null, "probing": false, "state": "new", "lastProbeAt": null, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 4, "groupId": 10, "usedAt": null, "probing": false, "state": "auth_required", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 5, "groupId": 10, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": 2000, "lastReceiveError": "连接超时" },
+        { "id": 6, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "found": 6 }
+    },
+    {
+      "name": "五种不能取的原因各一个：各项计数",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": 5, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": 10, "usedAt": null, "probing": true, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 20, "usedAt": null, "probing": false, "state": "new", "lastProbeAt": null, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 4, "groupId": null, "usedAt": null, "probing": false, "state": "error", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 5, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": 2000, "lastReceiveError": "连接超时" }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "reason": "notReady", "total": 5, "counts": { "used": 1, "probing": 1, "pending": 1, "problem": 1, "receiveFailed": 1 } }
+    },
+    {
+      "name": "检测中优先于状态：正在检测的旧状态不可信",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": true, "state": "error", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": null, "usedAt": null, "probing": true, "state": "new", "lastProbeAt": null, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "reason": "notReady", "total": 2, "counts": { "used": 0, "probing": 2, "pending": 0, "problem": 0, "receiveFailed": 0 } }
+    },
+    {
+      "name": "已用优先于一切",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": 1, "probing": true, "state": "new", "lastProbeAt": null, "lastReceiveAt": 3000, "lastReceiveError": "连接超时" }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "reason": "allUsed", "total": 1, "counts": { "used": 1, "probing": 0, "pending": 0, "problem": 0, "receiveFailed": 0 } }
+    },
+    {
+      "name": "收取失败以后检测通过的能取",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": 500, "lastReceiveError": "旧的失败" }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "found": 1 }
+    },
+    {
+      "name": "收取失败和检测同一时刻时以检测为准，能取",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": 1000, "lastReceiveError": "连接超时" }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "found": 1 }
+    },
+    {
+      "name": "收取失败以后没检测过（上次检测为空）也算收取失败",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": null, "lastReceiveAt": 1, "lastReceiveError": "连接超时" }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "reason": "notReady", "total": 1, "counts": { "used": 0, "probing": 0, "pending": 0, "problem": 0, "receiveFailed": 1 } }
+    },
+    {
+      "name": "分组范围：只看这个分组",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": 10, "usedAt": 3, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 20, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 4, "groupId": 10, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "group", "groupId": 10 },
+      "expect": { "found": 4 }
+    },
+    {
+      "name": "分组范围：分组里都已用时不跑到别的分组",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": 3, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": 20, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 10, "usedAt": 4, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "group", "groupId": 10 },
+      "expect": { "reason": "allUsed", "total": 2, "counts": { "used": 2, "probing": 0, "pending": 0, "problem": 0, "receiveFailed": 0 } }
+    },
+    {
+      "name": "未分组范围：含指向已删分组的，保持原顺序",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": null, "usedAt": 7, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 99, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 4, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "group", "groupId": null },
+      "expect": { "found": 3 }
+    },
+    {
+      "name": "空分组为 empty",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "group", "groupId": 30 },
+      "expect": { "reason": "empty", "total": 0, "counts": { "used": 0, "probing": 0, "pending": 0, "problem": 0, "receiveFailed": 0 } }
+    },
+    {
+      "name": "一个邮箱都没有为 empty",
+      "accounts": [],
+      "range": { "kind": "all" },
+      "expect": { "reason": "empty", "total": 0, "counts": { "used": 0, "probing": 0, "pending": 0, "problem": 0, "receiveFailed": 0 } }
+    },
+    {
+      "name": "已删分组的范围按未分组算",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "group", "groupId": 99 },
+      "expect": { "found": 2 }
+    },
+    {
+      "name": "全部已用为 allUsed",
+      "accounts": [
+        { "id": 1, "groupId": 10, "usedAt": 1, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 2, "groupId": null, "usedAt": 2, "probing": false, "state": "error", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "reason": "allUsed", "total": 2, "counts": { "used": 2, "probing": 0, "pending": 0, "problem": 0, "receiveFailed": 0 } }
+    },
+    {
+      "name": "有未用的但都不能直接用为 notReady，计数按原因分开",
+      "accounts": [
+        { "id": 1, "groupId": null, "usedAt": null, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": 3000, "lastReceiveError": "网络错误" },
+        { "id": 2, "groupId": 10, "usedAt": 7, "probing": false, "state": "ok", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 3, "groupId": 10, "usedAt": null, "probing": false, "state": "new", "lastProbeAt": null, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 4, "groupId": 10, "usedAt": null, "probing": true, "state": "new", "lastProbeAt": null, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 5, "groupId": 20, "usedAt": null, "probing": false, "state": "auth_required", "lastProbeAt": 1000, "lastReceiveAt": null, "lastReceiveError": null },
+        { "id": 6, "groupId": 20, "usedAt": null, "probing": false, "state": "new", "lastProbeAt": null, "lastReceiveAt": null, "lastReceiveError": null }
+      ],
+      "range": { "kind": "all" },
+      "expect": { "reason": "notReady", "total": 6, "counts": { "used": 1, "probing": 1, "pending": 2, "problem": 1, "receiveFailed": 1 } }
+    }
+  ]
+}

@@ -68,6 +68,27 @@ test("Shift+C 复制最新验证码、Shift+R 等验证码，和不按 Shift 的
   assert.equal(comboText(shortcutDef("mailWatch").combos[0], false), "Shift+R");
 });
 
+test("Shift+L 复制最新验证链接：和 Shift+C 同一条规则，不按 Shift 的 L 不触发", () => {
+  for (const k of ["l", "L"]) {
+    assert.equal(idOf(key(k, { shiftKey: true }), false, "mailList"), "mailCopyLatestLink", "Shift+" + k);
+    assert.equal(idOf(key(k, { shiftKey: true }), true, "none"), "mailCopyLatestLink", "macOS 上 Shift+" + k);
+  }
+  assert.equal(idOf(key("л", { code: "KeyL", shiftKey: true }), false), "mailCopyLatestLink", "俄文布局按 L 的键位认");
+  for (const area of [...MAIL_AREAS, "sidebar", "other"]) assert.ok(allowed(key("L", { shiftKey: true }), { area }), "Shift+L 在 " + area);
+  assert.equal(idOf(key("L", { shiftKey: true }), false, "sidebar"), "mailCopyLatestLink", "侧栏里也认");
+  assert.equal(idOf(key("l"), false, "mailList"), null, "不按 Shift 的 L 不触发");
+  assert.equal(idOf(key("L"), false, "sidebar"), null);
+  assert.equal(idOf(key("l", { shiftKey: true, metaKey: true }), true, "mailList"), null, "⇧⌘L 不触发");
+  assert.ok(!allowed(key("L", { shiftKey: true }), { typing: true, area: "list" }), "输入框里 Shift+L 是打大写字母");
+  assert.ok(!allowed(key("L", { shiftKey: true }), { typing: true, area: "sidebar" }), "侧栏搜索框里也是打字");
+  assert.ok(!allowed(key("L", { shiftKey: true }), { overlay: true }), "开着窗口时不触发");
+  assert.ok(!allowed(key("L", { shiftKey: true }), { repeat: true }), "按住不放不连续复制");
+  assert.ok(!allowed(key("L", { shiftKey: true }), { composing: true }), "输入法组字时不触发");
+  assert.equal(ariaShortcut(shortcutDef("mailCopyLatestLink"), true), "Shift+L");
+  assert.equal(comboText(shortcutDef("mailCopyLatestLink").combos[0], true), "⇧L");
+  assert.equal(comboText(shortcutDef("mailCopyLatestLink").combos[0], false), "Shift+L");
+});
+
 test("N 取下一个未用邮箱、侧栏 ⌘C 复制地址：不冲突，输入框里、开着窗口、按住重复、组字时都不触发", () => {
   const everywhere = ["mailList", "list", "reader", "sidebar", "none", "other"];
   for (const area of everywhere) {
@@ -202,7 +223,7 @@ test("每个快捷键和命令的文案都写了", () => {
     assert.ok(zh.shortcuts.items[def.id], "缺少快捷键说明：" + def.id);
     assert.ok(zh.shortcuts.groups[def.group], "缺少分组名：" + def.group);
   }
-  const commands = ["receiveCurrent", "receiveAll", "stopReceive", "readAll", "copyLatestCode", "watchCode", "watchCancel", "takeNextUnused", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
+  const commands = ["receiveCurrent", "receiveAll", "stopReceive", "readAll", "copyLatestCode", "copyLatestLink", "watchCode", "watchCancel", "takeNextUnused", "allInboxes", "folderAll", "folderInbox", "folderJunk", "folderSent",
     "filterUnread", "filterToday", "filterLast15m", "filterLast1h", "filterLast7d", "filterVerification", "filterAttachments", "filterClear", "focusMailSearch", "focusAccountSearch",
     "addAccount", "addMicrosoft", "importAccounts", "createGroup", "selectByList", "markUsed", "unmarkUsed",
     "openServers", "openAliases", "openLocalApi", "openForward", "openProxyPool", "openReceiveSettings", "openBackup", "showShortcuts"];
@@ -245,6 +266,7 @@ test("用界面上按钮的叫法和快捷键说明里的叫法都搜得到对�
     [zh.shortcuts.items.accountSearch, ["focusAccountSearch"]],
     [zh.mail.search.attachments, ["filterAttachments"]], ["附件", ["filterAttachments"]],
     ["最新验证码", ["copyLatestCode"]], [zh.mail.latestCode.button, ["copyLatestCode"]], [zh.shortcuts.items.mailCopyLatestCode, ["copyLatestCode"]],
+    ["最新验证链接", ["copyLatestLink"]], [zh.shortcuts.items.mailCopyLatestLink, ["copyLatestLink"]], ["激活链接", ["copyLatestLink"]],
     ["等验证码", ["watchCode"]], [zh.mail.watch.menu, ["watchCode"]], ["otp", ["copyLatestCode", "watchCode"]], ["取消等待", ["watchCancel"]],
     ["停止收取", ["stopReceive"]], ["中止收取", ["stopReceive"]], ["停止收信", ["stopReceive"]], ["stop receive", ["stopReceive"]],
     ["最近一小时", ["filterLast1h"]], ["15 分钟", ["filterLast15m"]], ["一周", ["filterLast7d"]], ["今天", ["filterToday"]],

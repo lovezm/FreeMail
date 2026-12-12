@@ -16,7 +16,7 @@ import type { ShortcutId } from "./shortcuts";
 import { triggerShortcut } from "./useShortcut";
 
 export type CommandId =
-  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "watchCode" | "watchCancel" | "takeNextUnused"
+  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "copyLatestLink" | "watchCode" | "watchCancel" | "takeNextUnused"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
   | "filterUnread" | "filterToday" | "filterLast15m" | "filterLast1h" | "filterLast7d" | "filterVerification" | "filterAttachments" | "filterClear"
   | "focusMailSearch" | "focusAccountSearch"
@@ -103,11 +103,16 @@ export function useCommands(): Command[] {
         detail: t("commands.scope", { scope: `${scopeName} · ${t("mail.folder." + folder)}` }) },
       run: () => markAllRead({ scope, folder }),
     });
-    // 这两条交给邮件列表上登记的快捷键处理：范围、搜索条件、收件地址都在那里
+    // 这三条交给邮件列表上登记的快捷键处理：范围、搜索条件、收件地址都在那里
     list.push({
       ...item("copyLatestCode"), section: "mail", shortcut: "mailCopyLatestCode", immediate: true,
       disabled: !members.length ? t("commands.disabled.noScope") : null,
       run: () => { triggerShortcut("mailCopyLatestCode"); },
+    });
+    list.push({
+      ...item("copyLatestLink"), section: "mail", shortcut: "mailCopyLatestLink", immediate: true,
+      disabled: !members.length ? t("commands.disabled.noScope") : null,
+      run: () => { triggerShortcut("mailCopyLatestLink"); },
     });
     const block = watchBlock(members.length, watching);
     list.push({

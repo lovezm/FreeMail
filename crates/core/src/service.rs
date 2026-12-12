@@ -228,6 +228,20 @@ impl Core {
         self.store.set_accounts_used(ids, used)
     }
 
+    /// 本地 API 领取：在范围里按侧栏顺序挑第一个能取的邮箱并标为已用。`probing` 是正在检测的账号（快照）。
+    pub fn claim_account(
+        &self,
+        range: crate::take::TakeRange,
+        probing: &HashSet<i64>,
+    ) -> Result<crate::store::Claim> {
+        self.store.claim_next_unused(range, probing)
+    }
+
+    /// 界面按 N 取号：只在这个邮箱仍未用时标上。返回假表示刚被别处领走；邮箱不在了报 `NotFound`。
+    pub fn take_account(&self, id: i64) -> Result<bool> {
+        self.store.take_account(id)
+    }
+
     pub fn remove_accounts(&self, ids: &[i64]) -> Result<usize> {
         let removed = self.store.delete_accounts(ids)?;
         for id in ids {

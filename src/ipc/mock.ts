@@ -1295,6 +1295,32 @@ export const mockApi: Api = {
     return targets.length;
   },
 
+  // 按 N 取号：只在仍未用时标上；和后端一样，成败都让界面刷新。写库耗时和失败次数与 accountSetUsed 共用
+  async accountTake(id) {
+    const control = usedControl();
+    await sleep(control.delayMs ?? between(60, 120));
+    const account = accounts.find((a) => a.id === id);
+    if (!account) throw appError("not_found", "账号已移除");
+    if (control.failures > 0) {
+      control.failures -= 1;
+      throw appError("db", "模拟写库失败");
+    }
+    if (control.stolen > 0) {
+      // 模拟本地 API 的脚本抢先一步领走：库里已是已用，时刻比这次稍早
+      control.stolen -= 1;
+      account.usedAt = account.usedAt ?? Date.now() - 50;
+      emit("accounts://changed", null);
+      return false;
+    }
+    if (account.usedAt !== null) {
+      emit("accounts://changed", null);
+      return false;
+    }
+    account.usedAt = Date.now();
+    emit("accounts://changed", null);
+    return true;
+  },
+
   async accountSetGroup(ids, groupId) {
     await sleep(between(120, 240));
     if (groupId !== null && !groups.some((group) => group.id === groupId)) {

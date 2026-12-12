@@ -1,7 +1,8 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，不监听任何端口，也不需要测试账号。
 // 覆盖：本地 API 服务的设置窗口（默认值、开启与停止、端口被占用、密钥和监听地址的校验、
 // 不验证时的警告、读取设置失败后重试）、侧栏「更多」按钮上的运行记号和菜单项里的状态、邮箱单独令牌与文档里的
-// 测试向量一致、示例地址、账号右键复制接口地址。
+// 测试向量一致、示例地址、账号右键复制接口地址；「允许脚本领取和标记邮箱」开关（默认关闭、不验证时关掉并置灰、
+// 打开后多一条领取示例：显示占位、复制带真实访问密钥，保存后再打开仍是开着的）。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己刷新页面，从全新的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=local-api open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=local-api run-code --filename=tests/browser/local-api.playwright.js
@@ -52,6 +53,14 @@ async (p) => {
   const footerError = dialog.locator("footer [role=alert]");
   const toastSays = (text) => p.locator("[data-sonner-toast]").filter({ hasText: text }).first().waitFor();
   const saved = () => p.evaluate(async () => (await (await import("/src/ipc/index.ts")).api.localApiState()));
+  // 反复查到条件成立为止。这里的 waitForFunction 不等异步的判断函数出结果，所以自己轮询
+  const until = async (check, what, timeout = 8000) => {
+    for (const end = Date.now() + timeout; ;) {
+      if (await check()) return;
+      assert(Date.now() < end, "等待超时：" + what);
+      await p.waitForTimeout(100);
+    }
+  };
 
   // ---- 默认值：关闭、所有网卡、要求令牌，密钥已经生成 ----
   await entryIs("stopped");
@@ -220,6 +229,48 @@ async (p) => {
   await off.getByRole("button", { name: "去开启" }).click();
   await dialog.waitFor();
   await statusIs("stopped");
+
+  // ---- 允许脚本领取和标记邮箱：默认关闭，只在验证令牌时能打开，打开后多一条领取示例 ----
+  const claim = dialog.getByRole("switch", { name: "允许脚本领取和标记邮箱" });
+  const claimHint = dialog.locator("[data-local-api-claim-hint]");
+  const claimExample = examples.filter({ hasText: "/api/accounts/claim" });
+  eq(await claim.getAttribute("aria-checked"), "false", "领取开关默认关闭");
+  assert(!(await claim.isDisabled()), "验证令牌时可以打开");
+  const claimText = await claimHint.innerText();
+  assert(claimText.includes("访问密钥") && claimText.includes("默认关闭"), "说明写着访问密钥、默认关闭：" + claimText);
+  eq(await examples.count(), 4, "开关关着时示例还是 4 条");
+  eq(await claimExample.count(), 0, "开关关着时没有领取示例");
+  await claim.click();
+  eq(await claim.getAttribute("aria-checked"), "true", "打开了领取开关");
+  await dialog.getByText("有还没保存的改动", { exact: false }).waitFor();
+  eq(await examples.count(), 5, "打开后多一条示例");
+  const command = (secret) => 'curl -X POST -H "Authorization: Bearer ' + secret + '" http://127.0.0.1:18765/api/accounts/claim';
+  eq(await examples.nth(4).innerText(), command("访问密钥"), "领取示例排在最后，访问密钥没显示时只写占位");
+  await dialog.getByRole("button", { name: "复制「领取一个未用邮箱」的命令" }).click();
+  eq(await lastCopied(), command(KEY), "复制出来带真实的访问密钥");
+  await dialog.getByRole("button", { name: "显示访问密钥" }).click();
+  eq(await examples.nth(4).innerText(), command(KEY), "点了显示以后示例里写真实的访问密钥");
+  // 不验证：开关关掉并置灰，说明写只认访问密钥，领取示例消失
+  await dialog.getByRole("radio", { name: /^不验证/ }).check();
+  eq(await claim.getAttribute("aria-checked"), "false", "选不验证时开关关掉");
+  assert(await claim.isDisabled(), "不验证时开关置灰");
+  assert((await claimHint.innerText()).includes("只认访问密钥"), "说明写只认访问密钥：" + await claimHint.innerText());
+  eq(await claimExample.count(), 0, "领取示例消失");
+  // 切回验证令牌：不会自己打开；打开并保存，再打开窗口仍是开着的
+  await dialog.getByRole("radio", { name: /^验证令牌/ }).check();
+  eq(await claim.getAttribute("aria-checked"), "false", "切回验证令牌时不会自己打开");
+  await claim.click();
+  await save.click();
+  await until(async () => (await saved()).settings.allowClaim === true, "保存了领取开关");
+  eq((await saved()).settings.auth, "token", "保存的验证方式");
+  await dialog.getByText("有还没保存的改动", { exact: false }).waitFor({ state: "detached" });
+  await dialog.getByRole("button", { name: "关闭" }).last().click();
+  await dialog.waitFor({ state: "hidden" });
+  await openEntry();
+  await dialog.waitFor();
+  await statusIs("stopped");
+  eq(await claim.getAttribute("aria-checked"), "true", "再打开窗口仍是开着的");
+  eq(await claimExample.count(), 1, "领取示例还在");
 
   await entryIs("stopped");
 

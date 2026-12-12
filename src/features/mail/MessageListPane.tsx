@@ -26,7 +26,7 @@ import { EmptyState } from "./EmptyState";
 import { MailSearchBar } from "./MailSearchBar";
 import { onlyPeriod, sinceFor, toMailQuery } from "./mailSearch";
 import { MailTime } from "./MailTime";
-import { copyLatestCode, copyMailCode, RowVerification } from "./MailVerification";
+import { copyLatestCode, copyLatestLink, copyMailCode, RowVerification } from "./MailVerification";
 import { ReceiveSettingsDialog } from "./ReceiveSettingsDialog";
 import { ReceiveStrips } from "./ReceiveJobStrip";
 import { useJobStatus, useMarkAllRead, useMarkSeen, useReader, useReceiveCurrent, useStartReceive } from "./useMailbox";
@@ -42,7 +42,7 @@ import { useClockValue } from "@/hooks/useMinuteClock";
 const NO_MAIL: MailRow[] = [];
 const PAGE_SIZE = 50;
 /** 邮件列表容器上写明可以用的键，读屏能读出来 */
-const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailCopyLatestCode", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
+const LIST_KEYS = (["mailNext", "mailPrev", "mailToggleSeen", "mailCopyCode", "mailCopyLatestCode", "mailCopyLatestLink", "mailDelete"] as const).map((id) => ariaShortcut(shortcutDef(id), isMac)).join(" ");
 /** 复制最新验证码的按键，按平台写，例如 ⇧C 或 Shift+C */
 const LATEST_KEY = comboText(shortcutDef("mailCopyLatestCode").combos[0], isMac);
 const WATCH_KEY_TEXT = comboText(shortcutDef("mailWatch").combos[0], isMac);
@@ -103,6 +103,12 @@ export function MessageListPane() {
   useShortcut("mailCopyLatestCode", () => {
     if (!members.length) { toast.info(t("shortcuts.noScope")); return; }
     void copyLatest();
+  });
+  // 复制当前范围最新的验证链接：Shift+L、命令面板共用
+  const copyLatestLinkHere = () => copyLatestLink({ scope, folder, recipient, query, aliases: aliases ?? [], onReceive: receiver.receiveIncoming });
+  useShortcut("mailCopyLatestLink", () => {
+    if (!members.length) { toast.info(t("shortcuts.noScope")); return; }
+    void copyLatestLinkHere();
   });
   // 等验证码：收取下拉菜单、Shift+R、命令面板共用。全局收取进行中照样可以开始
   const watching = useWatchStatus((s) => s !== null).data ?? false;

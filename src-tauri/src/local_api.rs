@@ -1,7 +1,9 @@
 //! 本地 API 的网络部分：监听端口，把每个请求交给核心库处理。
 //!
-//! 谁能读什么、怎么验证令牌，都在核心库的 `local_api` 里；这里只管连接的建立、限量和关闭。
+//! 谁能读什么、怎么验证令牌，都在核心库的 `local_api` 里；这里只管连接的建立、限量和关闭，
+//! 以及告诉核心库「有没有请求体」「哪些账号正在检测」，领取和标记以后限频通知界面。
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -49,6 +51,8 @@ const SEND_RATE_MIN: u64 = 256 * 1024;
 const FILE_CHUNK: usize = 64 * 1024;
 /// 停止监听时，给正在处理的请求留的收尾时间。保存设置要等它，所以不能长。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 领取、标记改了已用标记以后通知界面，最多这么久一次：脚本连续领取时界面不至于一直在刷新。
+const ACCOUNTS_NOTICE_GAP: Duration = Duration::from_millis(300);
 
 type ReplyBody = BoxBody<Bytes, std::io::Error>;
 
@@ -113,7 +117,11 @@ pub async fn apply(state: &Arc<AppState>, changed: Changed) -> LocalApiStatus {
                 let (stop, stopped) = watch::channel(false);
                 let context = Arc::new(Context {
                     api: server.api.clone(),
-                    refresher: Refresher { state: state.clone(), changed },
+                    refresher: Refresher {
+                        state: state.clone(),
+                        accounts: Throttle::new(changed.clone(), ACCOUNTS_NOTICE_GAP),
+                        changed,
+                    },
                     state: state.clone(),
                     settings,
                 });
@@ -170,10 +178,52 @@ struct Context {
     refresher: Refresher,
 }
 
+/// 限频的通知：`gap` 内最多发一次，期间再来的合并成窗口结束时的一次，最后一次改动一定通知到。
+struct Throttle {
+    changed: Changed,
+    gap: Duration,
+    /// 冷却到什么时候，以及冷却期内是不是已经排好了窗口结束时的那一次
+    gate: Mutex<(Option<tokio::time::Instant>, bool)>,
+}
+
+impl Throttle {
+    fn new(changed: Changed, gap: Duration) -> Arc<Self> {
+        Arc::new(Self { changed, gap, gate: Mutex::new((None, false)) })
+    }
+
+    fn notify(self: &Arc<Self>) {
+        let now = tokio::time::Instant::now();
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        match *gate {
+            // 冷却期内：还没排上就排一次，到期时发；已经排上了就并进那一次
+            (Some(until), queued) if now < until => {
+                if !queued {
+                    gate.1 = true;
+                    let this = Arc::clone(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(until).await;
+                        *this.gate.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (Some(tokio::time::Instant::now() + this.gap), false);
+                        (this.changed)();
+                    });
+                }
+            }
+            _ => {
+                *gate = (Some(now + self.gap), false);
+                drop(gate);
+                (self.changed)();
+            }
+        }
+    }
+}
+
 /// 接口带 `refresh=1` 时由它去收取：按这个邮箱自己的代理设置做一次增量收取，结束后通知界面。
+/// 领取和标记也经它拿到正在检测的账号、通知界面账号变了。
 struct Refresher {
     state: Arc<AppState>,
     changed: Changed,
+    /// 领取、标记以后的通知，限频
+    accounts: Arc<Throttle>,
 }
 
 impl MailRefresher for Refresher {
@@ -192,6 +242,14 @@ impl MailRefresher for Refresher {
             changed();
             result.map_err(|e| e.to_string())
         })
+    }
+
+    fn probing(&self) -> HashSet<i64> {
+        self.state.probing_ids()
+    }
+
+    fn accounts_changed(&self) {
+        self.accounts.notify();
     }
 }
 
@@ -272,6 +330,9 @@ async fn answer(
     let text = |name: header::HeaderName| {
         request.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
     };
+    // 带了请求体：写接口据此回 400（参数要写在地址里），读接口不看它
+    let has_body = text(header::CONTENT_LENGTH).and_then(|length| length.trim().parse::<u64>().ok()).is_some_and(|length| length > 0)
+        || request.headers().contains_key(header::TRANSFER_ENCODING);
     let call = ApiRequest {
         method: request.method().as_str().to_owned(),
         path: request.uri().path().to_owned(),
@@ -280,6 +341,7 @@ async fn answer(
         host: text(header::HOST),
         origin: text(header::ORIGIN),
         fetch_site: text(header::HeaderName::from_static("sec-fetch-site")),
+        has_body,
     };
     if call.path == "/api/attachment" {
         // 附件要先从邮箱服务器取回，再发给调用方：这个连接可以多占一会儿
@@ -291,20 +353,23 @@ async fn answer(
                 deadline.send_replace(fetch_by.min(tokio::time::Instant::now() + send_time(file.len)));
                 match file_response(file).await {
                     Ok(response) => response,
-                    Err(_) => json_response(ApiResponse {
-                        status: 500,
-                        body: serde_json::json!({ "ok": false, "error": { "code": "internal", "message": "读取临时文件失败" } }),
-                    }),
+                    Err(_) => json_response(
+                        ApiResponse {
+                            status: 500,
+                            body: serde_json::json!({ "ok": false, "error": { "code": "internal", "message": "读取临时文件失败" } }),
+                        },
+                        "GET",
+                    ),
                 }
             }
-            Err(response) => json_response(response),
+            Err(response) => json_response(response, "GET"),
         };
     }
     let reply = context
         .api
         .handle(&context.state.core, &context.settings, &call, &context.refresher)
         .await;
-    json_response(reply)
+    json_response(reply, local_api::allowed_method(&call.path))
 }
 
 /// 发 `len` 字节最多给多久：至少 60 秒，按每秒 256 KiB 估算。
@@ -312,7 +377,8 @@ fn send_time(len: u64) -> Duration {
     SEND_TIME_MIN.max(Duration::from_secs(len / SEND_RATE_MIN))
 }
 
-fn json_response(ApiResponse { status, body }: ApiResponse) -> Response<ReplyBody> {
+/// JSON 应答。`allow` 是这个路径该用的请求方法，405 时写进 Allow 头（见 `local_api::allowed_method`）。
+fn json_response(ApiResponse { status, body }: ApiResponse, allow: &'static str) -> Response<ReplyBody> {
     let full = Full::new(Bytes::from(body.to_string())).map_err(|never| match never {}).boxed();
     let mut response = Response::new(full);
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -323,7 +389,7 @@ fn json_response(ApiResponse { status, body }: ApiResponse) -> Response<ReplyBod
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     match status {
         401 => drop(headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))),
-        405 => drop(headers.insert(header::ALLOW, HeaderValue::from_static("GET"))),
+        405 => drop(headers.insert(header::ALLOW, HeaderValue::from_static(allow))),
         _ => {}
     }
     response
@@ -519,7 +585,16 @@ mod tests {
         }
 
         async fn apply_on(&self, host: &str, enabled: bool, port: u16, auth: LocalApiAuth) -> LocalApiStatus {
-            let settings = LocalApiSettings { enabled, host: host.into(), port, auth, key: KEY.into() };
+            self.apply_with(host, enabled, port, auth, false).await
+        }
+
+        /// 同上，另外指定领取和标记的开关。
+        async fn apply_claim(&self, enabled: bool, port: u16, auth: LocalApiAuth, allow_claim: bool) -> LocalApiStatus {
+            self.apply_with("127.0.0.1", enabled, port, auth, allow_claim).await
+        }
+
+        async fn apply_with(&self, host: &str, enabled: bool, port: u16, auth: LocalApiAuth, allow_claim: bool) -> LocalApiStatus {
+            let settings = LocalApiSettings { enabled, host: host.into(), port, auth, key: KEY.into(), allow_claim };
             self.state.core.save_local_api_settings(settings).unwrap();
             let counter = self.changed.clone();
             let changed: Changed = Arc::new(move || {
@@ -600,6 +675,70 @@ mod tests {
         .await;
         assert_eq!(scripted.status, 403);
         assert_eq!(get(port, "/nothing").await.status, 404);
+    }
+
+    #[tokio::test]
+    async fn 领取和标记只认带访问密钥的post且写成以后通知界面() {
+        let f = Fixture::new();
+        let port = free_port().await;
+        assert!(f.apply_claim(true, port, LocalApiAuth::Token, true).await.running);
+        let claim = format!("/api/accounts/claim?token={KEY}");
+        // 用 GET 调：405，Allow 写明该用 POST
+        let wrong = get(port, &claim).await;
+        assert_eq!(wrong.status, 405);
+        assert!(wrong.head.contains("allow: post"), "{}", wrong.head);
+        // 参数放进请求体（curl -d、requests.post(data=…)）：400，不悄悄从全部邮箱里领
+        let form = send(
+            port,
+            &format!("POST {claim} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 7\r\n\r\ngroup=x"),
+        )
+        .await;
+        assert_eq!((form.status, form.body["error"]["code"].as_str()), (400, Some("bad_request")));
+        let chunked = send(
+            port,
+            &format!("POST {claim} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n7\r\ngroup=x\r\n0\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(chunked.status, 400);
+        // 唯一的邮箱刚导入、还没检测：领不到，说明原因，不通知界面
+        let empty_post = |target: String| format!("POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
+        let none = send(port, &empty_post(claim.clone())).await;
+        assert_eq!((none.status, none.body["reason"].as_str()), (409, Some("notReady")), "{}", none.body);
+        assert_eq!(f.changed.load(Ordering::SeqCst), 0);
+        // 标为已用：写库、通知界面
+        let marked = send(port, &empty_post(format!("/api/accounts/used?email={EMAIL}&used=1&token={KEY}"))).await;
+        assert_eq!(marked.status, 200, "{}", marked.body);
+        assert_eq!(marked.body, serde_json::json!({ "ok": true, "email": EMAIL, "used": true }));
+        assert_eq!(f.changed.load(Ordering::SeqCst), 1, "写成以后通知界面");
+        let account = f.state.core.find_account_by_email(EMAIL).unwrap().unwrap();
+        assert!(account.used_at.is_some());
+        // 开关关着时：带着访问密钥才告诉他没打开
+        assert!(f.apply_claim(true, port, LocalApiAuth::Token, false).await.running);
+        assert_eq!(send(port, &empty_post(claim.clone())).await.status, 403);
+        assert_eq!(send(port, &empty_post("/api/accounts/claim".into())).await.status, 401);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn 账号变了的通知三百毫秒内合并() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        let throttle = Throttle::new(
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            ACCOUNTS_NOTICE_GAP,
+        );
+        for _ in 0..5 {
+            throttle.notify();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1, "第一次立刻发，其余的先攒着");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "窗口结束时把攒着的合并成一次");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "没有新的改动就不再发");
+        throttle.notify();
+        assert_eq!(count.load(Ordering::SeqCst), 3, "冷却过了立刻发");
     }
 
     /// 像别的程序那样，带着"允许重复使用地址"的选项去绑回环地址上的同一个端口。

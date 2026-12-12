@@ -17,7 +17,7 @@ export type ShortcutGroup = "general" | "mail" | "accounts" | "palette";
 
 export type ShortcutId =
   | "palette" | "help" | "focusSearch" | "accountSearch" | "receive" | "mailWatch"
-  | "mailNext" | "mailPrev" | "mailOpen" | "mailToggleSeen" | "mailCopyCode" | "mailCopyLatestCode" | "mailDelete" | "mailSelectPage" | "mailMenu"
+  | "mailNext" | "mailPrev" | "mailOpen" | "mailToggleSeen" | "mailCopyCode" | "mailCopyLatestCode" | "mailCopyLatestLink" | "mailDelete" | "mailSelectPage" | "mailMenu"
   | "accountTakeNext" | "accountMove" | "accountExtend" | "accountSelectAll" | "accountCopy" | "accountEdit" | "accountRemove" | "accountCollapse"
   | "paletteMove" | "paletteRun" | "paletteClose";
 
@@ -82,6 +82,8 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "mailCopyCode", group: "mail", combos: [{ key: "c", areas: MAIL_AREAS }], dispatch: true },
   // 复制最新验证码作用于整个范围、不是当前这封：和 R 一样不限区域，在侧栏点了邮箱就能按
   { id: "mailCopyLatestCode", group: "mail", combos: [{ key: "c", shift: true }], dispatch: true },
+  // 复制最新验证链接：和 Shift+C 同一条规则，不限区域
+  { id: "mailCopyLatestLink", group: "mail", combos: [{ key: "l", shift: true }], dispatch: true },
   { id: "mailDelete", group: "mail", combos: [{ key: "Delete", areas: MAIL_AREAS }, { key: "Backspace", areas: MAIL_AREAS }], dispatch: true },
   { id: "mailSelectPage", group: "mail", combos: [{ key: "a", mod: true, areas: MAIL_LIST }], dispatch: false },
   { id: "mailMenu", group: "mail", combos: [{ key: "F10", shift: true, areas: MAIL_LIST }, { key: "ContextMenu", areas: MAIL_LIST }], dispatch: false },

@@ -1,11 +1,12 @@
 // 使用 Node 22.18+：pnpm test:latest-code
-// 一键复制最新验证码的取数规则、相对时间、等验证码的几条界面规则，以及它们用到的文案。
+// 一键复制最新验证码和最新验证链接的取数规则、复制记录（等验证码的跳过名单）、相对时间、等验证码的几条界面规则，以及它们用到的文案。
 import test from "node:test";
 import assert from "node:assert/strict";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
-import { LATEST_CODE_WINDOW, NoRecentCode, codeSource, findLatestCode, latestCodeRequest, pickLatestCode } from "../src/features/mail/latestCode.ts";
+import { LATEST_CODE_WINDOW, NoRecentCode, NoRecentLink, codeSource, findLatestCode, findLatestLink, latestCodeRequest, pickLatestCode, pickLatestLink } from "../src/features/mail/latestCode.ts";
 import { STALE_CODE_MS, ageKey, isStaleCode, mailAge } from "../src/lib/mailTime.ts";
 import { WATCH_ACCOUNTS, WATCH_DEFAULT, WATCH_SECONDS, formatLeft, pickSeconds, watchBlock } from "../src/features/mail/codeWatch.ts";
+import { isCodeCopied, markCodeCopied, markLinkUsed, recentCopiedIds, useCopiedCodes } from "../src/features/mail/copiedCodes.ts";
 
 const scope = { kind: "accounts", ids: [3] };
 const row = (id, over = {}) => ({
@@ -41,6 +42,43 @@ test("取第一封认出了验证码的，只有验证链接的跳过；一封�
     await assert.rejects(findLatestCode(async (...a) => { pages.push(a); return { total: 500, items }; }, args), (error) => error instanceof NoRecentCode && error.message === "没有找到验证码");
     assert.equal(pages.length, 1, "20 封里没有就不再往后翻");
   }
+});
+
+test("取第一封认出了验证链接的，同时带验证码的也算；一封都没有时抛 NoRecentLink，不翻页", async () => {
+  const rows = [row(9, { code: "604815" }), row(8), row(7, { code: "111111", link: "https://example.com/both" }), row(6, { link: "https://example.com/only" })];
+  assert.equal(pickLatestLink(rows)?.id, 7, "只有验证码的跳过，同时带验证码的也算");
+  assert.equal(pickLatestLink(rows.slice(3))?.link, "https://example.com/only");
+  assert.equal(pickLatestLink([]), null);
+  const calls = [];
+  const list = async (...args) => { calls.push(args); return { total: 99, items: rows }; };
+  const args = { scope, folder: "sent", recipient: "shop@example.com", query: null };
+  const found = await findLatestLink(list, args);
+  assert.equal(found.link, "https://example.com/both");
+  assert.deepEqual(calls, [latestCodeRequest(args)], "和复制最新验证码查同一批，只查一次");
+  for (const items of [[], [row(1, { code: "222222" }), row(2)]]) {
+    const pages = [];
+    await assert.rejects(findLatestLink(async (...a) => { pages.push(a); return { total: 500, items }; }, args), (error) => error instanceof NoRecentLink && error.message === "没有找到验证链接");
+    assert.equal(pages.length, 1, "20 封里没有就不再往后翻");
+  }
+});
+
+test("复制或打开过验证链接的邮件进等待的跳过名单，但不算复制过验证码", () => {
+  useCopiedCodes.setState({ ids: new Set(), handled: new Set() });
+  markLinkUsed(11);
+  markCodeCopied(12);
+  markLinkUsed(13);
+  assert.deepEqual(recentCopiedIds(), [11, 12, 13], "等验证码时三封都跳过，按先后排");
+  assert.equal(isCodeCopied(11), false, "只复制了链接：验证码标签不变淡，Shift+C 不提醒之前复制过");
+  assert.equal(isCodeCopied(12), true);
+  // 再记一次挪到最后；只取最近的若干封
+  markLinkUsed(11);
+  assert.deepEqual(recentCopiedIds(), [12, 13, 11]);
+  assert.deepEqual(recentCopiedIds(2), [13, 11]);
+  // 每份最多记 500 封，超过了忘掉最早的
+  for (let id = 1000; id < 1600; id++) markLinkUsed(id);
+  assert.equal(useCopiedCodes.getState().handled.size, 500);
+  assert.equal(recentCopiedIds(1)[0], 1599);
+  assert.equal(isCodeCopied(12), true, "跳过名单满了不影响验证码那份");
 });
 
 test("提示里的来自：寄给别名或加号地址时写那个地址，寄给邮箱本身时不写", () => {
@@ -111,7 +149,18 @@ test("用到的文案都写了，需要插值的地方带着变量", () => {
   assert.notEqual(latest.receive, zh.mail.fetchShort, "提示里的按钮和工具条上的收取按钮叫法不同，读屏和验收脚本分得清");
   const watch = zh.mail.watch;
   for (const k of ["menu", "hint", "waiting", "cancel", "earlier", "copy", "timeout", "timeoutHint", "failed", "retry", "startFailed"]) assert.ok(watch[k], "mail.watch." + k);
-  for (const k of ["minutes", "tooMany", "many", "dropped", "clockHint"]) assert.ok(watch[k].includes("{{count}}"), "mail.watch." + k);
+  for (const k of ["minutes", "tooMany", "many", "dropped", "clockHint", "clockHintCode"]) assert.ok(watch[k].includes("{{count}}"), "mail.watch." + k);
   assert.ok(watch.left.includes("{{time}}") && watch.found.includes("{{code}}"));
   assert.ok(zh.mail.codeCopiedBefore && zh.mail.codeCopyNamedAgain.includes("{{code}}") && zh.mail.codeCopied.includes("{{code}}"));
+  // 验证链接：一键复制和等到链接时的提示
+  const link = zh.mail.latestLink;
+  for (const k of ["copied", "none", "noneHint", "stale"]) assert.ok(link[k], "mail.latestLink." + k);
+  assert.notEqual(link.stale, latest.stale, "较早的提醒写明是链接");
+  for (const k of ["waitingAny", "foundLink", "copyLink", "waitCode", "timeoutAny", "timeoutAnyHint"]) assert.ok(watch[k], "mail.watch." + k);
+  assert.ok(watch.waitingAny.includes("验证链接") && !watch.waiting.includes("验证链接"), "只等验证码时等待条不提链接");
+  assert.ok(watch.hint.includes("验证链接") && watch.clockHint.includes("验证链接"));
+  // 超时的提示按等的是什么写：验证码或验证链接都等时提链接，只等验证码时不提
+  assert.ok(watch.timeoutAny.includes("验证链接") && watch.timeoutAnyHint.includes("验证链接"), "等验证码或验证链接超时时提链接");
+  for (const k of ["timeout", "timeoutHint", "clockHintCode"]) assert.ok(!watch[k].includes("验证链接"), "只等验证码超时时不提链接：mail.watch." + k);
+  assert.ok(!zh.commands.items.copyLatestLink.keywords.includes("otp"), "otp 只指验证码");
 });

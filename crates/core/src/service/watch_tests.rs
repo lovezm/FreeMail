@@ -28,10 +28,17 @@ struct Mail {
     to: Option<&'static str>,
     seen: bool,
     code: bool,
+    /// 正文里带一个认得出的验证链接
+    link: bool,
 }
 
 fn code_mail(age: i64) -> Mail {
-    Mail { age, to: None, seen: false, code: true }
+    Mail { age, to: None, seen: false, code: true, link: false }
+}
+
+/// 只有验证链接、没有验证码的邮件。
+fn link_mail(age: i64) -> Mail {
+    Mail { code: false, link: true, ..code_mail(age) }
 }
 
 /// 假的来源收一次时做什么。
@@ -65,6 +72,14 @@ struct FakeSource {
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
+fn body(mail: &Mail, n: usize) -> String {
+    match (mail.code, mail.link) {
+        (true, _) => format!("你的验证码是 {}，10 分钟内有效。", 300_000 + n),
+        (false, true) => "点击下面的按钮完成注册".into(),
+        (false, false) => "正文".into(),
+    }
+}
+
 /// 直接存进本机，返回邮件编号（按存入先后递增）。
 fn save(store: &Store, account: &Account, mails: &[Mail]) -> Vec<i64> {
     let fetched: Vec<FetchedMail> = mails
@@ -84,8 +99,11 @@ fn save(store: &Store, account: &Account, mails: &[Mail]) -> Vec<i64> {
                 }],
                 received_at: NOW - mail.age,
                 seen: mail.seen,
-                body: if mail.code { format!("你的验证码是 {}，10 分钟内有效。", 300_000 + n) } else { "正文".into() },
-                html: None,
+                body: body(mail, n),
+                // 和 store/mail.rs 测试里认得出的写法一样
+                html: mail.link.then(|| {
+                    format!(r#"<p>{}</p><a href="https://example.test/activate?k=n{n}">激活账号</a>"#, body(mail, n))
+                }),
                 complete: true,
                 inline_images: vec![],
                 attachments: None,
@@ -125,6 +143,7 @@ impl FakeSource {
             targets: self.accounts.clone(),
             recipient: None,
             skip: vec![],
+            want: WatchWant::Any,
             deadline: self.begin + Duration::from_secs(seconds),
         }
     }
@@ -484,4 +503,88 @@ async fn 给了收件地址时只等寄给它的() {
     let to: Vec<String> = mail.recipients.unwrap_or_default().into_iter().map(|r| r.address).collect();
     assert_eq!(to, ["shop@example.com"]);
     assert_eq!(source.elapsed(), 6000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 只有验证链接也算等到() {
+    let source = FakeSource::new(1);
+    let account = &source.accounts[0];
+    // 开始前半分钟到的、没读的只带链接的邮件：直接算等到
+    let ids = save(&source.store, account, &[link_mail(30 * SECOND)]);
+    let (_stop, halted) = signal::channel(None);
+    let (mail, earlier) = found(run(&source, &source.plan(60), halted.clone()).await.0);
+    assert_eq!((mail.id, earlier, mail.code.as_deref()), (ids[0], true, None));
+    assert!(mail.link.as_deref().is_some_and(|link| link.starts_with("https://example.test/activate?k=n")), "{:?}", mail.link);
+    assert!(source.calls.lock().unwrap().is_empty());
+
+    // 复制过那一封：接着等，第 5 秒收下来的只带链接的邮件第 6 秒等到
+    source.script(0, vec![Step::Nothing, Step::Save(vec![link_mail(10 * SECOND)])]);
+    let plan = WatchPlan { skip: ids, ..source.plan(60) };
+    let (mail, earlier) = found(run(&source, &plan, halted).await.0);
+    assert!(!earlier);
+    assert_eq!(mail.code, None);
+    assert!(mail.link.is_some());
+    assert_eq!(source.elapsed(), 6000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 同一拍里验证码优先() {
+    let source = FakeSource::new(1);
+    // 同一次收下来：较旧的验证码邮件、较新的只带链接的邮件。按时间排在前面的是链接那封
+    source.script(0, vec![Step::Nothing, Step::Save(vec![code_mail(20 * SECOND), link_mail(5 * SECOND)])]);
+    let (_stop, halted) = signal::channel(None);
+    let (mail, earlier) = found(run(&source, &source.plan(60), halted).await.0);
+    assert!(!earlier);
+    assert!(mail.code.is_some(), "等到的是验证码那封：{mail:?}");
+    assert_eq!(mail.received_at, NOW - 20 * SECOND);
+    assert_eq!(source.elapsed(), 6000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn 开始前查到时验证码优先于链接() {
+    let source = FakeSource::new(1);
+    let ids = save(&source.store, &source.accounts[0], &[code_mail(40 * SECOND), link_mail(10 * SECOND)]);
+    let (_stop, halted) = signal::channel(None);
+    let (mail, _) = found(run(&source, &source.plan(60), halted.clone()).await.0);
+    assert_eq!(mail.id, ids[0], "链接那封更新，也先取验证码那封");
+    // 验证码那封复制过：退回链接那封
+    let plan = WatchPlan { skip: vec![ids[0]], ..source.plan(60) };
+    let (mail, earlier) = found(run(&source, &plan, halted).await.0);
+    assert_eq!((mail.id, earlier), (ids[1], true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn 只要验证码时跳过只有链接的() {
+    let source = FakeSource::new(1);
+    save(&source.store, &source.accounts[0], &[link_mail(30 * SECOND)]);
+    // 开始前的链接邮件、第 0 秒收下来的链接邮件都不算；第 5 秒收下来的验证码第 6 秒等到
+    source.script(0, vec![Step::Save(vec![link_mail(5 * SECOND)]), Step::Save(vec![code_mail(SECOND)])]);
+    let (_stop, halted) = signal::channel(None);
+    let plan = WatchPlan { want: WatchWant::Code, ..source.plan(60) };
+    let (mail, earlier) = found(run(&source, &plan, halted).await.0);
+    assert!(!earlier);
+    assert!(mail.code.is_some());
+    assert_eq!(source.elapsed(), 6000);
+    assert_eq!(source.calls_of(0), [0, 5000]);
+
+    // 头一回收完以后又收下来一封六分钟前的链接邮件：只等验证码时不算时间太早的，验证码或链接都等时算
+    for (want, skipped) in [(WatchWant::Code, 0), (WatchWant::Any, 1)] {
+        let source = FakeSource::new(1);
+        source.script(0, vec![Step::Nothing, Step::Save(vec![link_mail(6 * MINUTE)])]);
+        let (_stop, halted) = signal::channel(None);
+        let plan = WatchPlan { want, ..source.plan(12) };
+        let (outcome, _) = run(&source, &plan, halted).await;
+        assert!(matches!(outcome, WatchOutcome::Timeout { skipped: n } if n == skipped), "{want:?}：{outcome:?}");
+    }
+}
+
+#[test]
+fn 等待目标只认两种写法() {
+    assert_eq!(WatchWant::parse("code"), Some(WatchWant::Code));
+    assert_eq!(WatchWant::parse("any"), Some(WatchWant::Any));
+    for text in ["link", "CODE", "", " any"] {
+        assert_eq!(WatchWant::parse(text), None, "{text:?}");
+    }
+    assert_eq!(WatchWant::default(), WatchWant::Any);
+    assert_eq!(serde_json::to_value(WatchWant::Code).unwrap(), "code");
 }

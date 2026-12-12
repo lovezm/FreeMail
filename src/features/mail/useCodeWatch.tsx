@@ -1,17 +1,19 @@
 // 等验证码在界面这一侧：开始、取消、记住时长，以及收到 mail://watch 事件以后怎么办。
 // 等待状态放在 react-query 缓存里（WATCH_KEY）：界面刷新后先用 mailWatchStatus 恢复，之后靠每秒一次的事件更新。
+// 等到的可能是验证码，也可能是只有验证链接的邮件；只等到链接时提示里另给「接着等验证码」。
 
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import i18n from "@/i18n";
-import { api, type AccountDto, type MailAlias, type MailRow, type WatchEvent, type WatchStatus } from "@/ipc";
+import { api, type AccountDto, type MailAlias, type MailRow, type WatchEvent, type WatchStatus, type WatchWant } from "@/ipc";
 import { ACCOUNTS_KEY } from "@/hooks/useAccounts";
 import { ALIASES_KEY } from "@/features/aliases/useAliases";
 import { showError, toAppError } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
 import { pickSeconds, WATCH_DEFAULT } from "./codeWatch";
-import { markCodeCopied, recentCopiedIds } from "./copiedCodes";
-import { copyMailCode, showCodeToast } from "./MailVerification";
+import { markCodeCopied, markLinkUsed, recentCopiedIds } from "./copiedCodes";
+import { openMailLink } from "./MailLinks";
+import { copyMailCode, copyVerifyLink, showCodeToast, showLinkToast } from "./MailVerification";
 import { NO_SEARCH } from "./mailSearch";
 import { membersOf, openMailFromNotice, scopeOf, useReader } from "./useMailbox";
 
@@ -27,7 +29,7 @@ function rememberSeconds(seconds: number) {
   try { localStorage.setItem(SECONDS_KEY, String(seconds)); } catch { /* 存不下就只在这次用 */ }
 }
 
-interface WatchRequest { ids: number[]; seconds: number; recipient: string | null }
+interface WatchRequest { ids: number[]; seconds: number; recipient: string | null; want: WatchWant }
 /** 上一次等的是什么，「重新等待」按它再来一次。界面没发起的（刷新前开始的）从进度事件里补上 */
 let lastRequest: WatchRequest | null = null;
 /** 开始命令还没回来：连按两次 Shift+R 不发两次 */
@@ -52,15 +54,19 @@ export async function startWatch(qc: QueryClient, request: WatchRequest) {
   if (starting) return;
   starting = true;
   rememberSeconds(request.seconds);
+  // 先记下这一次：开始前就到了的邮件一开始就能等到，等到的事件可能比开始命令的结果先到，
+  // 那时「接着等验证码」「重新等待」要拿到的是这一次的参数。没能开始就退回去
+  const previous = lastRequest;
+  lastRequest = request;
   try {
-    const status = await api.mailWatchStart(request.ids, request.seconds, request.recipient, recentCopiedIds());
-    lastRequest = request;
+    const status = await api.mailWatchStart(request.ids, request.seconds, request.recipient, recentCopiedIds(), request.want);
     if (!ended.has(status.id)) {
       // 还在路上的状态查询可能比开始命令更晚返回：丢掉它的结果
       void qc.cancelQueries({ queryKey: WATCH_KEY });
       qc.setQueryData(WATCH_KEY, status);
     }
   } catch (e) {
+    lastRequest = previous;
     showError(e, i18n.t("mail.watch.startFailed"));
     // 已经在等（比如刷新界面前开始的）：把等待条找回来
     if (toAppError(e).code === "busy") void qc.invalidateQueries({ queryKey: WATCH_KEY });
@@ -69,10 +75,11 @@ export async function startWatch(qc: QueryClient, request: WatchRequest) {
   }
 }
 
-/** 组件里用：返回 start(邮箱, 秒数, 收件地址) */
+/** 组件里用：返回 start(邮箱, 秒数, 收件地址, 等什么)，不给等什么时验证码或验证链接都算 */
 export function useStartWatch() {
   const qc = useQueryClient();
-  return (ids: number[], seconds: number, recipient: string | null) => void startWatch(qc, { ids, seconds, recipient });
+  return (ids: number[], seconds: number, recipient: string | null, want: WatchWant = "any") =>
+    void startWatch(qc, { ids, seconds, recipient, want });
 }
 
 export function cancelWatch(qc: QueryClient) {
@@ -100,7 +107,7 @@ export function openFoundMail(qc: QueryClient, mail: MailRow) {
   void qc.invalidateQueries({ queryKey: ACCOUNTS_KEY });
 }
 
-/** 「重新等待」按钮：照上一次的邮箱、时长和收件地址再等一次 */
+/** 「重新等待」按钮：照上一次的邮箱、时长、收件地址和等待目标再等一次 */
 function retryAction(qc: QueryClient) {
   const again = lastRequest;
   return again ? { label: i18n.t("mail.watch.retry"), onClick: () => void startWatch(qc, again) } : undefined;
@@ -123,10 +130,10 @@ export function handleWatchEvent(qc: QueryClient, event: WatchEvent) {
   void qc.cancelQueries({ queryKey: WATCH_KEY });
   if (event.state === "running") {
     if (ended.has(event.id)) return;
-    const { id, ids, recipient, seconds, left, dropped } = event;
-    const status: WatchStatus = { id, ids, recipient, seconds, left, dropped };
+    const { id, ids, recipient, seconds, left, want, dropped } = event;
+    const status: WatchStatus = { id, ids, recipient, seconds, left, want, dropped };
     qc.setQueryData(WATCH_KEY, status);
-    lastRequest = { ids, seconds, recipient };
+    lastRequest = { ids, seconds, recipient, want };
     return;
   }
   markEnded(event.id);
@@ -142,19 +149,44 @@ export function handleWatchEvent(qc: QueryClient, event: WatchEvent) {
     case "found": {
       const { mail, code, copied, earlier } = event;
       openFoundMail(qc, mail);
-      if (copied) markCodeCopied(mail.id);
-      // 别的平台没有在后台复制：提示里的「复制」本身就是一次点击，有的网页视图只在这时允许写剪贴板
-      showCodeToast({ row: mail, aliases: qc.getQueryData<MailAlias[]>(ALIASES_KEY) ?? [], copied, earlier,
-        onCopy: copied ? undefined : () => void copyMailCode(code, mail.id) });
+      const aliases = qc.getQueryData<MailAlias[]>(ALIASES_KEY) ?? [];
+      if (code) {
+        if (copied) markCodeCopied(mail.id);
+        // 别的平台没有在后台复制：提示里的「复制」本身就是一次点击，有的网页视图只在这时允许写剪贴板
+        showCodeToast({ row: mail, aliases, copied, earlier, onCopy: copied ? undefined : () => void copyMailCode(code, mail.id) });
+        return;
+      }
+      const link = mail.link;
+      if (!link) return;
+      if (copied) markLinkUsed(mail.id);
+      // 只等到验证链接：macOS 上已经在后台复制好，主按钮用浏览器打开；别的平台主按钮复制，靠这次点击写剪贴板。
+      // 副按钮照上一次的邮箱、时长、收件地址接着等，只是这回只等验证码。这封也记进跳过名单：
+      // 关了「打开邮件时标为已读」时它还是未读，不记的话之后再等验证码或验证链接，会马上又把它当成刚到的
+      const request = lastRequest;
+      showLinkToast({
+        row: mail, aliases, copied, earlier,
+        action: copied
+          ? { label: t("mail.openLink"), onClick: () => { markLinkUsed(mail.id); openMailLink(link); } }
+          : { label: t("mail.watch.copyLink"), onClick: () => void copyVerifyLink(link, mail.id) },
+        cancel: request ? {
+          label: t("mail.watch.waitCode"),
+          onClick: () => { markLinkUsed(mail.id); void startWatch(qc, { ...request, want: "code" }); },
+        } : undefined,
+      });
       return;
     }
-    case "timeout":
-      toast.info(t("mail.watch.timeout"), {
+    case "timeout": {
+      // 按这次等的是什么来写。lastRequest 随每秒的进度事件更新，超时这时就是刚结束的这一次
+      const codeOnly = lastRequest?.want === "code";
+      toast.info(t(codeOnly ? "mail.watch.timeout" : "mail.watch.timeoutAny"), {
         id: "code-watch", duration: 10_000,
-        description: event.skipped > 0 ? t("mail.watch.clockHint", { count: event.skipped }) : t("mail.watch.timeoutHint"),
+        description: event.skipped > 0
+          ? t(codeOnly ? "mail.watch.clockHintCode" : "mail.watch.clockHint", { count: event.skipped })
+          : t(codeOnly ? "mail.watch.timeoutHint" : "mail.watch.timeoutAnyHint"),
         action: retryAction(qc),
       });
       return;
+    }
     case "failed":
       toast.error(t("mail.watch.failed"), {
         id: "code-watch", duration: 15_000,

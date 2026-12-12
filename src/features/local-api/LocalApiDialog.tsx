@@ -59,13 +59,14 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
   }, [key, needsToken, keyOk, email]);
 
   const port = Number(form?.port);
-  const dirty = !!form && !!saved && (form.enabled !== saved.enabled || form.host.trim() !== saved.host || port !== saved.port || form.auth !== saved.auth || key !== saved.key);
+  const dirty = !!form && !!saved && (form.enabled !== saved.enabled || form.host.trim() !== saved.host || port !== saved.port || form.auth !== saved.auth
+    || key !== saved.key || form.allowClaim !== saved.allowClaim);
   const base = form ? localApiBase({ host: form.host.trim() || "127.0.0.1", port: Number.isInteger(port) ? port : 0 }) : "";
   const sample = email.includes("@") ? email : "user@example.com";
   const shownToken = needsToken ? (token || t("localApi.tokenPlaceholder")) : null;
-  // copied 是点复制时真正复制的地址，不写就是显示的那个
+  // copied 是点复制时真正复制的地址，不写就是显示的那个；copyLabel 是复制按钮的叫法，不写是「复制…的地址」
   const ready = !needsToken || !!token;
-  const examples: { label: string; url: string; copied?: string; ready: boolean; hint?: string }[] = [
+  const examples: { label: string; url: string; copied?: string; ready: boolean; hint?: string; copyLabel?: string }[] = [
     { label: t("localApi.exampleLatest"), url: localApiUrl(base, "/api/mails/latest", sample, shownToken), ready },
     { label: t("localApi.exampleRefresh"), url: localApiUrl(base, "/api/mails/latest", sample, shownToken, "&refresh=1"), ready },
     { label: t("localApi.exampleList"), url: localApiUrl(base, "/api/mails", sample, shownToken, "&limit=20"), ready },
@@ -78,6 +79,19 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
     ready: keyOk,
     hint: t("localApi.exampleAccountsHint"),
   });
+  // 领取一个未用邮箱：只在打开了开关时列出。和邮箱清单一样，没点「显示」时只写占位，复制时带真实的访问密钥
+  const claimCommand = (secret: string) => `curl -X POST -H "Authorization: Bearer ${secret}" ${base}/api/accounts/claim`;
+  if (needsToken && form?.allowClaim) {
+    const label = t("localApi.exampleClaim");
+    examples.push({
+      label,
+      url: claimCommand(showKey && key ? key : t("localApi.keyPlaceholder")),
+      copied: claimCommand(key),
+      ready: keyOk,
+      hint: t("localApi.exampleClaimHint"),
+      copyLabel: t("localApi.copyCommand", { name: label }),
+    });
+  }
 
   async function copy(text: string) {
     try { await api.copySensitive(text); toast.success(t("localApi.copied")); }
@@ -149,12 +163,20 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
             <div role="radiogroup" aria-label={t("localApi.auth")} className="grid gap-2 border-t pt-4">
               <span className="text-sm font-medium">{t("localApi.auth")}</span>
               {(["token", "none"] as const).map((mode) => <label key={mode} className="flex cursor-pointer items-start gap-2 text-[13px]">
-                <input type="radio" name={ids + "auth"} className="mt-1 accent-primary" checked={form.auth === mode} onChange={() => set("auth", mode)} />
+                <input type="radio" name={ids + "auth"} className="mt-1 accent-primary" checked={form.auth === mode}
+                  onChange={() => { setError(""); setForm((f) => f && { ...f, auth: mode, allowClaim: mode === "none" ? false : f.allowClaim }); }} />
                 <span><span className="font-medium">{t("localApi.authMode." + mode)}</span>
                   <span className="block text-xs leading-relaxed text-muted-foreground">{t("localApi.authHint." + mode)}</span></span>
               </label>)}
               {form.auth === "none" && <p role="alert" className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive">
                 <TriangleAlert className="mt-px size-4 shrink-0" />{t("localApi.openWarning")}</p>}
+            </div>
+
+            {/* 打破只读要用户自己打开：只认访问密钥本身，不验证时置灰 */}
+            <div className="flex items-center justify-between gap-3 border-t pt-4">
+              <div><Label htmlFor={ids + "claim"} className={cn(!needsToken && "text-muted-foreground")}>{t("localApi.allowClaim")}</Label>
+                <p data-local-api-claim-hint className="mt-1 text-xs leading-relaxed text-muted-foreground">{t(needsToken ? "localApi.allowClaimHint" : "localApi.allowClaimOff")}</p></div>
+              <Switch id={ids + "claim"} checked={form.allowClaim} disabled={!needsToken} onCheckedChange={(on) => set("allowClaim", on)} />
             </div>
 
             <div className="space-y-1.5 border-t pt-4">
@@ -189,7 +211,8 @@ export function LocalApiDialog({ onClose, onReturnFocus }: { onClose(): void; on
               <span className="text-xs text-muted-foreground">{example.label}</span>
               <div className="flex items-center gap-1.5">
                 <code data-local-api-example className="min-w-0 flex-1 break-all rounded-md border bg-muted/30 px-2 py-1.5 font-mono text-[11px] select-text">{example.url}</code>
-                <Button type="button" variant="outline" size="icon-sm" disabled={!example.ready} aria-label={t("localApi.copyUrl", { name: example.label })} title={t("localApi.copyUrl", { name: example.label })} onClick={() => void copy(example.copied ?? example.url)}><Copy /></Button>
+                <Button type="button" variant="outline" size="icon-sm" disabled={!example.ready} aria-label={example.copyLabel ?? t("localApi.copyUrl", { name: example.label })}
+                  title={example.copyLabel ?? t("localApi.copyUrl", { name: example.label })} onClick={() => void copy(example.copied ?? example.url)}><Copy /></Button>
               </div>
               {example.hint && <p className="text-xs leading-relaxed text-muted-foreground">{example.hint}</p>}
             </li>)}</ul>

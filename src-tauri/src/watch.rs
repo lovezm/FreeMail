@@ -1,7 +1,8 @@
 //! 等验证码的外壳：同一时间只等一个、把进度推给界面、等到以后在 macOS 上直接复制并按设置发通知。
+//! 等到的可以是验证码，也可以是只有验证链接的邮件；有验证码时复制验证码，只有链接时复制链接。
 //! 什么时候收、怎么判断等到了在核心库的 `service/watch.rs`。
 //!
-//! 验证码不写进日志；事件只发给自己的界面，内容和列表里本来显示的一样。
+//! 验证码和链接不写进日志；事件只发给自己的界面，内容和列表里本来显示的一样。系统通知不写链接。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -13,7 +14,7 @@ use freemail_core::model::{Account, AccountState, now_ms};
 use freemail_core::receive::{FolderView, MailFilter, MailPage, MailRow, MailScope};
 use freemail_core::service::watch::{
     Halt, WATCH_ACCOUNTS, WATCH_SECONDS, WATCH_SKIP_LIMIT, WatchFailure, WatchOutcome, WatchPlan, WatchProgress,
-    WatchSource, watch_code,
+    WatchSource, WatchWant, watch_code,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -108,6 +109,8 @@ pub struct WatchStatus {
     pub seconds: u64,
     /// 还剩多少秒（向上取整）
     pub left: u64,
+    /// 等什么："code" 只要验证码，"any" 验证码或验证链接都行
+    pub want: WatchWant,
     /// 收不了、已经不再等的邮箱
     pub dropped: Vec<WatchFailure>,
 }
@@ -117,8 +120,9 @@ pub struct WatchStatus {
 #[serde(tag = "state", rename_all = "camelCase")]
 enum WatchEvent {
     Running(WatchStatus),
-    /// 等到了。`copied` 表示已经在后台复制好（只有 macOS 会这样做）
-    Found { id: String, mail: MailRow, code: String, copied: bool, earlier: bool },
+    /// 等到了。`code` 为空表示只等到验证链接，链接在 `mail.link` 里。
+    /// `copied` 表示已经在后台复制好（只有 macOS 会这样做）：有验证码复制验证码，没有就复制链接
+    Found { id: String, mail: MailRow, code: Option<String>, copied: bool, earlier: bool },
     Timeout { id: String, skipped: usize },
     Cancelled { id: String },
     Failed { id: String, reason: String, errors: Vec<WatchFailure> },
@@ -131,13 +135,20 @@ struct Request {
     seconds: u64,
     recipient: Option<String>,
     skip: Vec<i64>,
+    want: WatchWant,
 }
 
 fn lock(state: &AppState) -> MutexGuard<'_, Option<Watching>> {
     state.code_watch.slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn check_request(mut ids: Vec<i64>, seconds: u64, recipient: Option<String>, skip: Vec<i64>) -> CommandResult<Request> {
+fn check_request(
+    mut ids: Vec<i64>,
+    seconds: u64,
+    recipient: Option<String>,
+    skip: Vec<i64>,
+    want: Option<String>,
+) -> CommandResult<Request> {
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
@@ -156,7 +167,11 @@ fn check_request(mut ids: Vec<i64>, seconds: u64, recipient: Option<String>, ski
     if recipient.as_ref().is_some_and(|text| text.chars().count() > RECIPIENT_MAX) {
         return Err(AppError::new("invalid", format!("收件地址最多 {RECIPIENT_MAX} 个字")));
     }
-    Ok(Request { ids, seconds, recipient, skip })
+    let want = match want.as_deref() {
+        None => WatchWant::Any,
+        Some(text) => WatchWant::parse(text).ok_or_else(|| AppError::new("invalid", "等待目标只能是 code 或 any"))?,
+    };
+    Ok(Request { ids, seconds, recipient, skip, want })
 }
 
 /// 占住等验证码的位置。整个过程拿着锁：恢复备份那边先设标记、再拿这把锁发停止信号，两边不会错过对方。
@@ -175,6 +190,7 @@ fn claim(state: &AppState, request: &Request) -> CommandResult<(WatchStatus, sig
         recipient: request.recipient.clone(),
         seconds: request.seconds,
         left: request.seconds,
+        want: request.want,
         dropped: Vec::new(),
     };
     *slot = Some(Watching { status: status.clone(), stop });
@@ -246,9 +262,14 @@ impl WatchSource for Source {
     }
 }
 
-/// 在后台把验证码写进剪贴板。只在 macOS 上做（带敏感标记）；别的平台的网页视图只认用户的点击，界面上给「复制」按钮。
-fn copy_in_background(code: &str) -> bool {
-    crate::mail_clipboard::write_sensitive(code).is_ok()
+/// 在后台把验证码或链接写进剪贴板。只在 macOS 上做（带敏感标记）；别的平台的网页视图只认用户的点击，界面上给「复制」按钮。
+fn copy_in_background(text: &str) -> bool {
+    crate::mail_clipboard::write_sensitive(text).is_ok()
+}
+
+/// 等到以后后台复制什么：有验证码复制验证码，只有链接时复制链接。链接最长 2048，在敏感复制的上限以内。
+fn copied_text(mail: &MailRow) -> Option<&str> {
+    mail.code.as_deref().or(mail.link.as_deref())
 }
 
 async fn run(app: AppHandle, state: Arc<AppState>, id: String, plan: WatchPlan, halted: signal::Receiver<Option<Halt>>) {
@@ -263,9 +284,8 @@ async fn run(app: AppHandle, state: Arc<AppState>, id: String, plan: WatchPlan, 
     finish(&state, &id);
     let event = match outcome {
         WatchOutcome::Found { mail, earlier } => {
-            let code = mail.code.clone().unwrap_or_default();
-            let copied = copy_in_background(&code);
-            let event = WatchEvent::Found { id, mail: mail.clone(), code, copied, earlier };
+            let copied = copied_text(&mail).is_some_and(copy_in_background);
+            let event = WatchEvent::Found { id, mail: mail.clone(), code: mail.code.clone(), copied, earlier };
             let _ = app.emit(EVENT_MAIL_WATCH, event);
             crate::auto_receive::notify_mail(&app, &state, &mail);
             return;
@@ -283,8 +303,9 @@ async fn run(app: AppHandle, state: Arc<AppState>, id: String, plan: WatchPlan, 
     let _ = app.emit(EVENT_MAIL_WATCH, event);
 }
 
-/// 开始等验证码：盯着 1 到 10 个邮箱，等 60、180 或 300 秒。`skip` 是这次运行里已经复制过验证码的邮件，
-/// 开始前查到它们不算等到。立即返回状态，进度和结果走 `mail://watch` 事件。
+/// 开始等验证码：盯着 1 到 10 个邮箱，等 60、180 或 300 秒。`skip` 是这次运行里已经复制过验证码、
+/// 复制或打开过验证链接的邮件，开始前查到它们不算等到。`want` 是 "code"（只要验证码）或 "any"（默认，
+/// 验证码或验证链接都行）。立即返回状态，进度和结果走 `mail://watch` 事件。
 #[tauri::command]
 pub async fn mail_watch_start(
     app: AppHandle,
@@ -293,8 +314,9 @@ pub async fn mail_watch_start(
     seconds: u64,
     recipient: Option<String>,
     skip: Option<Vec<i64>>,
+    want: Option<String>,
 ) -> CommandResult<WatchStatus> {
-    let request = check_request(ids, seconds, recipient, skip.unwrap_or_default())?;
+    let request = check_request(ids, seconds, recipient, skip.unwrap_or_default(), want)?;
     // 顺带核对这些邮箱都还在
     let targets = state.core.receive_targets(&MailScope::Accounts { ids: request.ids.clone() })?;
     let (status, halted) = claim(&state, &request)?;
@@ -302,6 +324,7 @@ pub async fn mail_watch_start(
         targets,
         recipient: request.recipient,
         skip: request.skip,
+        want: request.want,
         deadline: tokio::time::Instant::now() + Duration::from_secs(request.seconds),
     };
     let state = Arc::clone(state.inner());
@@ -331,33 +354,50 @@ mod tests {
     }
 
     fn request(ids: &[i64]) -> Request {
-        check_request(ids.to_vec(), 180, None, vec![]).unwrap()
+        check_request(ids.to_vec(), 180, None, vec![], None).unwrap()
     }
 
     #[test]
     fn 开始参数要核对() {
-        let ok = check_request(vec![3, 1, 3, 2], 60, Some("  shop@example.com ".into()), vec![7]).unwrap();
-        assert_eq!(ok, Request { ids: vec![1, 2, 3], seconds: 60, recipient: Some("shop@example.com".into()), skip: vec![7] });
-        assert_eq!(check_request(vec![1], 300, Some("   ".into()), vec![]).unwrap().recipient, None, "空白当作没给");
+        let ok = check_request(vec![3, 1, 3, 2], 60, Some("  shop@example.com ".into()), vec![7], None).unwrap();
+        assert_eq!(
+            ok,
+            Request {
+                ids: vec![1, 2, 3],
+                seconds: 60,
+                recipient: Some("shop@example.com".into()),
+                skip: vec![7],
+                want: WatchWant::Any
+            }
+        );
+        assert_eq!(check_request(vec![1], 300, Some("   ".into()), vec![], None).unwrap().recipient, None, "空白当作没给");
         let code = |r: CommandResult<Request>| r.unwrap_err().message;
-        assert_eq!(code(check_request(vec![], 60, None, vec![])), "请先选中要等的邮箱");
-        assert_eq!(code(check_request((1..=11).collect(), 60, None, vec![])), "等验证码一次最多 10 个邮箱");
-        assert!(check_request((1..=10).collect(), 60, None, vec![]).is_ok());
-        assert!(check_request([1; 30].to_vec(), 60, None, vec![]).is_ok(), "去重以后只剩一个");
+        assert_eq!(code(check_request(vec![], 60, None, vec![], None)), "请先选中要等的邮箱");
+        assert_eq!(code(check_request((1..=11).collect(), 60, None, vec![], None)), "等验证码一次最多 10 个邮箱");
+        assert!(check_request((1..=10).collect(), 60, None, vec![], None).is_ok());
+        assert!(check_request([1; 30].to_vec(), 60, None, vec![], None).is_ok(), "去重以后只剩一个");
         for seconds in [0, 59, 61, 120, 600] {
-            assert_eq!(code(check_request(vec![1], seconds, None, vec![])), "等待时长只能是 1、3 或 5 分钟", "{seconds}");
+            assert_eq!(code(check_request(vec![1], seconds, None, vec![], None)), "等待时长只能是 1、3 或 5 分钟", "{seconds}");
         }
-        assert!(check_request(vec![1], 180, None, vec![0; 200]).is_ok());
-        assert_eq!(code(check_request(vec![1], 180, None, vec![0; 201])), "要跳过的邮件最多 200 封");
+        assert!(check_request(vec![1], 180, None, vec![0; 200], None).is_ok());
+        assert_eq!(code(check_request(vec![1], 180, None, vec![0; 201], None)), "要跳过的邮件最多 200 封");
         let long = format!("{}@example.com", "a".repeat(320));
-        assert_eq!(code(check_request(vec![1], 180, Some(long), vec![])), "收件地址最多 320 个字");
+        assert_eq!(code(check_request(vec![1], 180, Some(long), vec![], None)), "收件地址最多 320 个字");
+        // 等待目标：不给时验证码或链接都行
+        let want = |text: Option<&str>| check_request(vec![1], 60, None, vec![], text.map(str::to_owned));
+        assert_eq!(want(None).unwrap().want, WatchWant::Any);
+        assert_eq!(want(Some("code")).unwrap().want, WatchWant::Code);
+        assert_eq!(want(Some("any")).unwrap().want, WatchWant::Any);
+        for text in ["link", "CODE", ""] {
+            assert_eq!(code(want(Some(text))), "等待目标只能是 code 或 any", "{text:?}");
+        }
     }
 
     #[test]
     fn 同一时间只等一个且结束后放开() {
         let (_dir, state) = app();
         let (first, _halted) = claim(&state, &request(&[1])).unwrap();
-        assert_eq!((first.seconds, first.left, first.ids.as_slice()), (180, 180, &[1][..]));
+        assert_eq!((first.seconds, first.left, first.ids.as_slice(), first.want), (180, 180, &[1][..], WatchWant::Any));
         let busy = claim(&state, &request(&[2])).unwrap_err();
         assert_eq!((busy.code.as_str(), busy.message.as_str()), ("busy", "已经在等验证码了，先取消再重新开始"));
         // 编号不对的结束不清掉正在等的
@@ -512,10 +552,32 @@ mod tests {
 
     #[test]
     fn 事件的写法和界面约定的一致() {
-        let status = WatchStatus { id: "watch-1".into(), ids: vec![1], recipient: None, seconds: 60, left: 59, dropped: vec![] };
+        let status = WatchStatus {
+            id: "watch-1".into(),
+            ids: vec![1],
+            recipient: None,
+            seconds: 60,
+            left: 59,
+            want: WatchWant::Code,
+            dropped: vec![],
+        };
         let running = serde_json::to_value(WatchEvent::Running(status)).unwrap();
         assert_eq!(running["state"], "running");
         assert_eq!(running["left"], 59);
+        assert_eq!(running["want"], "code");
+        // 只等到链接：code 是 null，链接在 mail.link 里
+        let found = serde_json::to_value(WatchEvent::Found {
+            id: "watch-1".into(),
+            mail: mail(None, Some("https://example.com/verify?t=1")),
+            code: None,
+            copied: false,
+            earlier: true,
+        })
+        .unwrap();
+        assert_eq!(found["state"], "found");
+        assert_eq!(found["code"], serde_json::Value::Null);
+        assert_eq!(found["mail"]["link"], "https://example.com/verify?t=1");
+        assert_eq!(found["earlier"], true);
         let timeout = serde_json::to_value(WatchEvent::Timeout { id: "watch-1".into(), skipped: 2 }).unwrap();
         assert_eq!(timeout, serde_json::json!({ "state": "timeout", "id": "watch-1", "skipped": 2 }));
         let failed = serde_json::to_value(WatchEvent::Failed {
@@ -525,5 +587,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(failed["errors"][0]["accountId"], 3);
+    }
+
+    fn mail(code: Option<&str>, link: Option<&str>) -> MailRow {
+        use freemail_core::receive::FolderKind;
+        MailRow {
+            id: 9,
+            account_id: 1,
+            email: "user1@example.com".into(),
+            folder: "INBOX".into(),
+            kind: FolderKind::Inbox,
+            subject: "请确认你的邮箱地址".into(),
+            sender: "no-reply@example.com".into(),
+            recipients: None,
+            received_at: 0,
+            seen: false,
+            code: code.map(str::to_owned),
+            link: link.map(str::to_owned),
+            attachment_count: Some(0),
+        }
+    }
+
+    #[test]
+    fn 后台复制有验证码时复制验证码只有链接时复制链接() {
+        let link = "https://example.com/verify?t=1";
+        assert_eq!(copied_text(&mail(Some("482913"), Some(link))), Some("482913"));
+        assert_eq!(copied_text(&mail(None, Some(link))), Some(link));
+        assert_eq!(copied_text(&mail(None, None)), None);
     }
 }

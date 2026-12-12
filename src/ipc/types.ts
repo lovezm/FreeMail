@@ -632,6 +632,8 @@ export interface LocalApiSettings {
   auth: LocalApiAuth;
   /** 访问密钥：本身能读所有邮箱，也用来算每个邮箱的单独令牌 */
   key: string;
+  /** 允许带访问密钥的脚本领取和标记邮箱（POST）。默认关闭；不验证时保存会被关掉 */
+  allowClaim: boolean;
 }
 export interface LocalApiStatus {
   running: boolean;
@@ -711,6 +713,8 @@ export interface InlineMailImage { cid: string; dataUrl: string }
 
 /** 收不了、已经不再等的一个邮箱 */
 export interface WatchFailure { accountId: number; email: string; message: string }
+/** 等什么：code 只要验证码；any 验证码或验证链接都行（同一批里验证码优先） */
+export type WatchWant = "code" | "any";
 /** 正在等的那一次 */
 export interface WatchStatus {
   id: string;
@@ -722,15 +726,18 @@ export interface WatchStatus {
   seconds: number;
   /** 还剩多少秒 */
   left: number;
+  /** 等什么 */
+  want: WatchWant;
   dropped: WatchFailure[];
 }
 /**
- * mail://watch 事件：进行中每秒一次；结束时一次。found 的 copied 表示后台已经复制好（只有 macOS 会），
+ * mail://watch 事件：进行中每秒一次；结束时一次。found 的 code 只等到验证链接时为空，链接从 mail.link 读；
+ * copied 表示后台已经复制好（只有 macOS 会；有验证码复制验证码，没有就复制链接），
  * earlier 表示这封是开始等待前就收下来的；timeout 的 skipped 是符合条件、但邮件时间太早没算进来的封数
  */
 export type WatchEvent =
   | ({ state: "running" } & WatchStatus)
-  | { id: string; state: "found"; mail: MailRow; code: string; copied: boolean; earlier: boolean }
+  | { id: string; state: "found"; mail: MailRow; code: string | null; copied: boolean; earlier: boolean }
   | { id: string; state: "timeout"; skipped: number }
   | { id: string; state: "cancelled" }
   | { id: string; state: "failed"; reason: string; errors: WatchFailure[] };

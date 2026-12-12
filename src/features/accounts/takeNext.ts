@@ -1,5 +1,6 @@
 // 取下一个未用邮箱的规则：侧栏怎么分桶、哪些邮箱能取、在哪个范围里按什么顺序挑。
 // 纯函数，Node 测试直接引用（tests/account-used.test.mjs），所以除了同样是纯函数的 lib/account.ts 只用类型导入。
+// 本地 API 的领取接口在 Rust 里照同样的规则挑号（crates/core/src/take.rs），两边共用 tests/fixtures/take-next-cases.json。
 import type { AccountDto } from "@/ipc/types";
 import { receiveFailed } from "../../lib/account.ts";
 

@@ -4,10 +4,12 @@ mod mail;
 mod alias;
 mod attachment;
 pub(crate) mod backup;
+mod claim;
 pub(crate) mod forward;
 mod proxy;
 
 pub(crate) use attachment::AttachmentState;
+pub use claim::{Claim, Claimed};
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

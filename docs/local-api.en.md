@@ -4,7 +4,7 @@
 
 When enabled, scripts on this computer or on the same network can read the mail FreeMail has already fetched with a single GET request: all they pass is the mailbox address. It is meant for automation, such as picking up verification codes or feeding mail into your own tools. FreeMail recognizes verification codes and verification links on its own and the API returns them directly, so a script does not have to parse message bodies; a request can also wait until new mail arrives before it answers. [Back to the user guide](../README.en.md)
 
-- Read-only: the API cannot send or delete mail and never changes read status.
+- Read-only for mail: the API cannot send or delete mail and never changes read status. With "Allow scripts to claim and mark mailboxes" turned on, the access key can also claim an unused mailbox and mark or unmark mailboxes as used; see "Claiming and marking".
 - Off by default. It listens on `0.0.0.0:18765` and requires a token unless you change that.
 - The service runs only while FreeMail is open. Closing the window quits the app and stops the API. With the keep-in-tray setting on (in the send and receive settings), closing the window leaves FreeMail running in the background, and the API stays available.
 
@@ -22,7 +22,7 @@ A listen address of `0.0.0.0` means every network interface of this computer, so
 
 Right-click an account and choose the copy local API address action to get a complete URL for that mailbox's latest message, with its own token included. The copied URL uses `127.0.0.1`; when calling from another device, replace it with this computer's LAN address.
 
-The usage section at the bottom of the settings window lists a few example addresses you can copy directly. When a token is required, it also lists the full mailbox list: until you choose to show the access key, that address carries only a placeholder in its place, while copying it gives the address with the real access key, which can read every mailbox. The hint below it says so too: give it only to scripts you trust, do not open it in a browser (it would stay in the browsing history), and do not send it to anyone.
+The usage section at the bottom of the settings window lists a few example addresses you can copy directly. When a token is required, it also lists the full mailbox list: until you choose to show the access key, that address carries only a placeholder in its place, while copying it gives the address with the real access key, which can read every mailbox. The hint below it says so too: give it only to scripts you trust, do not open it in a browser (it would stay in the browsing history), and do not send it to anyone. With "Allow scripts to claim and mark mailboxes" also turned on, there is one more example: a curl command that claims an unused mailbox. It too shows only a placeholder, while the copied command carries the real access key and can claim a mailbox and mark it as used, so give it only to scripts you trust and do not send it to anyone.
 
 ## Authentication
 
@@ -30,7 +30,7 @@ The settings hold a single **access key**. It is generated the first time you op
 
 | Token | What it can read | How to get it |
 | --- | --- | --- |
-| The access key itself | Every mailbox, and the mailbox list | Copy it from the settings |
+| The access key itself | Every mailbox, and the mailbox list; with the claim switch on, it can also claim and mark mailboxes (see "Claiming and marking") | Copy it from the settings |
 | A per-mailbox token | That one mailbox only | Computed from the access key and the address, as described below |
 
 Pass the token in the `token` query parameter or in an `Authorization: Bearer <token>` header. If both are present, the header wins.
@@ -85,7 +85,7 @@ curl 'http://127.0.0.1:18765/api/mails/latest?email=user@example.com'
 
 ## Endpoints
 
-Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. On failure `ok` is `false`, with `error.code` and `error.message`. Error messages are in Chinese; rely on the status code and `error.code` in scripts.
+The endpoints that read mail and the mailbox list are GET; the two endpoints that claim and mark mailboxes accept only POST and are off by default. Every endpoint answers with UTF-8 JSON. On success `ok` is `true`. On failure `ok` is `false`, with `error.code` and `error.message`. Error messages are in Chinese; rely on the status code and `error.code` in scripts.
 
 | Path | Purpose |
 | --- | --- |
@@ -97,12 +97,14 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `/api/link?email=` | The verification link from the newest message that has one |
 | `/api/attachment?email=&id=&part=` | Download one attachment of a message; the answer is the file itself. See "Downloading attachments" |
 | `/api/accounts` | The mailbox list, which can be filtered by group, status, and used mark. Accepts only the access key itself |
+| `/api/accounts/claim` | POST. Claim an unused mailbox and mark it as used. Accepts only the access key itself and must be turned on first; see "Claiming and marking" |
+| `/api/accounts/used?email=&used=` | POST. Mark a mailbox as used, or clear the mark. Accepts only the access key itself and must be turned on first; see "Claiming and marking" |
 
 ### Parameters
 
 | Parameter | Used by | Meaning |
 | --- | --- | --- |
-| `email` | Every mail endpoint; required | A mailbox address, an address registered in the alias book, a plus address, any address at a domain registered as a whole, or `*@domain` itself. Case-insensitive. A plus sign in the address may be written as `+` or `%2B`. See "Aliases, plus addresses, and domain mail". |
+| `email` | Every mail endpoint, marking; required | A mailbox address, an address registered in the alias book, a plus address, any address at a domain registered as a whole, or `*@domain` itself. Case-insensitive. A plus sign in the address may be written as `+` or `%2B`. See "Aliases, plus addresses, and domain mail". Marking accepts only the mailbox's own address |
 | `token` | Required when authentication is on | The access key, or this mailbox's token |
 | `folder` | All but "one specific message" | `all` (default: Inbox plus Junk), `inbox`, `junk`, or `sent`. `sent` is not allowed when `email` is an alias, plus address, or domain address; see "Aliases, plus addresses, and domain mail" |
 | `limit` | List | Messages per page, 1 to 100, default 20 |
@@ -115,10 +117,10 @@ Every endpoint is a GET and answers with UTF-8 JSON. On success `ok` is `true`. 
 | `since` | All but "one specific message" | Only messages dated after it; a message dated exactly at it does not count. A millisecond timestamp; seconds are accepted too |
 | `has` | List, latest | `code` keeps only messages with a recognized verification code, `link` only those with a verification link |
 | `wait` | Latest, code, link | How many seconds to wait when nothing matches, 0 to 60, where `0` means no waiting; see "Waiting for new mail" |
-| `group` | Mailbox list | Only mailboxes in this group. ASCII letters in the group name are case-insensitive and surrounding spaces are ignored; a group that does not exist gives 404. Write a plus sign in the group name as `%2B`, or it is read as a space |
-| `ungrouped` | Mailbox list | `1` keeps only mailboxes in no group; cannot be combined with `group` |
+| `group` | Mailbox list, claiming | Only mailboxes in this group (claim only from this group). ASCII letters in the group name are case-insensitive and surrounding spaces are ignored; a group that does not exist gives 404. Write a plus sign in the group name as `%2B`, or it is read as a space |
+| `ungrouped` | Mailbox list, claiming | `1` keeps only mailboxes in no group (claims only from them); cannot be combined with `group` |
 | `status` | Mailbox list | Only mailboxes in this state: `new`, `ok`, `auth_required`, or `error`; see "Mailbox list" |
-| `used` | Mailbox list | `1` keeps only mailboxes marked as used, `0` only unused ones |
+| `used` | Mailbox list; marking, required | In the list: `1` keeps only mailboxes marked as used, `0` only unused ones. When marking: `1` marks as used, `0` clears the mark |
 
 Messages are ordered newest first. Filters can be combined; a message must satisfy all of them.
 
@@ -381,7 +383,7 @@ Mailboxes are listed in the order they were added.
 | `status` | The mailbox state, matching the interface: `new` not checked yet, `ok` working, `auth_required` needs to sign in again, `error` failed. While the interface shows the channel being checked, this is still the state from before the check. A fetch that confirms the sign-in credential is invalid (an IMAP login rejected or no saved password, or a revoked Microsoft refresh token) also turns it to `auth_required`, and a successful fetch turns it back to `ok`, even from `error` or `new` |
 | `note` | The account note, or `null`. Every script holding the access key can read it, so keep passwords and similar secrets out of notes |
 | `autoReceive` | Whether automatic background fetching is on |
-| `used` | Whether the mailbox is marked as used in the interface (from the context menu, or automatically when N takes it). The API is read-only and does not give the time of the mark |
+| `used` | Whether the mailbox is marked as used (from the context menu or automatically when N takes it in the interface, or by a script through the claim and mark endpoints). The time of the mark is not given; scripts can change the mark with the claim and mark endpoints, see "Claiming and marking" |
 | `unread` | Unread messages in Inbox plus Junk, not counting sent mail. This is not the number in the sidebar, which counts only mail that arrived since the mailbox was last opened |
 | `lastReceiveOkAt` | When this mailbox was last fetched successfully (Unix milliseconds), or `null` if never. Manual fetches, automatic fetches, waiting for a code in the interface, and `refresh=1` in the API all update it |
 
@@ -397,15 +399,127 @@ curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=Signups' -
 - `status` must be lowercase; anything else gives 400.
 - `used=1` (or `true`) keeps only used mailboxes and `used=0` (or `false`) only unused ones; any other value gives 400, and an empty value is the same as leaving it out.
 
+### Claiming and marking
+
+A signup script often needs an unused mailbox first and wants to tell FreeMail once it has used it. With the switch on, two POST endpoints do that:
+
+- `POST /api/accounts/claim` picks the first ready, unused mailbox in sidebar order, marks it as used, and returns its address. Scripts claiming at the same time always get different mailboxes, and a claim never collides with pressing N in the interface (the interface says the mailbox was just claimed by a script and lets you take another).
+- `POST /api/accounts/used?email=…&used=1` marks one mailbox as used; `used=0` clears the mark.
+
+**The switch** is in the Local API service settings: turn on "Allow scripts to claim and mark mailboxes" and choose Save and apply. It is off by default. Once it is on, the usage section at the bottom of the settings window lists one more example, a command that claims an unused mailbox; the copied command carries the real access key.
+
+- Only the access key itself is accepted: a per-mailbox token gets 401. Without authentication these endpoints always answer 403, and the switch cannot be turned on (saving with "No authentication" turns it off).
+- With the switch off, a request carrying the access key gets 403 saying where to turn it on; a request without the access key only ever gets 401, so it cannot tell whether the switch is on.
+- After restoring a backup, this switch is turned off along with the service itself and has to be turned on again on that computer.
+
+**Parameters go in the URL only**, and they must be written exactly. Each of the following gives 400 instead of quietly claiming from all mailboxes:
+
+- the request has a body (`curl -d`, `requests.post(data=…)`, and the like);
+- an unknown parameter name (say `grp` instead of `group`);
+- an empty or blank value (say `group=$GROUP` with an empty variable);
+- the same parameter given more than once.
+
+The endpoints that read mail and the mailbox list are lenient about these (an empty value counts as missing and extra parameters are ignored); these two write endpoints are not. Error messages never echo the parameter names or values from the request.
+
+#### Claiming
+
+| Parameter | Meaning |
+| --- | --- |
+| `group` | Claim only from this group; the name is matched the same way as in the mailbox list. A group that does not exist gives 404 |
+| `ungrouped` | `1` claims only from mailboxes in no group; cannot be combined with `group`. `0` is the same as leaving it out |
+
+With neither, the claim is made from all mailboxes. Claims follow sidebar order: groups first in their sidebar order, mailboxes in no group last, and the sidebar order within each group. This differs from the mailbox list, which is in the order mailboxes were added. These mailboxes are skipped: used ones, ones not checked yet (`new`), ones whose channel is being checked, ones in a bad state (`auth_required`, `error`), and ones whose most recent fetch failed with no successful check since. The rules match pressing N in the interface.
+
+```bash
+curl -X POST -H 'Authorization: Bearer ACCESS_KEY' 'http://127.0.0.1:18765/api/accounts/claim'
+```
+
+```json
+{
+  "ok": true,
+  "email": "user@example.com",
+  "group": "Signups",
+  "aliases": ["sample-alias9x@icloud.com"]
+}
+```
+
+`group` is the name of the mailbox's group, or `null`; `aliases` are the alias addresses that belong to the mailbox. The mailbox is already marked as used, and FreeMail's sidebar shows it right away.
+
+When nothing can be claimed the answer is 409:
+
+```json
+{
+  "ok": false,
+  "error": { "code": "none_available", "message": "这个范围里没有能直接用的未用邮箱：都在待检测、正在检测、状态异常或最近一次收取失败" },
+  "reason": "notReady",
+  "total": 6,
+  "counts": { "used": 1, "probing": 1, "pending": 2, "problem": 1, "receiveFailed": 1 }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | `empty` the range holds no mailbox; `allUsed` every mailbox is used; `notReady` some are unused but none is ready |
+| `total` | How many mailboxes the range holds |
+| `counts` | How many mailboxes could not be claimed for each reason: `used` used, `probing` being checked, `pending` not checked yet, `problem` bad state, `receiveFailed` most recent fetch failed. Each mailbox counts once, checked in this order |
+
+For `notReady`, check those mailboxes in FreeMail (when N finds nothing, its notice offers to check them); once they pass, they can be claimed. A 409 gives counts only, never addresses.
+
+#### Marking
+
+| Parameter | Meaning |
+| --- | --- |
+| `email` | Required. Only the mailbox's own address; aliases, plus addresses, and domain addresses are not accepted. Case-insensitive |
+| `used` | Required. `1` (or `true`) marks as used, `0` (or `false`) clears the mark |
+
+```bash
+curl -X POST -H 'Authorization: Bearer ACCESS_KEY' 'http://127.0.0.1:18765/api/accounts/used?email=user@example.com&used=1'
+```
+
+```json
+{ "ok": true, "email": "user@example.com", "used": true }
+```
+
+`email` is spelled the way FreeMail stores it. Marking an already used mailbox keeps the first time it was marked, as in the interface; the time is not returned. An unknown mailbox (or an alias) gives 404.
+
+#### Things to keep in mind
+
+- **The used mark belongs to the account.** Aliases such as Apple hidden addresses all hang off the same iCloud account, so claiming it once marks the whole account, with every hidden address, as used. If you need to use addresses separately, keep track in your script instead of using these endpoints.
+- **If the connection drops, the mailbox may already be claimed.** When FreeMail has written the claim but the answer never reaches the script, the script does not know which mailbox it got. Compare `/api/accounts?used=1` before and after claiming, or find the mailbox in the interface and clear its mark. FreeMail never puts a claimed mailbox back on its own.
+- Encode non-ASCII group names. With curl, write `curl -G -X POST --data-urlencode 'group=注册用' …`: `-G` puts the parameter in the URL. Do not use `-d`, which puts it in the body and gives 400. In Python, use `requests.post(url, params=…)`, not `data=`.
+- In Windows PowerShell, `curl` is another command; write `curl.exe`.
+
+```bash
+curl -G -X POST --data-urlencode 'group=Signups' -H 'Authorization: Bearer ACCESS_KEY' 'http://127.0.0.1:18765/api/accounts/claim'
+```
+
+```python
+import requests
+
+BASE = "http://127.0.0.1:18765"
+HEADERS = {"Authorization": "Bearer ACCESS_KEY"}
+
+r = requests.post(f"{BASE}/api/accounts/claim", params={"group": "Signups"}, headers=HEADERS, timeout=10)
+if r.status_code == 409:
+    print("Nothing to claim:", r.json()["reason"], r.json()["counts"])
+else:
+    r.raise_for_status()
+    email = r.json()["email"]
+    # ... sign up with email ...
+    # Not used after all? Clear the mark to put it back
+    requests.post(f"{BASE}/api/accounts/used", params={"email": email, "used": 0}, headers=HEADERS, timeout=10)
+```
+
 ## Errors
 
 | Status | `error.code` | When |
 | --- | --- | --- |
-| 400 | `bad_request` | A parameter is missing or invalid; or the mailbox list was given both `group` and `ungrouped=1` |
-| 401 | `unauthorized` | No token, or the wrong token. Does not reveal whether the mailbox exists |
-| 403 | `forbidden` | The request was made from a web page; or, without authentication, it used a domain name or asked for the mailbox list |
-| 404 | `not_found` | No such mailbox, message, group, or endpoint. If the address is an alias, register it in the alias book first |
-| 405 | `method_not_allowed` | A method other than GET |
+| 400 | `bad_request` | A parameter is missing or invalid; the mailbox list or a claim was given both `group` and `ungrouped=1`; a claim or mark request has a body, an unknown parameter name, an empty value, or a repeated parameter, or a mark request lacks `used` |
+| 401 | `unauthorized` | No token, or the wrong token. The mailbox list, claiming, and marking accept only the access key itself, so a per-mailbox token gets 401 too. Does not reveal whether the mailbox exists |
+| 403 | `forbidden` | The request was made from a web page; or, without authentication, it used a domain name, asked for the mailbox list, or tried to claim or mark; or "Allow scripts to claim and mark mailboxes" is off |
+| 404 | `not_found` | No such mailbox, message, group, or endpoint. If the address is an alias, register it in the alias book first; marking accepts only the mailbox's own address |
+| 405 | `method_not_allowed` | A read endpoint got a method other than GET, or claiming or marking got a method other than POST. The `Allow` header says which one to use |
+| 409 | `none_available` | Nothing in the range can be claimed. The answer also carries `reason`, `total`, and `counts`; see "Claiming and marking" |
 | 413 | `too_large` | The attachment to download is larger than 100 MiB |
 | 429 | `too_many_requests` | This mailbox already has 4 requests with `wait` pending, or too many attachments are downloading at once (at most 4). Try again when one of them ends |
 | 500 | `internal` | Reading local data failed |
@@ -422,6 +536,7 @@ curl -G 'http://127.0.0.1:18765/api/accounts' --data-urlencode 'group=Signups' -
 - Codes and links recognized in a message body are stored encrypted with the local master key, the same as the body; they are never written to disk in plain text. Subjects have always been stored in plain text, so a code written in the subject is stored there as part of it.
 - The access key is stored in the database encrypted with the local master key.
 - The mailbox list includes account notes, groups, and states, so it is open only to the access key itself: a per-mailbox token gets 401, and without authentication it is not offered (403). A request without a valid token gets 401 before any filter is looked at, so it cannot probe which groups exist.
+- The two write endpoints, claiming and marking, are off by default and must be turned on in the settings. They accept only the access key itself, are forced off without authentication, and are turned off after restoring a backup; like the read endpoints, they refuse requests made from a web page. Without the access key a request only gets 401 and cannot tell whether the switch is on or which groups exist. After a claim or mark the interface refreshes right away, at most once every 300 milliseconds while a script claims in a row. Errors never echo request parameters, and a 409 gives counts only, never addresses.
 
 ## Example: trigger a message, then get the code
 

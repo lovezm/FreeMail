@@ -222,7 +222,8 @@ impl Core {
         }
         drop(reader);
 
-        // 新机器上不悄悄开出一个对局域网开放的端口：本地 API 先关，其余设置原样保留
+        // 新机器上不悄悄开出一个对局域网开放的端口：本地 API 先关，其余设置原样保留。
+        // 领取和标记邮箱的开关也关掉：打破只读要用户在这台机器上自己再打开一次
         let was_enabled = Cell::new(false);
         let disable_local_api = |key: &str, plain: Vec<u8>| -> Result<Vec<u8>> {
             if key != LOCAL_API_SETTING {
@@ -232,6 +233,7 @@ impl Core {
             let Ok(mut settings) = serde_json::from_slice::<LocalApiSettings>(&plain) else { return Ok(plain) };
             was_enabled.set(settings.enabled);
             settings.enabled = false;
+            settings.allow_claim = false;
             serde_json::to_vec(&settings).map_err(|_| Error::Invalid("本地 API 设置无法保存".into()))
         };
         let prepared = self.store.prepare_staged(

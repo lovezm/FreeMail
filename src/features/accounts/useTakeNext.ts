@@ -1,5 +1,7 @@
 // 取下一个未用邮箱：在侧栏列出的邮箱里按侧栏顺序挑第一个能取的，复制地址、标为已用、在侧栏选中。
 // 侧栏登记成 N 键的处理函数，命令面板也调它，规则只有这一份。
+// 写库用 accountTake：只在仍未用时标上。本地 API 的脚本同时领走了同一个号时提示剪贴板里的地址不要用，
+// 给「取下一个」，靠那次点击重新复制，不自动再挑（等过写库以后再写剪贴板，有的网页视图不让写）。
 
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -117,11 +119,31 @@ export function useTakeNext(matches: (account: AccountDto) => boolean, filtering
     patchUsed(qc, account.id, stamp);
     const email = account.email;
     let failed = false;
-    const saving = api.accountSetUsed([account.id], true).then(
-      async () => {
-        // 拿到写库之后的结果；缺省会取消还在跑的旧拉取
-        await qc.refetchQueries({ queryKey: ACCOUNTS_KEY });
-        return true;
+    const saving = api.accountTake(account.id).then(
+      async (taken) => {
+        if (taken) {
+          // 拿到写库之后的结果；缺省会取消还在跑的旧拉取
+          await qc.refetchQueries({ queryKey: ACCOUNTS_KEY });
+          return true;
+        }
+        // 刚被本地 API 的脚本领走：库里它确实已用了，只是不是这次标的。不撤回乐观标记——撤回的话重新拉取回来之前
+        // 侧栏会显示未用，连按 N 还会再取到它；重新拉取，用库里的时刻覆盖。剪贴板失败的提示和撤销都不再起作用
+        failed = true;
+        void qc.refetchQueries({ queryKey: ACCOUNTS_KEY });
+        const ui = useUi.getState();
+        if (!ui.groupMailbox && ui.selectedIds.size === 1 && ui.selectedIds.has(account.id)) {
+          ui.restoreSelection(before);
+          if (last?.id === account.id) last = previous;
+        }
+        // 靠这次点击复制下一个地址。提示在主编号上时拦下默认的关闭，由下一次取号换掉它；
+        // 在自己的编号上时（等写库的工夫里又取了号），下一次取号的提示发在主编号上换不掉它，让提示条库照常删掉，免得反复点、每点一次又领走一个
+        const id = slot();
+        toast.warning(t("accounts.take.lost", { email }), {
+          id, description: t("accounts.take.lostHint"), duration: TOAST_MS,
+          action: { label: t("accounts.take.next"), onClick: (event) => { if (id === TOAST_ID) event.preventDefault(); takeIn(range); } },
+          cancel: undefined,
+        });
+        return false;
       },
       (error: unknown) => {
         failed = true;

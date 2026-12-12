@@ -28,7 +28,7 @@ use freemail_core::imap::conn::{self, ImapAuth, ImapEndpoint, ImapSession};
 use freemail_core::model::{Account, ImapSecurity, MailServerInput, domain_of};
 use freemail_core::receive::{FolderKind, FolderView, MailRow, MailScope, ReceiveFolders, ReceiveMode};
 use freemail_core::secrets::MemoryKeyStore;
-use freemail_core::service::watch::{WatchOutcome, WatchPlan, WatchSource, watch_code};
+use freemail_core::service::watch::{WatchOutcome, WatchPlan, WatchSource, WatchWant, watch_code};
 use freemail_core::service::{Core, ImportOptions};
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
@@ -635,6 +635,7 @@ async fn 等验证码时几秒后投递的验证码能等到() {
         targets: vec![local.account.clone()],
         recipient: None,
         skip: vec![],
+        want: WatchWant::Any,
         deadline: tokio::time::Instant::now() + Duration::from_secs(15),
     };
     // 3 秒后另一条连接投递一封 UTF-8 正文的验证码邮件；不指定内部日期，邮件时间就是现在

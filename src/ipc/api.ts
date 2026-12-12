@@ -66,6 +66,7 @@ import type {
   UpdateCheckResult,
   WatchEvent,
   WatchStatus,
+  WatchWant,
 } from "./types";
 
 export type Unlisten = () => void;
@@ -167,10 +168,11 @@ export interface Api {
 
   // ---------- 等验证码 ----------
   /**
-   * 盯着 1 到 10 个邮箱等一封新的验证码，等 60、180 或 300 秒。skip 是这次运行里复制过验证码的邮件，开始前查到它们不算等到。
+   * 盯着 1 到 10 个邮箱等一封新的验证码或验证链接，等 60、180 或 300 秒。skip 是这次运行里复制过验证码、
+   * 复制或打开过验证链接的邮件，开始前查到它们不算等到。want 不给时按 "any"（验证码或链接都行，同一批里验证码优先）。
    * 立即返回状态，进度和结果走 mail://watch 事件；已经在等时报 busy
    */
-  mailWatchStart(ids: number[], seconds: number, recipient: string | null, skip: number[]): Promise<WatchStatus>;
+  mailWatchStart(ids: number[], seconds: number, recipient: string | null, skip: number[], want?: WatchWant): Promise<WatchStatus>;
   /** 取消；编号对不上（已经结束）时什么也不做 */
   mailWatchCancel(id: string): Promise<void>;
   /** 正在等的那一次；界面刷新后用它恢复等待条 */
@@ -214,6 +216,8 @@ export interface Api {
   accountSetAutoReceive(ids: number[], on: boolean): Promise<number>;
   /** 把一批邮箱标为已用或取消已用。标为已用时保留第一次的时刻；任一账号不存在时整批不变。 */
   accountSetUsed(ids: number[], used: boolean): Promise<number>;
+  /** 按 N 取号：只在这个邮箱仍未用时标上。返回 false 表示刚被别处（本地 API 的脚本）领走；邮箱不在了报 not_found */
+  accountTake(id: number): Promise<boolean>;
   /** 给一批邮箱设置联网走哪条路；任一账号不存在时整批不变。 */
   accountSetProxy(ids: number[], route: ProxyRoute): Promise<number>;
   /** 导出账号文本，用于复制到剪贴板。ids 为 null 表示全部账号 */

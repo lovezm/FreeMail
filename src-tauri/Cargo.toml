@@ -32,6 +32,10 @@ tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["sync", "macros", "time", "net", "rt", "fs"] }
 tauri-plugin-notification = "2"
 
+[dev-dependencies]
+# 测试里用 tokio 的暂停时钟（tokio 本来就在依赖树里，只多开测试用的功能）
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 # 只允许运行一个实例（官方插件）。不开 semver：开了会让不同大版本同时运行、共用同一个数据库；也不开 deep-link
 tauri-plugin-single-instance = "2"

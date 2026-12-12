@@ -214,6 +214,15 @@ pub async fn account_set_used(
     Ok(count)
 }
 
+/// 按 N 取号：只在这个邮箱仍未用时标上。返回假表示刚被别处（本地 API 的脚本）领走；邮箱不在了报 not_found。
+/// 成败都让界面刷新侧栏：领走的那一方的标记也要显示出来。
+#[tauri::command]
+pub async fn account_take(app: AppHandle, state: Shared<'_>, id: i64) -> CommandResult<bool> {
+    let taken = state.core.take_account(id);
+    let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
+    Ok(taken?)
+}
+
 /// 给一批邮箱设置联网走哪条路。
 #[tauri::command]
 pub async fn account_set_proxy(

@@ -408,28 +408,58 @@ impl Authenticator for XOAuth2 {
     }
 }
 
+/// RFC 5530 里登录时要区别对待的响应码。只认这几个，别的方括号内容一律当成没有码，服务器原文不往外带。
+const LOGIN_CODES: [&str; 9] = [
+    "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "EXPIRED", "CONTACTADMIN",
+    "PRIVACYREQUIRED", "UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG",
+];
+
+/// 从 NO 的文字里取响应码，返回白名单里的常量（不是服务器给的字节）。
+/// async-imap 0.12 把 NO 写成 `code: …, info: Some("…")`；imap-proto 0.17 不认识 RFC 5530 的码，码留在 info 开头。
+/// code 已经解析出来（比如 ALERT）时，后面的方括号是正文，不算；找不到 info 时从头读。
+fn login_code(reply: &str) -> Option<&'static str> {
+    if reply.starts_with("code: Some(") {
+        return None;
+    }
+    const INFO: &str = "info: Some(\"";
+    let text = reply.find(INFO).map_or(reply, |at| &reply[at + INFO.len()..]);
+    let (code, _) = text.strip_prefix('[')?.split_once(']')?;
+    LOGIN_CODES.into_iter().find(|known| known.eq_ignore_ascii_case(code))
+}
+
 fn login_failure(
     error: &async_imap::error::Error,
     endpoint: &ImapEndpoint,
     auth: &ImapAuth,
 ) -> ConnFailure {
     use async_imap::error::Error as ImapError;
+    use ConnFailureKind::{Auth, Network, Protocol};
 
-    match error {
-        // 服务器明确答复了 NO 或 BAD：凭据不被接受
-        ImapError::No(_) | ImapError::Bad(_) => {
-            let message = match auth {
-                ImapAuth::Password { .. } => format!("登录被拒绝：{}", password_hint(&endpoint.host)
-                    .unwrap_or("请检查登录名、密码或邮箱授权码")),
-                ImapAuth::XOAuth2 { .. } => "登录被拒绝：请检查邮箱是否开启 IMAP，并确认令牌具有相应权限".into(),
-            };
-            ConnFailure::new(Stage::Login, ConnFailureKind::Auth, message)
+    let (kind, message) = match (error, auth) {
+        // 密码登录被服务器明确答复了 NO：按响应码区分临时故障、加密要求和凭据被拒。没有码的仍算凭据被拒
+        (ImapError::No(reply), ImapAuth::Password { .. }) => match login_code(reply) {
+            Some(code @ ("UNAVAILABLE" | "INUSE" | "LIMIT" | "SERVERBUG")) => {
+                (Network, format!("服务器暂时不可用（{code}），请稍后再试"))
+            }
+            Some("PRIVACYREQUIRED") => (Protocol, "服务器要求加密连接，请检查邮局的加密方式".into()),
+            Some("EXPIRED") => (Auth, "登录被拒绝：密码已过期，请到网页版改密码后在这里更新".into()),
+            Some("CONTACTADMIN") => (Auth, "登录被拒绝：服务商限制了这个邮箱，请先到网页版处理".into()),
+            _ => (Auth, password_rejected(endpoint)),
+        },
+        (ImapError::Bad(_), ImapAuth::Password { .. }) => (Auth, password_rejected(endpoint)),
+        // 令牌登录不看响应码：微软邮箱检测时 IMAP 遇到网络类失败就不再改试 Graph，这里一律算被拒
+        (ImapError::No(_) | ImapError::Bad(_), ImapAuth::XOAuth2 { .. }) => {
+            (Auth, "登录被拒绝：请检查邮箱是否开启 IMAP，并确认令牌具有相应权限".into())
         }
-        ImapError::Io(_) | ImapError::ConnectionLost => ConnFailure::new(
-            Stage::Login, ConnFailureKind::Network, "登录过程中连接中断或响应格式错误",
-        ),
-        _ => ConnFailure::new(Stage::Login, ConnFailureKind::Protocol, "登录时服务器返回了意外的响应"),
-    }
+        (ImapError::Io(_) | ImapError::ConnectionLost, _) => (Network, "登录过程中连接中断或响应格式错误".into()),
+        _ => (Protocol, "登录时服务器返回了意外的响应".into()),
+    };
+    ConnFailure::new(Stage::Login, kind, message)
+}
+
+/// 密码登录被拒时的说明。
+fn password_rejected(endpoint: &ImapEndpoint) -> String {
+    format!("登录被拒绝：{}", password_hint(&endpoint.host).unwrap_or("请检查登录名、密码或邮箱授权码"))
 }
 
 /// 国内几家邮箱不接受网页登录密码，要用单独生成的授权码。
@@ -593,6 +623,84 @@ mod tests {
             failure.message,
             "登录被拒绝：请检查登录名、密码或邮箱授权码"
         );
+    }
+
+    #[tokio::test]
+    async fn 密码登录按响应码区分临时故障加密要求和凭据被拒且不回显原文() {
+        use ConnFailureKind::{Auth, Network, Protocol};
+        let temporary = |code: &str| (Network, format!("服务器暂时不可用（{code}），请稍后再试"));
+        let rejected = || (Auth, "登录被拒绝：请检查登录名、密码或邮箱授权码".to_string());
+        let cases = [
+            ("[UNAVAILABLE] ", temporary("UNAVAILABLE")),
+            ("[INUSE] ", temporary("INUSE")),
+            ("[LIMIT] ", temporary("LIMIT")),
+            ("[SERVERBUG] ", temporary("SERVERBUG")),
+            // 小写的码也认，文案里写白名单里的大写常量
+            ("[unavailable] ", temporary("UNAVAILABLE")),
+            ("[PRIVACYREQUIRED] ", (Protocol, "服务器要求加密连接，请检查邮局的加密方式".to_string())),
+            ("[EXPIRED] ", (Auth, "登录被拒绝：密码已过期，请到网页版改密码后在这里更新".to_string())),
+            ("[CONTACTADMIN] ", (Auth, "登录被拒绝：服务商限制了这个邮箱，请先到网页版处理".to_string())),
+            ("[AUTHENTICATIONFAILED] ", rejected()),
+            ("[AUTHORIZATIONFAILED] ", rejected()),
+            // 没有码、白名单外的码、先出现解析器认得的码、码不在开头：都算被拒
+            ("", rejected()),
+            ("[OVERQUOTA] ", rejected()),
+            ("[ALERT] [UNAVAILABLE] ", rejected()),
+            ("x [UNAVAILABLE] ", rejected()),
+        ];
+        for (code, (kind, message)) in cases {
+            let line = format!("NO {code}password=secret token=SECRET-TEXT\r\n");
+            let (port, _server) = scripted_server("* OK ready\r\n", move |tag, _| vec![format!("{tag} {line}")]).await;
+            let failure = connect(&endpoint(port), &password(), |_, _| {}).await.unwrap_err();
+            assert_eq!((failure.stage, failure.kind, failure.message.as_str()), (Stage::Login, kind, message.as_str()), "{code:?}");
+            let shown = crate::Error::from(failure).to_string();
+            for secret in ["secret", "SECRET", "password="] {
+                assert!(!shown.contains(secret), "{code:?}：{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn 响应码只从紧跟的方括号取且只认白名单() {
+        assert_eq!(login_code(r#"code: None, info: Some("[UNAVAILABLE] x")"#), Some("UNAVAILABLE"));
+        assert_eq!(login_code(r#"code: None, info: Some("[inUse] x")"#), Some("INUSE"));
+        assert_eq!(login_code("[LIMIT] x"), Some("LIMIT"), "没有 info 时从头读");
+        assert_eq!(login_code(r#"code: Some(Alert), info: Some("[UNAVAILABLE]")"#), None, "认得的码后面是正文");
+        for reply in [
+            r#"code: None, info: Some("x [UNAVAILABLE]")"#,
+            r#"code: None, info: Some("[UNAVAILABLE x")"#,
+            "code: None, info: None",
+            r#"code: None, info: Some("[OVERQUOTA] x")"#,
+            r#"code: None, info: Some("[UNAVAILABLE2] x")"#,
+        ] {
+            assert_eq!(login_code(reply), None, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 令牌登录收到临时故障码仍算被拒() {
+        let tag_holder = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let holder = tag_holder.clone();
+        let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (port, _server) = scripted_server("* OK ready\r\n", move |tag, _| {
+            match step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => {
+                    *holder.lock().unwrap() = tag.to_string();
+                    vec!["+ \r\n".into()]
+                }
+                1 => vec!["+ eyJzdGF0dXMiOiI0MDAifQ==\r\n".into()],
+                _ => vec![format!("{} NO [UNAVAILABLE] password=secret\r\n", holder.lock().unwrap())],
+            }
+        })
+        .await;
+        let auth = ImapAuth::XOAuth2 {
+            user: "a@outlook.com".into(),
+            access_token: "TOKEN".into(),
+        };
+        let failure = connect(&endpoint(port), &auth, |_, _| {}).await.unwrap_err();
+        assert_eq!(failure.kind, ConnFailureKind::Auth, "微软邮箱检测靠它决定要不要改试 Graph");
+        assert!(failure.message.contains("邮箱是否开启 IMAP"), "{}", failure.message);
+        assert!(!failure.message.contains("secret") && !failure.message.contains("UNAVAILABLE"));
     }
 
     #[tokio::test]

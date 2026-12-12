@@ -8,6 +8,7 @@ import { ClipboardCopy, ListChecks, RotateCcw, TriangleAlert, X } from "lucide-r
 import { create } from "zustand";
 import { useAccounts } from "@/hooks/useAccounts";
 import type { ReceiveFailure, ReceiveJob, ReceiveStatus } from "@/ipc";
+import { autoRoundsAhead } from "@/lib/account";
 import { showError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
@@ -65,10 +66,10 @@ function JobHeader({ job }: { job: ReceiveJob }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   // 自动收取关着（托盘里「收取全部邮箱」那一轮，或者收到一半关掉了）或者没有邮箱开着自动收取时，
-  // 不会再有下一轮，不写下一轮照常
+  // 不会再有下一轮，不写下一轮照常。开着的只剩凭据失效、被放慢的邮箱时也不写：它们要隔 6 小时才试
   const autoSetting = useReceiveSettings().data?.autoReceive === true;
   const accounts = useAccounts().data;
-  const autoOn = autoSetting && !!accounts?.some((a) => a.autoReceive);
+  const autoOn = autoSetting && !!accounts && autoRoundsAhead(accounts);
   // 叫停以后有没收的邮箱才算「已停止」；点停止时都已经开工了的，照常是「收信结束」
   const halted = !job.running && job.stopped > 0;
   const title = job.auto

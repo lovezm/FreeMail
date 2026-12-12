@@ -5,7 +5,7 @@ import { AccountActions, focusAfterAccountActions } from "@/features/accounts/Ac
 import { stampText } from "@/features/accounts/describe";
 import { useFocusRescue } from "@/hooks/useFocusRescue";
 import type { AccountDto } from "@/ipc";
-import type { AccountIssue } from "@/lib/account";
+import { autoSlowed, type AccountIssue } from "@/lib/account";
 
 /**
  * 列表上方的出错横幅：只看一个邮箱、它的状态灯异常或者最近一次收取失败时显示，写明原因和怎么处理。
@@ -46,6 +46,9 @@ export function AccountIssueBanner({ account, issue, actions = true }: { account
       )}
       {issue.source === "state" && issue.kind === "auth" && account.provider === "imap" && (
         <p className="leading-relaxed text-faint">{t("list.auth.customHint")}</p>
+      )}
+      {issue.source === "state" && issue.kind === "auth" && autoSlowed(account) && (
+        <p data-auto-slowed-note className="leading-relaxed text-faint">{t("mail.auto.slowed")}</p>
       )}
       {actions && <div className="flex flex-wrap items-center gap-2 pt-0.5">
         <AccountActions account={account} />

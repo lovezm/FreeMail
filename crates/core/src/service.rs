@@ -1518,6 +1518,11 @@ mod tests {
     }
 
     async fn imap_server_observing(accept_login: bool, on_login: impl Fn(&str) + Send + Sync + 'static) -> u16 {
+        imap_server_with((!accept_login).then_some("NO wrong password"), on_login).await
+    }
+
+    /// `reject` 给了就对 LOGIN 回这一句（不带标签和换行），没给就让登录通过。
+    async fn imap_server_with(reject: Option<&'static str>, on_login: impl Fn(&str) + Send + Sync + 'static) -> u16 {
         let on_login = Arc::new(on_login);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1533,8 +1538,8 @@ mod tests {
                         if command.starts_with("LOGIN ") {
                             on_login(command);
                         }
-                        let reply = if command.starts_with("LOGIN") && !accept_login {
-                            format!("{tag} NO wrong password\r\n")
+                        let reply = if let Some(answer) = reject.filter(|_| command.starts_with("LOGIN")) {
+                            format!("{tag} {answer}\r\n")
                         } else if command.starts_with("CAPABILITY") {
                             format!("* CAPABILITY IMAP4rev1\r\n{tag} OK\r\n")
                         } else if command.starts_with("LIST") {
@@ -1570,6 +1575,76 @@ mod tests {
             assert!(after.last_error.is_some() && after.last_error == after.last_receive_error, "{email}：{after:?}");
             assert!(after.last_receive_at.is_some() && after.last_receive_ok_at.is_none(), "{email}");
         }
+    }
+
+    #[tokio::test]
+    async fn 密码邮箱遇到服务器临时故障时收取只记原因检测标为出错() {
+        use crate::receive::{ReceiveFolders, ReceiveMode};
+        let store = Arc::new(memory_store());
+        let http = Arc::new(FakeHttp::new(|_| unreachable!()));
+        let core = Core::with_parts(store.clone(), http.clone(), Arc::new(LiveTester::new(http)));
+        let port = imap_server_with(Some("NO [UNAVAILABLE] maintenance password=secret"), |_| {}).await;
+        let mut input = server_input("本机邮局", "127.0.0.1", &[]);
+        (input.port, input.security) = (port, ImapSecurity::None);
+        let server = store.save_server(&input).unwrap();
+        let id = store
+            .insert_account(&NewAccount::password("busy@example.com", server.id, AccountState::Ok), &[(SecretKind::Password, "pw")])
+            .unwrap();
+        // 服务器原文不出现在原因里，只有白名单里的码
+        let clean = |text: &str| text.contains("UNAVAILABLE") && !text.contains("maintenance") && !text.contains("secret");
+
+        let account = core.get_account(id).unwrap();
+        let result = core.receive_account_with(&account, ReceiveFolders::Incoming, ReceiveMode::Sync, |_| {}).await;
+        assert!(matches!(&result, Err(Error::Network(_))), "{result:?}");
+        let after = store.get_account(id).unwrap();
+        assert_eq!(after.state, AccountState::Ok, "临时故障不改状态灯");
+        let reason = after.last_receive_error.expect("收取失败记下原因");
+        assert!(clean(&reason), "{reason}");
+
+        let outcome = core.probe_account(id).await.unwrap();
+        assert_eq!(outcome.state, AccountState::Error);
+        let after = store.get_account(id).unwrap();
+        assert_eq!(after.state, AccountState::Error, "检测也不标成需要重新授权");
+        let reason = after.last_error.expect("检测写下原因");
+        assert!(clean(&reason), "{reason}");
+    }
+
+    #[test]
+    fn 需要重新授权的邮箱自动收取放慢到每六小时一次且改凭据后马上恢复() {
+        const SIX_HOURS: i64 = 6 * 3_600_000;
+        assert_eq!(receiving::AUTO_AUTH_RETRY_MS, SIX_HOURS);
+        let (core, store, _) = core_with(FakeTester::default());
+        let server = store.save_server(&server_input("本机邮局", "127.0.0.1", &[])).unwrap();
+        let add = |email: &str, state| {
+            store.insert_account(&NewAccount::password(email, server.id, state), &[(SecretKind::Password, "pw")]).unwrap()
+        };
+        let fine = add("fine@example.com", AccountState::Ok);
+        let lost = add("lost@example.com", AccountState::Ok);
+        // 升级前就是需要重新授权、从没收过也没检测过：照常收，试过一次以后才放慢
+        let never = add("never@example.com", AccountState::AuthRequired);
+        core.set_accounts_auto_receive(&[fine, lost, never], true).unwrap();
+        let listed = |now: i64| -> Vec<i64> {
+            core.auto_receive_targets(now).unwrap().into_iter().map(|account| account.id).collect()
+        };
+
+        store.set_probe_result(lost, Some(Channel::Imap), AccountState::AuthRequired, Some("登录被拒绝")).unwrap();
+        let probed = store.get_account(lost).unwrap().last_probe_at.expect("检测记下了时刻");
+        assert_eq!(listed(probed), [fine, never]);
+        assert_eq!(listed(probed + SIX_HOURS - 1), [fine, never], "不满 6 小时跳过");
+        assert_eq!(listed(probed + SIX_HOURS), [fine, lost, never], "满 6 小时再试一次");
+        assert_eq!(listed(probed - 1), [fine, lost, never], "系统时间往回拨过：照常收");
+
+        // 改了密码：状态要等之后的检测才变，但马上回到名单
+        let edit = AccountEdit { server_id: Some(server.id), password: Some("fixture-new-pw".into()), ..Default::default() };
+        let (edited, needs_probe) = core.edit_account(lost, &edit).unwrap();
+        assert!(needs_probe);
+        assert_eq!(edited.state, AccountState::AuthRequired);
+        assert_eq!(listed(crate::model::now_ms()), [fine, lost, never], "改凭据以后马上恢复");
+
+        // 新密码也被拒：又放慢。隔开一毫秒，同一毫秒的检测算在换凭据之前
+        std::thread::sleep(Duration::from_millis(2));
+        store.set_probe_result(lost, Some(Channel::Imap), AccountState::AuthRequired, Some("登录被拒绝")).unwrap();
+        assert_eq!(listed(crate::model::now_ms()), [fine, never]);
     }
 
     #[tokio::test]

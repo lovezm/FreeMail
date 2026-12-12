@@ -6,7 +6,7 @@ import { AccountActions } from "@/features/accounts/AccountActions";
 import { reprobeAccounts } from "@/features/accounts/actions";
 import { securityLabel, stampText } from "@/features/accounts/describe";
 import type { AccountDto } from "@/ipc";
-import { groupOf, statusOf } from "@/lib/account";
+import { autoSlowed, groupOf, statusOf } from "@/lib/account";
 import { useUi } from "@/stores/ui";
 import { EmptyState } from "./EmptyState";
 
@@ -41,6 +41,9 @@ export function AccountState({ account }: { account: AccountDto }) {
         >
           {account.provider === "imap" && (
             <p className="mb-3 text-[11.5px] leading-relaxed text-faint">{t("list.auth.customHint")}</p>
+          )}
+          {autoSlowed(account) && (
+            <p data-auto-slowed-note className="mb-3 text-[11.5px] leading-relaxed text-faint">{t("mail.auto.slowed")}</p>
           )}
           {info}
         </EmptyState>

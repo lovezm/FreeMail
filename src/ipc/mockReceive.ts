@@ -1,6 +1,8 @@
 // 浏览器演示只生成本地示例邮件，不连接任何邮箱，也不持久化代理凭据。
 //
 // 地址栏参数：?receiveMs=毫秒 每个邮箱收取用多久，缺省 420；验收停止收取时调长一些，好在中途点停止。
+//   ?authRetry=秒数 凭据失效的邮箱自动收取放慢到多久试一次，缺省和真实程序一样是 6 小时；验收脚本调短，不用真等。
+//   一轮没有邮箱收成功、又有邮箱因网络失败时的快速重试只在真实程序的外壳里有，没有界面，这里不模拟（由 Rust 单元测试覆盖）。
 //
 // 验收脚本可以 import("/src/ipc/mockReceive.ts") 拿到 mockReceiveControl：
 //   · failWith({ 邮箱编号: { code, message, revoked? } })：这些邮箱收取时按指定的类别和原因失败，一直生效到 reset；
@@ -13,6 +15,7 @@
 import { normalizeSenderAddress } from "@/lib/mailAddress";
 import { publicMailUrl } from "@/lib/mailUrl";
 import { recipientMatches } from "@/features/aliases/aliasMatch";
+import { AUTO_AUTH_RETRY_MS, autoReceiveDue } from "@/lib/account";
 import type { Api, ApiEvents } from "./api";
 import type { MockAttachmentStore } from "./mockAttachments";
 import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFailure, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings, ReceiveStatus } from "./types";
@@ -223,18 +226,25 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
   // 真实程序收到新邮件会发系统通知，点通知回到窗口并打开那封邮件。浏览器里没有系统通知，
   // 地址栏带 ?autoOpen=1 时当作通知马上被点了。
   const autoOpen = new URLSearchParams(location.search).get("autoOpen") === "1";
+  const authRetrySeconds = Number(new URLSearchParams(location.search).get("authRetry")) || 0;
+  const authRetryMs = authRetrySeconds > 0 ? authRetrySeconds * 1000 : AUTO_AUTH_RETRY_MS;
   let lastAuto = Date.now();
+  // 通知从哪个时刻算起：和真实程序一样，有邮箱收成功的那一轮才往前推，全部失败的轮次不动
+  let notifyFrom = Date.now();
   setInterval(() => {
     const interval = autoEvery > 0 ? autoEvery * 1000 : settings.autoIntervalMinutes * 60000;
     if (!settings.autoReceive || job?.running || Date.now() - lastAuto < interval) return;
-    const targets = getAccounts().filter((a) => a.autoReceive);
+    // 和后端同一条规则：凭据失效的邮箱放慢，上次收取或检测以后不满放慢间隔的这一轮不收
+    const targets = getAccounts().filter((a) => autoReceiveDue(a, Date.now(), authRetryMs));
     if (!targets.length) return;
-    const since = lastAuto - 600000;
+    const since = notifyFrom - 600000;
     lastAuto = Date.now();
+    const started = lastAuto;
     const known = new Set(rows.keys());
     const round = begin(targets, "incoming", "sync", true);
     emit("receive://changed", null);
-    void round.finished.then(() => {
+    void round.finished.then((succeeded) => {
+      if (succeeded > 0) notifyFrom = started;
       emit("accounts://changed", null);
       emit("receive://changed", null);
       // 和后端同一条规则：这一轮才入库、还没读、邮件时间在上一轮之后的才算新邮件
@@ -400,7 +410,10 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     mailDeleteLocal: async (id) => remove(id, locallyHidden),
     mailPurge: async (id) => remove(id, serverPurged),
   };
-  /** 开始收一批邮箱，返回任务和它结束的时刻。`auto` 表示这是后台自动收取的一轮。 */
+  /**
+   * 开始收一批邮箱，返回任务和它结束的时刻（结束时给出收成功了几个）。`auto` 表示这是后台自动收取的一轮。
+   * 收成功的个数另外数：任务上的失败数在删掉账号时会变，和后端一样不能拿完成数减失败数来算
+   */
   function begin(targets: Owner[], folders: ReceiveFolders, mode: ReceiveMode, auto: boolean) {
     const current: ReceiveJob = { id: crypto.randomUUID(), mode, folders, auto, total: targets.length, done: 0, failed: 0, active: 0, stopped: 0, stopping: false, messages: 0, running: true, finishedAt: null, errors: [] };
     const replaced = job;
@@ -409,6 +422,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     job = current;
     const flag = halt = { stop: false };
     let next = 0;
+    let succeeded = 0;
     async function worker() {
       while (next < targets.length) {
         // 叫停以后排着的不再开工，记成这一轮没收的；正在收的照常收完
@@ -508,7 +522,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
         }
         if (arrived.length) onArrived(arrived.flatMap((id) => rows.get(id) ?? []));
         // 第一次收完才开始算新邮件
-        if (!failed) counting.add(a.id);
+        if (!failed) { counting.add(a.id); succeeded++; }
         recount(a);
         current.active--;
         current.done++;
@@ -516,6 +530,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
     }
     const finished = Promise.all(Array.from({ length: Math.min(settings.concurrency, targets.length) }, worker)).then(() => {
       current.running = false; current.active = 0; current.finishedAt = Date.now();
+      return succeeded;
     });
     return { current, finished };
   }

@@ -15,7 +15,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Notify;
 
-use crate::receive;
+use crate::receive::{self, RoundSummary};
 use crate::state::{AppState, EVENT_MAIL_OPEN, EVENT_RECEIVE_CHANGED, EVENT_RECEIVE_SETTINGS_CHANGED};
 
 /// 隔多久看一次是不是到点了。判断到没到点用的是墙上时钟，不是累计睡了多久：
@@ -25,6 +25,8 @@ const TICK: Duration = Duration::from_secs(15);
 const FIRST_ROUND_DELAY: Duration = Duration::from_secs(8);
 /// 判断"是不是新来的邮件"时往回多算的时间：邮件上写的时间是对方服务器的，路上也要花时间。
 const SLACK_MS: i64 = 10 * 60 * 1000;
+/// 一轮没有邮箱收成功、又有邮箱因网络失败以后隔多久再试，每一步都不超过正常间隔。
+const RETRY_STEPS_MS: [i64; 4] = [30_000, 60_000, 120_000, 240_000];
 /// 一条通知里最多列出几封邮件，再多只说还有几封。
 const NOTICE_MAILS: usize = 3;
 /// 记住最近多少条通知各自对应哪封邮件；更早的通知点了只回到主窗口。
@@ -143,6 +145,9 @@ pub fn start(app: &AppHandle, state: Arc<AppState>) {
         let launched = now_ms();
         // 上一轮开始的时刻；启动后还没收过时为空
         let mut last_round: Option<i64> = None;
+        // 通知从哪个时刻算起：有邮箱收成功的那一轮开始的时刻，还没有时是启动的时刻（见 notify_anchor）
+        let mut anchor = launched;
+        let mut retry = Retry::default();
         let mut pause = FIRST_ROUND_DELAY;
         loop {
             tokio::select! {
@@ -163,14 +168,19 @@ pub fn start(app: &AppHandle, state: Arc<AppState>) {
                 }
             };
             let now = now_ms();
-            let due = settings.auto_receive && is_due(last_round, now, settings.auto_interval_minutes);
+            let due = settings.auto_receive && next_due(last_round, retry, now, settings.auto_interval_minutes);
             if !(forced || due) {
                 continue;
             }
-            // 只提醒程序开着的这段时间里来的邮件：上一轮之后的，第一轮则是启动之后的
-            let since = last_round.unwrap_or(launched) - SLACK_MS;
-            match round(&app, &state, &settings, forced, since).await {
-                Round::Done => last_round = Some(now),
+            // 只提醒程序开着的这段时间里来的邮件：上一次有邮箱收成功的那一轮之后的，还没有时是启动之后的
+            let since = anchor - SLACK_MS;
+            match round(&app, &state, &settings, forced, since, now).await {
+                // 到点照常从这一轮开始算；没有邮箱收成功又有网络失败时下一轮提早，有邮箱收成功才推进通知的起点
+                Round::Done(summary) => {
+                    last_round = Some(now);
+                    retry = retry.after(&summary);
+                    anchor = notify_anchor(anchor, now, &summary);
+                }
                 // 没有邮箱开着自动收取：不记时间，等有邮箱打开以后马上收第一轮
                 Round::Idle => {}
                 // 界面上正收着：等它结束，下一次醒来再试
@@ -184,22 +194,57 @@ pub fn start(app: &AppHandle, state: Arc<AppState>) {
     });
 }
 
-/// 到没到该收的时候。系统时间被往回拨过的话直接算到点，免得等上很久。
-fn is_due(last_round: Option<i64>, now: i64, interval_minutes: u32) -> bool {
-    match last_round {
-        None => true,
-        Some(at) => now < at || now - at >= i64::from(interval_minutes) * 60_000,
+/// 快速重试的进度。一轮没有邮箱收成功、又有邮箱因网络失败（见 `RoundSummary::outage`）时开始；
+/// 0 是没在重试；1 到 4 是下一次按第几步等；再大表示次数用完，按正常间隔。
+/// 只有出现收成功的邮箱才清零：同一批里总在失败的坏邮箱（本机配置出错、微软邮箱还没定下通道）不会把它清掉。
+/// 次数用完后再断网也不重新开始，免得服务器真在限流（回 UNAVAILABLE）时一直快速登录。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Retry(u8);
+
+impl Retry {
+    fn after(self, round: &RoundSummary) -> Self {
+        if round.any_ok() {
+            Retry(0)
+        } else if round.outage() || (self.0 > 0 && round.failed > 0 && !round.halted) {
+            // 断网：开始重试或者往下走一步。已经在重试时，开工的全失败了、只是没有网络类的，也走一步，
+            // 免得一直按短间隔去收那几个坏邮箱
+            Retry(self.0.saturating_add(1))
+        } else {
+            // 一个都没开工、被叫停、或者没在重试时全是别的失败：不算数
+            self
+        }
+    }
+
+    /// 距上一轮开始要等多久
+    fn wait_ms(self, interval_ms: i64) -> i64 {
+        match self.0 {
+            n @ 1..=4 => RETRY_STEPS_MS[usize::from(n - 1)].min(interval_ms),
+            _ => interval_ms,
+        }
     }
 }
 
+/// 到没到该收的时候。系统时间被往回拨过的话直接算到点，免得等上很久。
+fn next_due(last_round: Option<i64>, retry: Retry, now: i64, interval_minutes: u32) -> bool {
+    let Some(at) = last_round else { return true };
+    now < at || now - at >= retry.wait_ms(i64::from(interval_minutes) * 60_000)
+}
+
+/// 下一轮通知从哪个时刻算起（另往回多算 SLACK_MS）。有邮箱收成功才前进到这一轮开始的时刻；
+/// 全部失败或者一个都没开工时不动：睡眠期间来的邮件要等网络恢复后那一轮收下来再提醒。
+fn notify_anchor(anchor: i64, round_started: i64, round: &RoundSummary) -> i64 {
+    if round.any_ok() { round_started } else { anchor }
+}
+
 enum Round {
-    Done,
+    Done(RoundSummary),
     Idle,
     Busy,
 }
 
-async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSettings, everyone: bool, since: i64) -> Round {
-    let targets = if everyone { state.core.list_accounts() } else { state.core.auto_receive_targets() };
+async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSettings, everyone: bool, since: i64, now: i64) -> Round {
+    // 托盘里的「收取全部邮箱」不看开关，也不放慢凭据失效的邮箱
+    let targets = if everyone { state.core.list_accounts() } else { state.core.auto_receive_targets(now) };
     let targets = match targets {
         Ok(targets) if targets.is_empty() => return Round::Idle,
         Ok(targets) => targets,
@@ -221,11 +266,11 @@ async fn round(app: &AppHandle, state: &Arc<AppState>, settings: &ReceiveSetting
         return Round::Busy;
     }
     let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
-    receive::run(app, state, targets, settings, ReceiveFolders::Incoming, ReceiveMode::Sync, true).await;
+    let summary = receive::run(app, state, targets, settings, ReceiveFolders::Incoming, ReceiveMode::Sync, true).await;
     if settings.notify_new_mail {
         notify(app, state, before, since, settings.notify_show_code);
     }
-    Round::Done
+    Round::Done(summary)
 }
 
 fn notify(app: &AppHandle, state: &AppState, before: i64, since: i64, show_code: bool) {
@@ -567,6 +612,7 @@ mod tests {
     #[test]
     fn 到点的判断按墙上时钟算() {
         let minute = 60_000;
+        let is_due = |last, now, interval| next_due(last, Retry::default(), now, interval);
         assert!(is_due(None, 0, 5), "启动后第一轮马上收");
         assert!(!is_due(Some(1_000), 1_000 + 5 * minute - 1, 5));
         assert!(is_due(Some(1_000), 1_000 + 5 * minute, 5));
@@ -574,6 +620,89 @@ mod tests {
         assert!(is_due(Some(1_000), 1_000 + 600 * minute, 5));
         // 系统时间被往回拨了
         assert!(is_due(Some(10 * minute), minute, 5));
+    }
+
+    fn summary(ok: usize, failed: usize, network: usize, halted: bool) -> RoundSummary {
+        RoundSummary { ok, failed, network, halted }
+    }
+
+    #[test]
+    fn 一轮因网络失败时按退避快速重试且次数用完不再重来() {
+        let second = 1_000;
+        let minute = 60 * second;
+        let down = summary(0, 3, 3, false);
+        // 连着六轮全部断网：每一步等多久
+        let steps = |round: RoundSummary, interval_minutes: i64, rounds: usize| {
+            let mut retry = Retry::default();
+            (0..rounds).map(|_| { retry = retry.after(&round); retry.wait_ms(interval_minutes * minute) }).collect::<Vec<_>>()
+        };
+        assert_eq!(steps(down, 5, 6), [30 * second, minute, 2 * minute, 4 * minute, 5 * minute, 5 * minute], "四步以后回到正常间隔");
+        assert_eq!(steps(down, 1, 5), [30 * second, minute, minute, minute, minute], "每一步都不超过正常间隔");
+        // 十个邮箱里一个总因本机配置出错（或者是还没定下通道的微软邮箱），其余九个断网：照样快速重试
+        let with_broken = summary(0, 10, 9, false);
+        assert_eq!(steps(with_broken, 5, 5), [30 * second, minute, 2 * minute, 4 * minute, 5 * minute], "一个坏邮箱挡不住重试");
+        // 次数用完以后再断网也不重新开始
+        let mut spent = Retry::default();
+        for _ in 0..300 {
+            spent = spent.after(&down);
+        }
+        assert_eq!(spent.wait_ms(5 * minute), 5 * minute, "加到头也不回绕");
+        assert_eq!(Retry(5).after(&with_broken), Retry(6), "用完以后夹着坏邮箱也不重新开始");
+
+        // 到点的边界按退避算
+        let first = Retry::default().after(&down);
+        assert!(!next_due(Some(1_000), first, 1_000 + 30 * second - 1, 5));
+        assert!(next_due(Some(1_000), first, 1_000 + 30 * second, 5));
+        assert!(next_due(Some(10 * minute), first, minute, 5), "系统时间往回拨过：算到点");
+
+        // 有一个收成功才清零；网络失败夹着别的失败仍往下走
+        assert_eq!(Retry(5).after(&summary(1, 2, 2, false)), Retry(0));
+        assert_eq!(Retry(2).after(&summary(0, 2, 1, false)), Retry(3));
+        // 没在重试时全是别的失败：不开始
+        assert_eq!(Retry(0).after(&summary(0, 2, 0, false)), Retry(0));
+        // 已经在重试时全是别的失败（比如断网的邮箱刚被放慢，只剩坏邮箱）：也走一步，不会一直按短间隔收
+        assert_eq!(Retry(2).after(&summary(0, 2, 0, false)), Retry(3));
+        let mut stuck = Retry(1);
+        for _ in 0..4 {
+            stuck = stuck.after(&summary(0, 1, 0, false));
+        }
+        assert_eq!(stuck.wait_ms(5 * minute), 5 * minute, "四步以内回到正常间隔");
+        // 叫停的、一个都没开工的：不算数
+        assert_eq!(Retry(2).after(&summary(0, 1, 1, true)), Retry(2));
+        assert_eq!(Retry(2).after(&summary(0, 1, 0, true)), Retry(2));
+        assert_eq!(Retry(2).after(&summary(0, 0, 0, true)), Retry(2));
+        assert_eq!(Retry(2).after(&summary(0, 0, 0, false)), Retry(2));
+        // 叫停了但开工的有收成功的：照样清零
+        assert_eq!(Retry(2).after(&summary(1, 1, 1, true)), Retry(0));
+    }
+
+    #[test]
+    fn 通知起算点只在有邮箱收成功的轮次前进() {
+        let anchor = 1_000;
+        assert_eq!(notify_anchor(anchor, 9_000, &summary(0, 2, 2, false)), anchor, "全部失败不前进");
+        assert_eq!(notify_anchor(anchor, 9_000, &summary(0, 2, 1, false)), anchor, "别的失败也一样");
+        assert_eq!(notify_anchor(anchor, 9_000, &summary(0, 0, 0, true)), anchor, "一个都没开工不前进");
+        assert_eq!(notify_anchor(anchor, 9_000, &summary(2, 1, 1, false)), 9_000, "有一个成功就前进");
+        assert_eq!(notify_anchor(anchor, 9_000, &summary(1, 0, 0, true)), 9_000, "叫停了但开工的收成功了");
+
+        // 睡醒：睡前那一轮成功；醒来那一轮全部断网，半分钟后重试成功。重试那一轮的通知仍从睡前那一轮算起
+        let minute = 60_000;
+        let slept = 100 * minute;
+        let mut anchor = notify_anchor(0, slept, &summary(2, 0, 0, false));
+        let mut retry = Retry::default();
+        let woke = slept + 600 * minute;
+        let down = summary(0, 2, 2, false);
+        let since = anchor - SLACK_MS;
+        assert_eq!(since, slept - SLACK_MS);
+        retry = retry.after(&down);
+        anchor = notify_anchor(anchor, woke, &down);
+        let again = woke + 30_000;
+        assert!(next_due(Some(woke), retry, again, 30), "间隔 30 分钟也只等半分钟");
+        assert_eq!(anchor - SLACK_MS, since, "重试那一轮的通知起点还是睡前那一轮");
+        let back = summary(2, 0, 0, false);
+        retry = retry.after(&back);
+        anchor = notify_anchor(anchor, again, &back);
+        assert_eq!((retry, anchor), (Retry(0), again), "恢复以后回到正常节奏，起点前进到这一轮");
     }
 
     #[test]

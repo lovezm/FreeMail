@@ -3,7 +3,8 @@
 // 结束后标题「收信已停止」、写明还有几个没收（收完的加没收的等于总数，叫停不算失败），不出现「收信结束」；
 // 编号对不上的叫停不生效；命令面板在收取中能找到「停止收取」并执行，空闲时找不到；
 // 自动收取的一轮停在一半：「自动收取已停止」「下一轮按间隔照常收取」，之后确实来了新的一轮；
-// 收到一半关掉了自动收取时停下的一轮不写「下一轮按间隔照常收取」，之后也确实没有下一轮，没有邮箱开着自动收取时同样不写；
+// 收到一半关掉了自动收取时停下的一轮不写「下一轮按间隔照常收取」，之后也确实没有下一轮，没有邮箱开着自动收取时同样不写，
+// 开着的只剩凭据失效、被放慢的邮箱时也不写；
 // 侧栏底部的检测任务条可以停止，剩下的账号不再检测、探测中的标记都清掉、提示「已停止检测」；
 // 导入页的「停止检测」：标题「已停止检测」、统计里有「未检测」、写明怎么补测。
 // 地址参数（脚本会自己带上刷新页面）：?count=60&fail=0&receiveMs=1200&probeMs=400&autoEvery=2
@@ -156,6 +157,19 @@ async (p) => {
   // 界面要等设置和账号清单重新读回来，等一会儿再看
   await p.waitForTimeout(800);
   assert(await stopLine.innerText() === "还有 4 个邮箱没收", "没有邮箱开着自动收取时也不写下一轮照常：" + await stopLine.innerText());
+
+  at("开着的只剩被放慢的邮箱，也不写下一轮照常");
+  // 挑上次收取或检测在 5 小时以内的需要重新授权的邮箱：自动收取放慢到每 6 小时试一次，打开以后不会马上起新的一轮
+  const slowed = (await call("accountList")).filter(a => a.state === "auth_required" && !a.probing && Date.now() - Math.max(a.lastReceiveAt ?? 0, a.lastProbeAt ?? 0) < 5 * 3_600_000).map(a => a.id);
+  assert(slowed.length > 0, "模拟数据里要有最近试过的需要重新授权的邮箱");
+  await call("accountSetAutoReceive", slowed, true);
+  // 等过一个自动收取的间隔，界面也早把账号清单重新读回来了
+  await p.waitForTimeout(2500);
+  assert((await status()).id === lastRound.id, "被放慢的邮箱没到时候，不起新的一轮");
+  assert((await call("accountList")).filter(a => slowed.includes(a.id)).every(a => a.autoReceive && a.state === "auth_required"), "这几个开着自动收取、仍需要重新授权");
+  assert(await stopLine.innerText() === "还有 4 个邮箱没收", "只剩被放慢的邮箱开着时不写下一轮照常：" + await stopLine.innerText());
+  results.slowedOnly = slowed.length;
+  await call("accountSetAutoReceive", slowed, false);
 
   at("侧栏底部停止检测");
   await watchTexts();

@@ -261,6 +261,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 自动收取的名单：开着自动收取的邮箱，按侧栏顺序。需要重新授权的放慢：上次收取或检测（取晚的那个）
+    /// 以后不满 `retry_ms`、其间又没换过凭据的，这一轮跳过。两个时刻都没有、比 `now` 还晚（系统时间往回拨过）、
+    /// 或者之后换过凭据（同一毫秒算之后）的照常收。
+    pub fn auto_receive_accounts(&self, now: i64, retry_ms: i64) -> Result<Vec<Account>> {
+        // 上次尝试的时刻；两个都没有时是 0，换凭据的时刻不会早于它，所以照常收
+        const LAST_TRY: &str = "MAX(COALESCE(last_receive_at, 0), COALESCE(last_probe_at, 0))";
+        let conn = self.conn();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE auto_receive = 1 AND NOT (\
+             state = 'auth_required' AND {LAST_TRY} > ?1 - ?2 AND {LAST_TRY} <= ?1 \
+             AND COALESCE(credentials_changed_at, 0) < {LAST_TRY}) ORDER BY sort_order, id"
+        ))?;
+        let rows = statement.query_map(params![now, retry_ms], account_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn get_account(&self, id: i64) -> Result<Account> {
         read_account(&self.conn(), id)
     }
@@ -1826,6 +1842,43 @@ pub(crate) mod tests {
             let account = store.get_account(id).unwrap();
             assert_eq!((account.state, account.last_error.as_deref()), (AccountState::Ok, None), "{id}");
         }
+    }
+
+    #[test]
+    fn 自动收取名单里需要重新授权的按上次收取或检测放慢() {
+        let store = memory_store();
+        const H: i64 = 6 * 3_600_000;
+        // （状态, 检测, 收取, 换凭据, 开着自动收取）
+        let set = |id: i64, state: AccountState, probed: Option<i64>, received: Option<i64>, changed: Option<i64>, auto: bool| {
+            store.conn().execute(
+                "UPDATE accounts SET state = ?2, last_probe_at = ?3, last_receive_at = ?4, credentials_changed_at = ?5, \
+                 auto_receive = ?6 WHERE id = ?1",
+                params![id, state.as_str(), probed, received, changed, auto],
+            ).unwrap();
+        };
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            ids.push(password_account(&store, &format!("{name}@example.com")).0);
+        }
+        let [a, b, c, d, e, f, g] = ids[..] else { unreachable!() };
+        use AccountState as S;
+        set(a, S::Ok, Some(1_000), None, None, true);
+        // 收取比检测晚，按收取算
+        set(b, S::AuthRequired, Some(1_000), Some(5_000), None, true);
+        set(c, S::AuthRequired, None, None, None, true);
+        set(d, S::AuthRequired, None, None, None, false);
+        // 检测以后换过凭据；同一毫秒也算之后
+        set(e, S::AuthRequired, Some(1_000), None, Some(3_000), true);
+        set(f, S::AuthRequired, Some(1_000), None, Some(1_000), true);
+        // 出错的不放慢
+        set(g, S::Error, Some(5_000 + H - 2), None, None, true);
+        let listed = |now: i64| -> Vec<i64> {
+            store.auto_receive_accounts(now, H).unwrap().into_iter().map(|account| account.id).collect()
+        };
+        assert_eq!(listed(5_000 + H - 1), [a, c, e, f, g], "B 上次尝试以后不满 6 小时");
+        assert_eq!(listed(5_000 + H), [a, b, c, e, f, g], "正好满 6 小时就回来");
+        assert_eq!(listed(4_999), [a, b, c, e, f, g], "时刻比现在还晚：系统时间往回拨过，照常收");
+        assert!(!listed(1_000_000_000).contains(&d), "没开自动收取的始终不在");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 import { memo, type MouseEvent } from "react";
-import { Clock, Network, TicketCheck, TriangleAlert } from "lucide-react";
+import { Clock, ClockAlert, Network, TicketCheck, TriangleAlert } from "lucide-react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
-import { formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, TOKEN_STALE_DAYS, tokenAgeDays, type StatusKind } from "@/lib/account";
+import { autoSlowed, formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, TOKEN_STALE_DAYS, tokenAgeDays, type StatusKind } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { useAttentionNow } from "./attentionNow";
 import { ChannelTag } from "./ChannelTag";
@@ -74,9 +74,10 @@ export const AccountRow = memo(function AccountRow({
                 {domain && <span className={account.note ? undefined : "text-faint"}>@{domain}</span>}
               </span>
             </span>
-            {account.autoReceive && (
-              <Clock data-auto-receive aria-label={t("mail.auto.badge")} className="size-3 shrink-0 text-primary/70" />
-            )}
+            {/* 凭据失效的换成放慢的样子；两种都带 data-auto-receive，验收脚本按它数开着的邮箱 */}
+            {account.autoReceive && (autoSlowed(account)
+              ? <ClockAlert data-auto-receive data-auto-slowed role="img" aria-label={t("mail.auto.slowedBadge")} className="size-3 shrink-0 text-warn" />
+              : <Clock data-auto-receive aria-label={t("mail.auto.badge")} className="size-3 shrink-0 text-primary/70" />)}
             {account.proxy.mode !== "inherit" && (
               <Network data-proxy-mode={account.proxy.mode} aria-label={routeNote(t, account.proxy) ?? undefined} className="size-3 shrink-0 text-primary/70" />
             )}
@@ -149,7 +150,11 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
           <span className="font-medium">{t(`status.${kind}`)}</span>
         </div>
         <div className="mt-1 text-[12px] text-muted-foreground">{describeRoute(t, account)}</div>
-        {account.autoReceive && <div className="mt-1 text-[12px] text-muted-foreground">{t("mail.auto.badge")}</div>}
+        {account.autoReceive && (
+          <div data-auto-note className={cn("mt-1 text-[12px]", autoSlowed(account) ? "text-warn" : "text-muted-foreground")}>
+            {t(autoSlowed(account) ? "mail.auto.slowed" : "mail.auto.badge")}
+          </div>
+        )}
         {account.usedAt !== null && (
           <div data-used-note className="mt-1 text-[12px] text-muted-foreground">{t("accounts.used.tooltip", { time: stampText(t, account.usedAt) })}</div>
         )}

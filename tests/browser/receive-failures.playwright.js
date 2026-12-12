@@ -48,7 +48,7 @@ async (p) => {
   // 和界面同一条规则：错误类别归到哪一组
   const KINDS = ["auth", "network", "settings", "server", "other"];
   const kindOf = code => ({ auth: "auth", network: "network", invalid: "settings", protocol: "server" })[code] ?? "other";
-  const NAMES = { auth: "账号授权失效", network: "网络或代理", settings: "设置不全", server: "服务器或协议", other: "其他" };
+  const NAMES = { auth: "账号授权失效", network: "网络、代理或服务器暂不可用", settings: "设置不全", server: "服务器或协议", other: "其他" };
   const expectedGroups = errors => KINDS.map(kind => [kind, errors.filter(e => kindOf(e.code) === kind)]).filter(([, items]) => items.length);
   const sorted = ids => [...new Set(ids)].sort((a, b) => a - b);
   const panel = id => p.locator('[data-failures="' + id + '"]');
@@ -141,7 +141,7 @@ async (p) => {
   assert(all.length === first.errors.length, "一个邮箱一行");
   assert(all.every(line => line.split("\t").length === 2), "每行正好两列：" + JSON.stringify(all));
   assert(all.includes(net1.email + "\t连接超时 请检查代理") && all.includes(net2.email + "\t代理拒绝连接 请换一个代理"), "原因里的制表符和换行换成空格");
-  await panel(first.id).getByRole("button", { name: "复制「网络或代理」这一组的名单" }).click();
+  await panel(first.id).getByRole("button", { name: "复制「网络、代理或服务器暂不可用」这一组的名单" }).click();
   const network = expectedGroups(first.errors).find(([k]) => k === "network")[1];
   await until(async () => (await copied()).split("\n").length === network.length, "只复制这一组");
   assert(sorted((await copied()).split("\n").map(line => accounts.find(a => a.email === line.split("\t")[0]).id)).join() === sorted(network.map(e => e.accountId)).join(), "分组复制只含这一组");

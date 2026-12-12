@@ -1,9 +1,10 @@
 // 使用 Node 22.18+：pnpm test:receive-result
-// 每个邮箱的上次收取结果：什么时候算"最近一次收取失败"、中栏横幅说哪个问题、什么时候不重复显示，以及用到的文案。
+// 每个邮箱的上次收取结果：什么时候算"最近一次收取失败"、中栏横幅说哪个问题、什么时候不重复显示，以及用到的文案；
+// 凭据失效的邮箱自动收取放慢的判定（界面标记和模拟数据的名单）与文案。
 import test from "node:test";
 import assert from "node:assert/strict";
 import zh from "../src/locales/zh-CN.json" with { type: "json" };
-import { accountIssue, issueBannerActions, receiveBadge, receiveFailed, showIssueBanner } from "../src/lib/account.ts";
+import { AUTO_AUTH_RETRY_MS, accountIssue, autoReceiveDue, autoRoundsAhead, autoSlowed, issueBannerActions, receiveBadge, receiveFailed, showIssueBanner } from "../src/lib/account.ts";
 
 const account = (fields = {}) => ({
   id: 1, email: "user@example.com", provider: "imap", state: "ok", probing: false, lastError: null,
@@ -86,4 +87,39 @@ test("文案齐全；密码账号授权失效的提示不再叫人删除账号",
   assert.equal(zh.accounts.menu.editPassword, "修改密码");
   assert.ok(!zh.list.auth.customHint.includes("删除账号后"), zh.list.auth.customHint);
   assert.ok(zh.list.auth.customHint.includes("修改密码"));
+});
+
+test("凭据失效的邮箱放慢：开着自动收取又需要重新授权才算", () => {
+  const on = (fields = {}) => account({ autoReceive: true, ...fields });
+  assert.equal(autoSlowed(on({ state: "auth_required" })), true);
+  assert.equal(autoSlowed(on({ state: "auth_required", probing: true })), true, "检测中仍看库里的状态");
+  for (const state of ["ok", "error", "new"]) assert.equal(autoSlowed(on({ state })), false, state);
+  assert.equal(autoSlowed(account({ state: "auth_required", autoReceive: false })), false, "没开自动收取");
+  // 收取条只在还有没被放慢的邮箱开着时写「下一轮照常」
+  assert.equal(autoRoundsAhead([on({ state: "auth_required" }), account({ state: "ok", autoReceive: false })]), false, "只剩被放慢的");
+  assert.equal(autoRoundsAhead([on({ state: "auth_required" }), on({ state: "error" })]), true);
+  assert.equal(autoRoundsAhead([]), false);
+  const auto = zh.mail.auto;
+  assert.match(auto.slowed, /6 小时/);
+  assert.ok(auto.slowedBadge.includes("放慢"));
+  assert.match(auto.slowedCount, /\{\{count\}\}.*6 小时/);
+  for (const text of [auto.slowed, auto.slowedBadge, auto.slowedCount]) assert.ok(!text.includes("暂停"), "放慢不是停掉：" + text);
+});
+
+test("模拟名单和后端同一条规则", () => {
+  const H = 6 * 3_600_000;
+  assert.equal(AUTO_AUTH_RETRY_MS, H);
+  const lost = (fields = {}) => account({ autoReceive: true, state: "auth_required", ...fields });
+  assert.equal(autoReceiveDue(account({ state: "ok" }), 10), false, "没开自动收取的不收");
+  assert.equal(autoReceiveDue(account({ autoReceive: true, lastReceiveAt: 10, lastProbeAt: 10 }), 11), true, "状态正常的不看时间");
+  assert.equal(autoReceiveDue(account({ autoReceive: true, state: "error", lastProbeAt: 10 }), 11), true, "出错的不放慢");
+  assert.equal(autoReceiveDue(lost(), 5), true, "两项时刻都空的照收");
+  assert.equal(autoReceiveDue(lost({ lastProbeAt: 1_000 }), 1_000 + H - 1), false, "差 1 毫秒满 6 小时");
+  assert.equal(autoReceiveDue(lost({ lastProbeAt: 1_000 }), 1_000 + H), true, "正好满 6 小时");
+  assert.equal(autoReceiveDue(lost({ lastProbeAt: 1_000, lastReceiveAt: 5_000 }), 1_000 + H), false, "取两项里晚的那个");
+  assert.equal(autoReceiveDue(lost({ lastProbeAt: 5_000, lastReceiveAt: 1_000 }), 5_000 + H), true);
+  assert.equal(autoReceiveDue(lost({ lastReceiveAt: 5_000 }), 4_999), true, "时刻在将来：系统时间往回拨过");
+  assert.equal(autoReceiveDue(lost({ lastReceiveAt: 5_000 }), 5_000), false, "同一毫秒算刚试过");
+  assert.equal(autoReceiveDue(lost({ lastReceiveAt: 5_000 }), 11_000, 6_000), true, "传入短间隔时按短间隔算");
+  assert.equal(autoReceiveDue(lost({ lastReceiveAt: 5_000 }), 10_999, 6_000), false);
 });

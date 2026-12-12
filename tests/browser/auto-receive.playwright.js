@@ -1,8 +1,11 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
 // 覆盖：账号、多选、分组右键开关自动收取；到点自动收一轮并在列表上方标出；
 // 收发设置里的间隔、通知、托盘几项的校验与保存；总开关关掉后不再收；
-// 点新邮件通知后回到全部邮件并打开那封邮件（模拟数据用 ?autoOpen=1 代替点通知）。
-// 系统通知和托盘本身只有真实程序里才有，这里验不到。
+// 点新邮件通知后回到全部邮件并打开那封邮件（模拟数据用 ?autoOpen=1 代替点通知）；
+// 凭据失效的邮箱放慢自动收取：侧栏时钟换成放慢的样子、悬停提示和账号状态页写明、收发设置里另数出来，
+// 刚试过的这一轮跳过、满放慢间隔再试（模拟数据用 ?authRetry=6 把 6 小时换成 6 秒），改好密码后马上恢复；
+// 有邮件的邮箱收取时确认凭据失效以后，出错横幅里写明放慢（整页只写一处），关掉自动收取后不再写。
+// 系统通知和托盘本身只有真实程序里才有，这里验不到；一轮没有邮箱收成功、又有邮箱因网络失败时的快速重试没有界面，由 Rust 单元测试覆盖。
 // 启动 pnpm dev 后，在项目根目录运行（脚本会自己带上参数刷新页面，从空的模拟数据开始）：
 //   npx --package @playwright/cli playwright-cli -s=auto-receive open http://localhost:1420
 //   npx --package @playwright/cli playwright-cli -s=auto-receive run-code --filename=tests/browser/auto-receive.playwright.js
@@ -19,6 +22,10 @@ async (p) => {
     const { api } = await import("/src/ipc/index.ts");
     return api[name](...args);
   }, [name, args]);
+  const control = (method, arg) => p.evaluate(async ([method, arg]) => {
+    const { mockReceiveControl } = await import("/src/ipc/mockReceive.ts");
+    mockReceiveControl[method](arg);
+  }, [method, arg ?? null]);
   const row = id => p.locator('[role=option][data-account-id="' + id + '"]');
   const badge = id => row(id).locator("[data-auto-receive]");
   const menuItem = name => p.getByRole("menuitem", { name });
@@ -42,6 +49,31 @@ async (p) => {
     await p.getByRole("button", { name: "收发设置" }).click();
     await p.getByRole("dialog").waitFor();
     await p.waitForFunction(() => !document.querySelector("fieldset[disabled]"));
+  };
+  // 界面状态从界面用的那一份仓库里读：开发服务器热更新过的模块，界面加载的地址带 ?t=，按它实际加载的地址取
+  const ui = (method, ...args) => p.evaluate(async ([method, args]) => {
+    const url = performance.getEntriesByType("resource").map(e => e.name).find(n => /\/src\/stores\/ui\.ts(\?|$)/.test(n)) ?? "/src/stores/ui.ts";
+    const { useUi } = await import(url);
+    if (method) useUi.getState()[method](...args);
+    return [...useUi.getState().selectedIds];
+  }, [method ?? null, args]);
+  const accountOf = async id => (await call("accountList")).find(a => a.id === id);
+  // 鼠标挪开：提示离开触发区以后还要再动一下才会关（中间有一块通往提示的缓冲区），所以分几步挪、到了再动一下
+  const away = async () => {
+    const size = p.viewportSize() ?? { width: 1280, height: 800 };
+    await p.mouse.move(size.width - 8, size.height - 8, { steps: 4 });
+    await p.mouse.move(size.width - 4, size.height - 4);
+    await until(async () => await p.locator("[data-account-tooltip]").count() === 0, "悬停提示关掉");
+  };
+  /** 悬停这一行，读出提示的文字 */
+  const tooltipOf = async id => {
+    await away();
+    await row(id).hover();
+    const tip = p.locator("[data-account-tooltip]");
+    await tip.waitFor();
+    const text = await tip.innerText();
+    await away();
+    return text;
   };
   const toggle = name => p.getByRole("switch", { name, exact: true });
   const isOn = async name => await toggle(name).getAttribute("aria-checked") === "true";
@@ -214,6 +246,91 @@ async (p) => {
   await p.waitForFunction(() => !document.querySelector('button[data-mail-id][aria-pressed="true"]'));
   await p.getByRole("heading", { name: "全部收件箱" }).waitFor();
   await call("accountSetAutoReceive", [a.id, b.id], false);
+
+  // ---------- 第三部分：凭据失效的邮箱放慢 ----------
+  at("凭据失效的邮箱开着自动收取");
+  await p.goto(origin + "/?count=42&fail=0&autoEvery=3&authRetry=6&receiveMs=150");
+  await guard();
+  await p.locator("[role=option][data-account-id]").first().waitFor();
+  const seeded = await call("accountList");
+  const fine = seeded.find(x => x.state === "ok" && !x.probing);
+  const lost = seeded.find(x => x.provider === "imap" && x.state === "auth_required" && !x.probing);
+  assert(fine && lost, "模拟数据里要有可用的邮箱和需要重新授权的密码邮箱");
+  assert(lost.lastReceiveAt === null && Date.now() - lost.lastProbeAt > 6000, "种子数据的检测在一小时以前，已经满放慢间隔");
+  await call("accountSetAutoReceive", [fine.id, lost.id], true);
+
+  at("刚试过的这一轮跳过，满放慢间隔再试");
+  // 两个都到点：一起收，凭据失效的照旧按确认失效失败
+  const r1 = await nextRound(null);
+  assert(r1.total === 2 && r1.errors.length === 1 && r1.errors[0].accountId === lost.id && r1.errors[0].code === "auth", "第一轮两个都收，凭据失效的失败：" + JSON.stringify(r1));
+  const r2 = await nextRound(r1.id);
+  assert(r2.total === 1 && r2.failed === 0, "刚试过的凭据失效邮箱这一轮跳过：" + JSON.stringify(r2));
+  const r3 = await nextRound(r2.id, 2);
+  assert(r3.errors.some(e => e.accountId === lost.id), "满放慢间隔以后再试一次");
+  results.slowed = { first: r1.total, skipped: r2.total, again: r3.total };
+
+  at("侧栏、悬停提示和账号状态页写明放慢");
+  await ui("revealAccounts", [lost.id]);
+  await until(async () => (await ui()).join() === String(lost.id), "选中凭据失效的邮箱");
+  await row(lost.id).locator("[data-auto-receive][data-auto-slowed]").waitFor();
+  assert(await p.locator("[data-auto-slowed]").count() === 1, "只有凭据失效的那一个换成放慢的样子");
+  assert(await row(lost.id).locator("[data-auto-slowed]").getAttribute("aria-label") === "自动收取已放慢：凭据失效", "放慢的图标要有说明");
+  const slowTip = await tooltipOf(lost.id);
+  assert(slowTip.includes("自动收取已放慢到每 6 小时试一次") && !slowTip.includes("已开启自动收取"), "悬停提示写明放慢：" + slowTip);
+  assert(!slowTip.includes("暂停"), "放慢不是暂停：" + slowTip);
+  await p.locator("[data-auto-slowed-note]").waitFor();
+  assert((await p.locator("[data-auto-slowed-note]").innerText()).includes("改好后马上恢复"), "账号状态页写明改好后恢复");
+  // 可用的邮箱照旧是普通的时钟
+  await ui("revealAccounts", [fine.id]);
+  await until(async () => (await ui()).join() === String(fine.id), "选中可用的邮箱");
+  await row(fine.id).locator("[data-auto-receive]").waitFor();
+  assert(await row(fine.id).locator("[data-auto-slowed]").count() === 0, "可用的邮箱不该是放慢的样子");
+  const fineTip = await tooltipOf(fine.id);
+  assert(fineTip.includes("已开启自动收取") && !fineTip.includes("放慢"), "可用的邮箱照旧写已开启：" + fineTip);
+  await ui("revealAccounts", [lost.id]);
+  await until(async () => (await ui()).join() === String(lost.id), "回到凭据失效的邮箱");
+
+  at("收发设置里另数凭据失效的");
+  await openSettings();
+  assert((await p.locator("[data-auto-count]").innerText()) === "现在有 2 个邮箱开着。", "开着的照旧都算上");
+  assert((await p.locator("[data-auto-slowed-count]").innerText()).includes("其中 1 个凭据失效"), "另说有几个被放慢");
+  await p.getByRole("dialog").getByRole("button", { name: "取消" }).click();
+  await p.getByRole("dialog").waitFor({ state: "hidden" });
+
+  at("改好密码后马上恢复");
+  const before = await accountOf(lost.id);
+  await call("accountUpdate", lost.id, { groupId: before.groupId, note: before.note, loginName: before.loginName, serverId: before.serverId, clientId: null, password: "fixture-new-pw" });
+  await until(async () => { const now = await accountOf(lost.id); return now.state === "ok" && !now.probing; }, "改密码以后检测通过");
+  await until(async () => await row(lost.id).locator("[data-auto-slowed]").count() === 0, "侧栏的放慢样子消失");
+  assert(await row(lost.id).locator("[data-auto-receive]").count() === 1, "仍是开着自动收取的时钟");
+  assert(await p.locator("[data-auto-slowed-note]").count() === 0, "账号状态页不再写放慢");
+  const recovered = await nextRound((await call("receiveStatus")).id, 2);
+  assert(recovered.failed === 0, "恢复以后两个都收成功：" + JSON.stringify(recovered));
+
+  at("出错横幅里写明放慢");
+  // 可用的邮箱已经收下了邮件：确认凭据失效以后列表照常显示邮件，上方是出错横幅，不是账号状态页
+  const rejected = "登录被拒绝：请检查登录名、密码或邮箱授权码";
+  await control("failWith", { [fine.id]: { code: "auth", message: rejected, revoked: true } });
+  const revoked = await until(async () => {
+    const job = await call("receiveStatus");
+    return job && job.auto && !job.running && job.errors.some(e => e.accountId === fine.id && e.code === "auth") ? job : null;
+  }, "自动收取时确认凭据失效");
+  await control("reset");
+  assert((await accountOf(fine.id)).state === "auth_required", "改成需要重新授权：" + JSON.stringify(revoked.errors));
+  await ui("revealAccounts", [fine.id]);
+  await until(async () => (await ui()).join() === String(fine.id), "选中刚失效的邮箱");
+  await p.locator("li[data-mail-row]").first().waitFor();
+  const banner = p.locator('[data-account-issue="state"]');
+  await banner.locator("[data-auto-slowed-note]").waitFor();
+  assert((await banner.innerText()).includes("需要重新授权"), "横幅按状态写需要重新授权");
+  assert((await banner.locator("[data-auto-slowed-note]").innerText()).includes("改好后马上恢复"), "横幅写明放慢和改好后恢复");
+  assert(await p.locator("[data-auto-slowed-note]").count() === 1, "整页只写一处，不和账号状态页重复");
+  // 关掉自动收取：横幅还在，不再写放慢
+  await call("accountSetAutoReceive", [fine.id], false);
+  await until(async () => await banner.locator("[data-auto-slowed-note]").count() === 0, "关掉自动收取后横幅不再写放慢");
+  assert(await banner.isVisible(), "横幅照旧说需要重新授权");
+  results.banner = rejected;
+  await call("accountSetAutoReceive", [fine.id, lost.id], false);
 
   return { ok: true, ...results };
   } catch (error) {

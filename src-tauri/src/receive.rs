@@ -86,6 +86,10 @@ pub struct ReceiveJob {
     /// 结束的时刻（毫秒时间戳）；还在跑时为空
     finished_at: Option<i64>,
     errors: Vec<ReceiveFailure>,
+    /// 这一轮各邮箱结果的计数，自动收取据此决定下一轮（见 `RoundSummary`）。和 `done`、`failed` 不同，
+    /// 删掉账号时不跟着变：收取中途删掉一个失败的邮箱，不能让这一轮看起来像有邮箱收成功了。不交给界面
+    #[serde(skip)]
+    tally: RoundSummary,
 }
 
 /// 收取任务在应用里的那一份状态。
@@ -151,6 +155,7 @@ pub(crate) fn claim(
         running: true,
         finished_at: None,
         errors: Vec::new(),
+        tally: RoundSummary::default(),
     };
     let replaced = slot.current.replace(job.clone());
     // 换下来的是有失败的手动任务：名单并进上次手动收取，不管这次是手动还是自动。
@@ -244,22 +249,57 @@ fn record(state: &AppState, account_id: i64, email: String, result: freemail_cor
     }
     job.active = job.active.saturating_sub(1);
     job.done += 1;
-    if let Err(error) = result {
-        job.failed += 1;
-        job.errors.push(ReceiveFailure { account_id, email, code: error.code(), message: error.to_string() });
+    match result {
+        Ok(()) => job.tally.ok += 1,
+        Err(error) => {
+            let code = error.code();
+            job.failed += 1;
+            job.tally.failed += 1;
+            job.tally.network += usize::from(code == "network");
+            job.errors.push(ReceiveFailure { account_id, email, code, message: error.to_string() });
+        }
     }
     if !job.auto {
         drop_last_manual(last_manual, |id| id == account_id);
     }
 }
 
-/// 这一批收完了（或者叫停后正在收的都收完了）。
-fn finish(state: &AppState) {
-    if let Some(job) = lock(state).current.as_mut() {
-        job.running = false;
-        job.active = 0;
-        job.finished_at = Some(now_ms());
+/// 一轮收取的汇总。计数在 `record` 里随每个邮箱的结果累加，删掉账号时不跟着变；
+/// 叫停与否在 `finish` 的同一把锁里补上：结束以后马上可能有新的一轮占位把当前任务换掉。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RoundSummary {
+    /// 收成功的邮箱数
+    pub ok: usize,
+    /// 开工了但失败的邮箱数（叫停时没开工的不算）
+    pub failed: usize,
+    /// 失败里网络类（`Error::code` 是 network）的个数
+    pub network: usize,
+    /// 叫停过（点了停止、恢复备份），或者有邮箱没开工
+    pub halted: bool,
+}
+
+impl RoundSummary {
+    /// 没有邮箱收成功、至少一个因网络失败、没被叫停：多半是网络还没通（比如刚睡醒）。
+    /// 同一轮里别的邮箱因为本机配置、微软邮箱还没定下通道之类的原因失败也算：这类邮箱每一轮都会失败，
+    /// 不能让它们挡住重试
+    pub fn outage(&self) -> bool {
+        self.ok == 0 && self.network > 0 && !self.halted
     }
+
+    /// 有邮箱收成功了
+    pub fn any_ok(&self) -> bool {
+        self.ok > 0
+    }
+}
+
+/// 这一批收完了（或者叫停后正在收的都收完了）。返回这一轮的汇总；没有任务时是空的。
+fn finish(state: &AppState) -> RoundSummary {
+    let mut slot = lock(state);
+    let Some(job) = slot.current.as_mut() else { return RoundSummary::default() };
+    job.running = false;
+    job.active = 0;
+    job.finished_at = Some(now_ms());
+    RoundSummary { halted: job.stopping || job.stopped > 0, ..job.tally }
 }
 
 /// 现在的收取状态；从没收取过时为空。
@@ -273,7 +313,7 @@ fn status(state: &AppState) -> Option<ReceiveStatus> {
 /// 中途被叫停（`stop`）时，还没开工的不再收，正在收的收完。
 ///
 /// `auto` 是后台自动收取的一轮：只收收件箱和垃圾箱的新邮件，最近对过账的邮箱不再对账
-/// （见 `Core::receive_account_auto`），这时 `folders`、`mode` 不起作用。
+/// （见 `Core::receive_account_auto`），这时 `folders`、`mode` 不起作用。返回这一轮的汇总，自动收取据此决定下一轮。
 pub(crate) async fn run(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -282,7 +322,7 @@ pub(crate) async fn run(
     folders: ReceiveFolders,
     mode: ReceiveMode,
     auto: bool,
-) {
+) -> RoundSummary {
     // 刚占的位，开关就是这一次的
     let cancel = Arc::clone(&lock(state).cancel);
     receive::run_accounts(
@@ -309,9 +349,10 @@ pub(crate) async fn run(
         |account, result| record(state, account.id, account.email, result),
     )
     .await;
-    finish(state);
+    let summary = finish(state);
     let _ = app.emit(EVENT_ACCOUNTS_CHANGED, ());
     let _ = app.emit(EVENT_RECEIVE_CHANGED, ());
+    summary
 }
 
 #[tauri::command]
@@ -802,6 +843,101 @@ mod job_tests {
         assert_eq!((current(&app).failed, current(&app).errors.len()), (0, 0));
         assert!(serde_json::to_value(status(&app).unwrap()).unwrap()["lastManual"].is_null());
         assert!(!forget_accounts(&app, &[2, 3, 5]), "再删一次什么也不变");
+    }
+
+    #[test]
+    fn 一轮的汇总在结束时算出并分清叫停和失败类别() {
+        let (_dir, app) = app();
+        let net = || Error::Network("连接超时".into());
+        let summary = |ok, failed, network, halted| RoundSummary { ok, failed, network, halted };
+        assert_eq!(finish(&app), RoundSummary::default(), "没有任务时是空的");
+
+        // 两个都因网络失败：多半是网络没通
+        claim(&app, 2, SYNC, INCOMING, true).unwrap();
+        fail(&app, 1, net());
+        fail(&app, 2, net());
+        let all_down = finish(&app);
+        assert_eq!(all_down, summary(0, 2, 2, false));
+        assert!(all_down.outage() && !all_down.any_ok());
+
+        // 一个成功一个网络失败
+        claim(&app, 2, SYNC, INCOMING, true).unwrap();
+        ok(&app, 1);
+        fail(&app, 2, net());
+        let partly = finish(&app);
+        assert_eq!(partly, summary(1, 1, 1, false));
+        assert!(partly.any_ok() && !partly.outage());
+
+        // 网络失败加别的失败（授权失败、本机配置出错、微软邮箱还没定下通道）：没有收成功的，照样算断网
+        claim(&app, 3, SYNC, INCOMING, true).unwrap();
+        fail(&app, 1, net());
+        fail(&app, 2, auth());
+        fail(&app, 3, Error::Invalid("没有设置邮局".into()));
+        let mixed = finish(&app);
+        assert_eq!(mixed, summary(0, 3, 1, false));
+        assert!(mixed.outage() && !mixed.any_ok(), "一个坏邮箱不能挡住断网重试");
+
+        // 全是别的失败、没有网络类的：不算断网
+        claim(&app, 2, SYNC, INCOMING, true).unwrap();
+        fail(&app, 1, auth());
+        fail(&app, 2, Error::Protocol("服务器拒绝".into()));
+        let other = finish(&app);
+        assert_eq!(other, summary(0, 2, 0, false));
+        assert!(!other.outage() && !other.any_ok());
+
+        // 开工一个网络失败后叫停，另两个没开工
+        let job = claim(&app, 3, SYNC, INCOMING, true).unwrap();
+        fail(&app, 1, net());
+        assert!(stop(&app, Some(&job.id)));
+        record(&app, 2, "user2@example.com".into(), Err(Error::Cancelled));
+        record(&app, 3, "user3@example.com".into(), Err(Error::Cancelled));
+        let halted = finish(&app);
+        assert_eq!(halted, summary(0, 1, 1, true));
+        assert!(!halted.outage() && !halted.any_ok(), "叫停的轮次不算断网");
+
+        // 点了停止时都已经开工：没有没收的邮箱，但叫停过
+        let job = claim(&app, 1, SYNC, INCOMING, true).unwrap();
+        started(&app);
+        assert!(stop(&app, Some(&job.id)));
+        record(&app, 1, "user1@example.com".into(), Err(net()));
+        assert_eq!(finish(&app), summary(0, 1, 1, true));
+
+        // 一个都没开工
+        let job = claim(&app, 2, SYNC, INCOMING, true).unwrap();
+        assert!(stop(&app, Some(&job.id)));
+        record(&app, 1, "user1@example.com".into(), Err(Error::Cancelled));
+        record(&app, 2, "user2@example.com".into(), Err(Error::Cancelled));
+        let idle = finish(&app);
+        assert_eq!(idle, summary(0, 0, 0, true));
+        assert!(!idle.outage() && !idle.any_ok());
+        assert!(current(&app).finished_at.is_some() && !current(&app).running, "汇总和结束标记在同一次里");
+    }
+
+    #[test]
+    fn 收取中删掉失败的邮箱不改这一轮的汇总() {
+        let (_dir, app) = app();
+        let net = || Error::Network("连接超时".into());
+        // 睡醒那一轮三个都断网，用户在收取途中删掉了已经失败的一个
+        claim(&app, 3, SYNC, INCOMING, true).unwrap();
+        fail(&app, 1, net());
+        fail(&app, 2, net());
+        assert!(forget_accounts(&app, &[1]));
+        fail(&app, 3, net());
+        let job = current(&app);
+        assert_eq!((job.done, job.failed), (3, 2), "界面上的进度不动，失败名单照删掉后的来");
+        let summary = finish(&app);
+        assert_eq!(summary, RoundSummary { ok: 0, failed: 3, network: 3, halted: false });
+        assert!(summary.outage() && !summary.any_ok(), "删掉一个失败的邮箱不会变成有邮箱收成功");
+        assert!(serde_json::to_value(status(&app).unwrap()).unwrap().get("tally").is_none(), "计数不交给界面");
+
+        // 一个成功、一个失败后删掉失败的：照样算有收成功的
+        claim(&app, 2, SYNC, INCOMING, true).unwrap();
+        ok(&app, 1);
+        fail(&app, 2, net());
+        assert!(forget_accounts(&app, &[2]));
+        let summary = finish(&app);
+        assert_eq!(summary, RoundSummary { ok: 1, failed: 1, network: 1, halted: false });
+        assert!(summary.any_ok() && !summary.outage());
     }
 
     #[test]

@@ -143,6 +143,40 @@ export function issueBannerActions(account: AccountDto, accountStateShown: boole
   return !(accountStateShown && stateOffersActions(statusOf(account)));
 }
 
+// ---------- 凭据失效的邮箱放慢自动收取 ----------
+
+/** 凭据失效的邮箱自动收取放慢到多久试一次（毫秒），和核心库 AUTO_AUTH_RETRY_MS 一致 */
+export const AUTO_AUTH_RETRY_MS = 6 * 3_600_000;
+
+/**
+ * 开着自动收取、又需要重新授权：自动收取放慢到每 6 小时试一次。侧栏图标、提示、计数用它。
+ * 和后端一样看库里的状态，检测中也算；说的是规则本身，不看时间，免得图标在 6 小时窗口两边来回变
+ */
+export function autoSlowed(a: Pick<AccountDto, "autoReceive" | "state">): boolean {
+  return a.autoReceive && a.state === "auth_required";
+}
+
+/** 有开着自动收取、又没被放慢的邮箱：下一轮会按间隔照常来。只剩被放慢的邮箱时收取条不这么许诺 */
+export function autoRoundsAhead(list: readonly Pick<AccountDto, "autoReceive" | "state">[]): boolean {
+  return list.some((a) => a.autoReceive && !autoSlowed(a));
+}
+
+/**
+ * 这一轮自动收取收不收它，规则和后端 auto_receive_accounts 一样：需要重新授权的，上次收取或检测（取晚的那个）
+ * 以后不满 `retryMs` 就跳过；两个时刻都没有、比现在还晚（系统时间往回拨过）的照常收。
+ * 后端另外看之后有没有换过凭据；模拟数据不记换凭据的时刻，这一条不模拟。模拟数据的名单用
+ */
+export function autoReceiveDue(
+  a: Pick<AccountDto, "autoReceive" | "state" | "lastReceiveAt" | "lastProbeAt">,
+  now: number,
+  retryMs = AUTO_AUTH_RETRY_MS,
+): boolean {
+  if (!a.autoReceive) return false;
+  if (a.state !== "auth_required") return true;
+  const lastTry = Math.max(a.lastReceiveAt ?? 0, a.lastProbeAt ?? 0);
+  return lastTry === 0 || lastTry > now || now - lastTry >= retryMs;
+}
+
 export function matchesQuery(account: AccountDto, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (needle === "") return true;

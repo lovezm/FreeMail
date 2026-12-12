@@ -3,7 +3,11 @@
 
 import type { ReceiveFailure } from "@/ipc/types";
 
-/** 分组的先后：先是要用户动手的（重新授权、改网络或代理、补设置），再是服务器那边的，最后是其他 */
+/**
+ * 分组的先后：先是要用户动手的（重新授权、改网络或代理、补设置），再是服务器那边的，最后是其他。
+ * 服务器登录时回临时故障码（维护、连接数超限之类）在后端算网络类，归在 network 这一组，组名和提示都写了这一种；
+ * 不挪到 server 组：自动收取的快速重试看的就是网络类失败
+ */
 export const FAILURE_KINDS = ["auth", "network", "settings", "server", "other"] as const;
 export type FailureKind = (typeof FAILURE_KINDS)[number];
 

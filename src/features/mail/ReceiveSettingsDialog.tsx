@@ -9,6 +9,7 @@ import { Switch } from "@/components/ui/switch";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { api, type ReceiveSettings } from "@/ipc";
+import { autoSlowed } from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { PROXIES_KEY } from "@/features/proxy/proxy";
 import { useUi } from "@/stores/ui";
@@ -29,7 +30,10 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
     { autoReceive: true, notifyNewMail: true, notifyShowCode: true, keepInTray: false });
   const [every, setEvery] = useState("5");
   const [historyDays, setHistoryDays] = useState(365);
-  const watched = useAccounts().data?.filter((a) => a.autoReceive).length ?? 0;
+  // 开着自动收取的邮箱都算上；凭据失效、被放慢的另外说一句，它们确实开着
+  const accounts = useAccounts().data;
+  const watched = accounts?.filter((a) => a.autoReceive).length ?? 0;
+  const slowed = accounts?.filter(autoSlowed).length ?? 0;
   const qc = useQueryClient();
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -114,7 +118,7 @@ export function ReceiveSettingsDialog({ onClose, onReturnFocus }: { onClose(): v
           </div>
           <div className="flex items-center justify-between gap-3 border-t pt-4">
             <div><Label htmlFor="auto-receive">{t("mail.auto.enable")}</Label>
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.auto.enableHint")} <span data-auto-count>{t(watched ? "mail.auto.watched" : "mail.auto.watchedNone", { count: watched })}</span></p></div>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t("mail.auto.enableHint")} <span data-auto-count>{t(watched ? "mail.auto.watched" : "mail.auto.watchedNone", { count: watched })}</span>{slowed > 0 && <> <span data-auto-slowed-count>{t("mail.auto.slowedCount", { count: slowed })}</span></>}</p></div>
             <Switch id="auto-receive" checked={auto.autoReceive} onCheckedChange={(on) => setAuto({ ...auto, autoReceive: on })} />
           </div>
           {auto.autoReceive && <div className="space-y-1.5">

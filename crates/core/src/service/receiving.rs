@@ -37,6 +37,9 @@ pub struct SeenOutcome {
 /// 同时向多少个账号的服务器回写已读状态。
 const SEEN_ACCOUNTS: usize = 8;
 
+/// 需要重新授权的邮箱，自动收取放慢到多久试一次（毫秒）。前端 src/lib/account.ts 里有一份同名的，两边要一致
+pub const AUTO_AUTH_RETRY_MS: i64 = 6 * 60 * 60 * 1000;
+
 impl ReceiveRoute {
     /// UIDVALIDITY 的命名空间只在当前服务器、登录用户、邮箱内成立。
     pub(super) fn source(&self, account: &Account) -> String {
@@ -102,9 +105,14 @@ impl Core {
     pub fn last_mail_id(&self) -> Result<i64> {
         self.store.last_mail_id()
     }
-    /// 打开了自动收取的邮箱。一个都没有时返回空，不算出错。
-    pub fn auto_receive_targets(&self) -> Result<Vec<Account>> {
-        Ok(self.list_accounts()?.into_iter().filter(|account| account.auto_receive).collect())
+    /// 这一轮自动收取的邮箱：打开了自动收取的，按侧栏顺序。一个都没有时返回空，不算出错。
+    ///
+    /// 需要重新授权的放慢到每 `AUTO_AUTH_RETRY_MS` 试一次，从上次收取或检测算起，免得每隔几分钟拿错误的凭据去登录，
+    /// 让服务商锁号或拉黑共用的代理出口；不完全停掉，是因为没带响应码的临时故障也会被当成登录被拒，隔一阵还能自己好。
+    /// 之后换过凭据的马上回到名单（改了密码、检测被叫停时状态还没变）。`now` 由调用方给，方便测试。
+    /// 手动收取、托盘收取全部、本地 API 的 refresh、等验证码不走这里，不受影响
+    pub fn auto_receive_targets(&self, now: i64) -> Result<Vec<Account>> {
+        self.store.auto_receive_accounts(now, AUTO_AUTH_RETRY_MS)
     }
     /// 一轮收取带来的新邮件，从新到旧，最多给 `limit` 封，`total` 是总数。
     ///
@@ -906,10 +914,10 @@ mod tests {
         for name in ["a", "b", "c"] {
             ids.push(store.insert_account(&NewAccount::microsoft(format!("{name}@example.test"), None), &[])?);
         }
-        assert!(core.auto_receive_targets()?.is_empty(), "新加的邮箱缺省不自动收取");
+        assert!(core.auto_receive_targets(crate::model::now_ms())?.is_empty(), "新加的邮箱缺省不自动收取");
         assert_eq!(core.set_accounts_auto_receive(&[ids[0], ids[2], ids[0]], true)?, 2);
         let emails = |core: &Core| -> Result<Vec<String>> {
-            Ok(core.auto_receive_targets()?.into_iter().map(|account| account.email).collect())
+            Ok(core.auto_receive_targets(crate::model::now_ms())?.into_iter().map(|account| account.email).collect())
         };
         assert_eq!(emails(&core)?, ["a@example.test", "c@example.test"]);
         assert!(core.set_accounts_auto_receive(&[ids[1], -5], true).is_err());

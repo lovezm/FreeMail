@@ -300,8 +300,13 @@ mod tests {
             read_image_response(good).await.unwrap(),
             format!("data:image/png;base64,{PNG}")
         );
+        // 服务器把 png 说成 jpeg：按内容给出 image/png
+        let mislabeled = serve_response("Content-Type: image/jpeg\r\n", png.clone()).await;
+        assert_eq!(
+            read_image_response(mislabeled).await.unwrap(),
+            format!("data:image/png;base64,{PNG}")
+        );
         for (header, bytes) in [
-            ("image/jpeg", png.clone()),
             ("image/svg+xml", b"<svg/>".to_vec()),
             ("image/png", b"not a png".to_vec()),
             ("text/html", png.clone()),

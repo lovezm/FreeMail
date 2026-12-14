@@ -473,8 +473,10 @@ fn 小邮件仅恢复正文引用的同封位图且不改原文() {
     );
     assert!(mail.complete);
     assert_eq!(mail.html.as_deref(), Some(html));
-    assert_eq!(mail.inline_images.len(), 1);
-    assert_eq!(mail.inline_images[0].cid, "Logo@test");
+    // 声明成 jpeg、内容其实是 png 的（wrong）也恢复，按内容给出 image/png
+    let png_url = format!("data:image/png;base64,{PNG}");
+    let images: Vec<(&str, &str)> = mail.inline_images.iter().map(|i| (i.cid.as_str(), i.data_url.as_str())).collect();
+    assert_eq!(images, [("Logo@test", png_url.as_str()), ("wrong", png_url.as_str())]);
     // 清单：被正文引用、又不是 attachment 处置的算内嵌；Content-ID 大小写不同的不算被引用
     let manifest = mail.attachments.as_ref().unwrap();
     let inline: Vec<(&str, bool)> = manifest.items.iter().map(|i| (i.cid.as_deref().unwrap(), i.inline)).collect();
@@ -484,10 +486,6 @@ fn 小邮件仅恢复正文引用的同封位图且不改原文() {
     );
     assert_eq!(manifest.count, 3);
     assert!(manifest.items.iter().all(|i| i.name == "logo.png"));
-    assert_eq!(
-        mail.inline_images[0].data_url,
-        format!("data:image/png;base64,{PNG}")
-    );
 }
 
 #[path = "attachment_tests.rs"]

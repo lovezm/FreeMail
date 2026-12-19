@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 160 160" role="img" aria-label="FreeMail">
+<title>FreeMail</title>
+<g transform="translate(16 16)"><defs><linearGradient id="ink" x1="0" y1="0" x2="0.8" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#315998"/><stop offset="1" stop-color="#193667"/></linearGradient></defs><path d="M50 0H78C96 0 105 0 114.8 6.7 123.7 12.8 128 22.4 128 48V80C128 102.7 125.2 113.1 114.5 121.1 106.2 127.2 97.3 128 77 128H51C30.7 128 21.8 127.2 13.5 121.1 2.8 113.1 0 102.7 0 80V48C0 22.4 4.3 12.8 13.2 6.7 23 0 32 0 50 0Z" fill="url(#ink)"/><g transform="translate(12.7 0) scale(1 1.29)"><path fill="#FDF9EE" d="M4.9 25H71.6L51.6 52.4 4.4 26.5Q2.3 25.3 4.9 25Z"/>
+<path fill="#FF765C" d="M79.3 25H98Q99.5 25 98.1 26L61.5 49.3Z"/>
+<path fill="#FDF9EE" d="M12.4 37 48.4 57.1Q52.1 59.2 55.8 56.9L95.1 32.3 86.9 66.5Q85.1 74 77.1 74H13.3Q11.9 74 12.3 72.6L14.3 65H29.4Q32.2 65 32.9 62.4L33.6 59.9H4.8Q3.3 59.9 3.7 58.4L5.6 51.2H20.9Q23.8 51.2 24.6 48.2L24.9 46.8H11.3Q9.8 46.8 10.2 45.3Z"/></g></g>
+</svg>

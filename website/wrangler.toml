@@ -1,0 +1,15 @@
+# FreeMail Website - Cloudflare Workers Static Assets deployment
+# See: https://developers.cloudflare.com/workers/static-assets/
+
+name = "freemail-site"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[assets]
+directory = "./dist"
+
+# Optional: custom headers for caching
+# [[headers]]
+# path = "/brand/*"
+# [headers.headers]
+# Cache-Control = "public, max-age=31536000, immutable"

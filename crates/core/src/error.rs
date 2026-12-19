@@ -11,6 +11,15 @@ pub enum Error {
     #[error("数据解密失败，本机密钥可能已被更换")]
     Crypto,
 
+    /// 取不到本机主密钥（钥匙串里没有这一条，或者数据目录里没有 master.key），而库里已有加密的数据。
+    /// 这时不生成新密钥：新密钥解不开旧数据，之后写进去的又和旧数据各用一把密钥
+    #[error("找不到本机主密钥，而数据库里已有用它加密的数据；为免这些数据再也解不开，程序没有生成新密钥")]
+    KeyMissing,
+
+    /// 取到了本机主密钥，但它解不开这份库里抽查的任何一条加密数据：多半是别处的数据目录拷到了这台电脑上
+    #[error("本机主密钥和这份数据库对不上，库里加密的数据一条也解不开")]
+    KeyMismatch,
+
     #[error("网络错误：{0}")]
     Network(String),
 
@@ -66,6 +75,8 @@ impl Error {
             Error::Db(_) => "db",
             Error::Keyring(_) => "keyring",
             Error::Crypto => "crypto",
+            Error::KeyMissing => "key_missing",
+            Error::KeyMismatch => "key_mismatch",
             Error::Network(_) => "network",
             Error::ImageDns => "image_dns",
             Error::Auth(_) => "auth",
@@ -82,14 +93,16 @@ impl Error {
         }
     }
 
-    /// 启动失败时说明页按哪一类写原因和处理办法：keyring、schema_newer、upgrade_copy、upgrade_failed、
-    /// db_busy、db_corrupt、storage、other。按 SQLite 的错误码和系统读写错误的种类细分，
+    /// 启动失败时说明页按哪一类写原因和处理办法：keyring、key_missing、key_mismatch、schema_newer、upgrade_copy、
+    /// upgrade_failed、db_busy、db_corrupt、storage、other。按 SQLite 的错误码和系统读写错误的种类细分，
     /// `code()` 对这些一律是 db 或 io，分不出来。
     pub fn startup_kind(&self) -> &'static str {
         use rusqlite::ErrorCode as Sqlite;
         use std::io::ErrorKind as Io;
         match self {
             Error::Keyring(_) => "keyring",
+            Error::KeyMissing => "key_missing",
+            Error::KeyMismatch => "key_mismatch",
             Error::SchemaNewer { .. } => "schema_newer",
             // 拷副本时读到坏页、库被锁住：按里面那一层说。前者怎么腾空间重试都没用，后者要先关掉别的程序
             Error::UpgradeCopy { reason, .. } => match reason.startup_kind() {
@@ -159,6 +172,8 @@ mod tests {
             (io(ErrorKind::ReadOnlyFilesystem), "storage"),
             (io(ErrorKind::NotFound), "other"),
             (Error::Keyring("用户拒绝了授权".into()), "keyring"),
+            (Error::KeyMissing, "key_missing"),
+            (Error::KeyMismatch, "key_mismatch"),
             (Error::Crypto, "other"),
             (Error::Network("连不上".into()), "other"),
             (Error::Invalid("不对".into()), "other"),
@@ -196,5 +211,8 @@ mod tests {
         let text = failed.to_string();
         assert!(text.contains("第 20 版升级到第 22 版") && text.contains("仍是第 20 版"), "{text}");
         assert!(text.contains("pre-upgrade-v20-20261213-101500") && text.ends_with("脚本出错"), "{text}");
+        assert_eq!((Error::KeyMissing.code(), Error::KeyMismatch.code()), ("key_missing", "key_mismatch"));
+        assert!(Error::KeyMissing.to_string().contains("没有生成新密钥"));
+        assert!(Error::KeyMismatch.to_string().contains("对不上"));
     }
 }

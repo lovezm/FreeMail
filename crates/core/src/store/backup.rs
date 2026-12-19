@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use super::forward::TARGET_CONTEXT;
 use super::attachment::attachments_context;
+use super::key_check::write_key_check;
 use super::mail::{SETTINGS_CONTEXT, body_context, content_context, verification_context};
 use super::proxy::PROXY_CONTEXT;
 use super::{MIGRATIONS, Store, migrate, sealed_setting_context, secret_context};
@@ -646,6 +647,9 @@ impl Store {
         settle_outbound(&conn, crate::model::now_ms())?;
 
         let unreadable = rekey(&mut conn, from, &self.cipher, adjust, ctl)?;
+        // 密钥校验行上面已经随加密设置换过钥，这里再用本机主密钥覆盖写一次：恢复后的库从此属于这台电脑的主密钥。
+        // 备份来自还没有校验行的旧版本，或者备份里的值本来就全解不开时，下次启动也不会被抽查拦下
+        write_key_check(&conn, &self.cipher)?;
 
         ctl.report(BackupPhase::Check, 0, 1);
         if conn.prepare("PRAGMA foreign_key_check")?.exists([])? || !quick_check_ok(&conn) {
@@ -718,6 +722,7 @@ pub(crate) mod tests {
     use crate::model::{AccountState, NewAccount};
     use crate::receive::{FetchedMail, ReceiveSettings};
     use crate::store::forward::{Queued, QueuedForward};
+    use crate::store::key_check::KEY_CHECK_SETTING;
     use crate::store::tests::server_input;
 
     pub(crate) const TOKEN_PLAIN: &str = "rt-SECRET-token-0001";
@@ -848,6 +853,8 @@ pub(crate) mod tests {
                 "INSERT INTO local_mail_deletions (account_id, source_key, folder, remote_id) VALUES ({imap}, 'fixture-source', 'INBOX', 'uid-0')"
             ))
             .unwrap();
+        // 程序打开库时会写入的密钥校验行（见 `store/key_check.rs`），换钥时要跟着换
+        store.verify_key().unwrap();
         Sample { ms, imap, proxy, rule, mail }
     }
 
@@ -888,6 +895,7 @@ pub(crate) mod tests {
         let api: LocalApiSettings = store.sealed_setting("local-api").unwrap().unwrap();
         assert_eq!(api.key, API_KEY_PLAIN);
         assert!(api.enabled, "备份方向不改设置");
+        assert!(store.sealed_setting::<String>(KEY_CHECK_SETTING).unwrap().is_some(), "密钥校验行跟着换钥");
         let receive = store.receive_settings().unwrap();
         assert_eq!((receive.proxy_url.as_deref(), receive.concurrency), (Some(RECEIVE_PROXY_PLAIN), 7));
         assert_eq!(store.proxy_url(s.proxy).unwrap(), PROXY_PLAIN);
@@ -904,6 +912,8 @@ pub(crate) mod tests {
         assert!(matches!(old.get_secret(s.ms, SecretKind::RefreshToken), Err(Error::Crypto)));
         assert!(matches!(old.get_secret(s.imap, SecretKind::Password), Err(Error::Crypto)));
         assert!(matches!(old.sealed_setting::<LocalApiSettings>("local-api"), Err(Error::Crypto)));
+        assert!(matches!(old.sealed_setting::<String>(KEY_CHECK_SETTING), Err(Error::Crypto)));
+        assert!(matches!(old.verify_key(), Err(Error::KeyMismatch)), "换钥后旧密钥对不上这份库");
         assert!(old.receive_settings().is_err());
         assert!(matches!(old.proxy_url(s.proxy), Err(Error::Crypto)));
         assert!(old.forward_target(s.rule).is_err());

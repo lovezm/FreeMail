@@ -8,7 +8,8 @@
 //   ?probeMs=400 每个账号的通道检测固定用这么久（毫秒）；不给时按账号数随机 60 到 560 毫秒
 //   ?receiveMs=1200 每个邮箱收取用多久（毫秒），缺省 420，见 mockReceive.ts
 //   ?crashMail=编号 这封邮件的正文给成坏数据，阅读窗格渲染时出错（验收错误边界用，见 mockReceive.ts）
-//   ?startupFail=keyring|keyfile|newer|busy|corrupt|storage|other|copy|upgrade|nodir|newer-empty|upgrade-busy 启动失败，只显示对应类别的说明页；
+//   ?startupFail=keyring|keyfile|keymissing|keyfilemissing|keymismatch|newer|busy|corrupt|storage|other|copy|upgrade|nodir|newer-empty|upgrade-busy
+//     启动失败，只显示对应类别的说明页；
 //               throw 让问启动情况的接口本身报错（应照常进入主界面）；不认识的值或不带时照常启动（见 mockStartup.ts）
 //   ?startupOs=macos|windows|linux 说明页按哪个系统写，不给时按浏览器判断
 //

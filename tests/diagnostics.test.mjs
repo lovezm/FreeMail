@@ -342,7 +342,8 @@ test("启动失败诊断信息：输入是空的、取值会出错、类型不�
 });
 
 test("启动失败说明页的文案齐全：每一类都有标题、原因和处理办法，三个系统都有钥匙串说明", () => {
-  const kinds = ["keyring", "key_file", "schema_newer", "upgrade_copy", "upgrade_failed", "db_busy", "db_corrupt", "storage", "other"];
+  const kinds = ["keyring", "key_file", "key_missing", "key_file_missing", "key_mismatch",
+    "schema_newer", "upgrade_copy", "upgrade_failed", "db_busy", "db_corrupt", "storage", "other"];
   assert.deepEqual(Object.keys(zh.startup.kind).sort(), [...kinds].sort());
   for (const kind of kinds) {
     const { title, reason, steps } = zh.startup.kind[kind];
@@ -366,6 +367,53 @@ test("启动失败说明页的文案齐全：每一类都有标题、原因和�
   assert.match(zh.startup.keyring.windows, /凭据管理器/);
   assert.match(zh.startup.keyring.linux, /密钥服务/);
   assert.match(zh.startup.keyring.onlyWithData, /只有已有数据时/);
+  // 主密钥找不到、对不上：写明没有生成新密钥、没改数据；按系统写主密钥在哪；换电脑走备份与恢复；从头开始只改名不删
+  for (const kind of ["key_missing", "key_file_missing"]) {
+    assert.match(zh.startup.kind[kind].reason, /没有生成新密钥/, kind);
+    assert.match(zh.startup.kind[kind].reason, /没有改动任何数据/, kind);
+  }
+  assert.match(zh.startup.kind.key_mismatch.reason, /没有改动任何数据/);
+  assert.match(zh.startup.kind.key_missing.steps.join(""), /master\.key/);
+  const keyFileMissing = Object.values(zh.startup.kind.key_file_missing).flat().join("");
+  assert.match(keyFileMissing, /master\.key/);
+  assert.doesNotMatch(keyFileMissing, /钥匙串|凭据管理器|密钥服务|密钥环/);
+  assert.match(keyFileMissing, /只拷了 freemail\.db/, "只拷了数据库、没拷密钥文件的情况单独写");
+  assert.match(zh.startup.kind.key_mismatch.reason, /悄悄换过一把新密钥/, "对不上的原因也写以前的版本悄悄换过密钥");
+  // 主密钥位置：技术名称用反引号括起来（界面上等宽、不折行），写的是各系统工具里实际看到的名字
+  const stores = {
+    macos: [/钥匙串访问/, /`com\.freemail\.desktop`/, /`master-key`/],
+    windows: [/凭据管理器/, /「Windows 凭据」下的「普通凭据」/, /`master-key\.com\.freemail\.desktop`/],
+    linux: [/密钥环/, /`keyring:master-key@com\.freemail\.desktop`/],
+    other: [/`com\.freemail\.desktop`/, /`master-key`/],
+  };
+  for (const [os, patterns] of Object.entries(stores)) {
+    for (const pattern of patterns) assert.match(zh.startup.keyStore[os], pattern, os);
+    assert.equal(zh.startup.keyStore[os].split("`").length % 2, 1, os + " 的反引号成对");
+    assert.match(zh.startup.keyStoreMissing[os], /换电脑或从头开始/, os + " 找不到时指向下面两条");
+  }
+  assert.match(zh.startup.keyStoreMissing.macos, /搜不到说明这一条已经不在了/);
+  assert.match(zh.startup.keyStoreMissing.macos, /时间机器/);
+  assert.doesNotMatch(zh.startup.keyStore.macos + zh.startup.keyStoreMissing.macos, /凭据管理器|密钥环/);
+  assert.doesNotMatch(zh.startup.keyStore.windows + zh.startup.keyStoreMissing.windows, /钥匙串|密钥环/);
+  assert.doesNotMatch(zh.startup.keyStore.linux + zh.startup.keyStoreMissing.linux, /钥匙串|凭据管理器/);
+  assert.match(zh.startup.keyHelp.migrate, /备份与恢复/);
+  // 从头开始：先点「显示数据目录」再点「退出」，改名的是 freemail.db 所在的文件夹；只改名不删
+  assert.match(zh.startup.keyHelp.fresh, /先点「显示数据目录」.*再点「退出」.*改个名字/);
+  assert.match(zh.startup.keyHelp.fresh, /所在的那个文件夹/);
+  assert.match(zh.startup.keyHelp.fresh, /没有删掉/);
+  // 从头开始以后：放回旧密钥前先导出新数据（密钥文件那一类是别换掉新的 master.key）
+  for (const kind of ["key_missing", "key_file_missing", "key_mismatch"]) {
+    assert.match(zh.startup.kind[kind].afterFresh, /「备份与恢复」把新数据导出来/, kind);
+  }
+  assert.match(zh.startup.kind.key_missing.afterFresh, /新的主密钥/);
+  assert.match(zh.startup.kind.key_file_missing.afterFresh, /改了名的旧文件夹/);
+  assert.match(zh.startup.kind.key_mismatch.afterFresh, /这台电脑现在的主密钥/);
+  const keyTexts = [zh.startup.keyHelp.migrate, zh.startup.keyHelp.fresh, ...Object.values(zh.startup.keyStore), ...Object.values(zh.startup.keyStoreMissing),
+    ...["key_missing", "key_file_missing", "key_mismatch"].map((kind) => zh.startup.kind[kind].afterFresh)];
+  for (const text of keyTexts) {
+    assert.match(text, /\p{Script=Han}/u);
+    assert.doesNotMatch(text, /覆盖/);
+  }
   // 退回、换用副本：三个文件一起挪走另存，不覆盖、不删除；提醒看不到副本之后的新数据、挪走的别删
   const corruptSteps = zh.startup.kind.db_corrupt.steps.join("");
   for (const text of [zh.startup.copies.howTo, corruptSteps]) {

@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Database, DatabaseBackup, FileKey, HardDrive, KeyRound, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Database, DatabaseBackup, FileKey, FileX, HardDrive, KeyRound, ShieldX, TriangleAlert, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api, type StartupFailure, type StartupKind } from "@/ipc";
 import { buildStartupReport, isUpgradeCopyName, maskSummary } from "@/lib/diagnostics";
@@ -10,11 +10,15 @@ import { PaneHeader } from "./PaneHeader";
 import { PreviewBanner } from "./PreviewBanner";
 
 const KINDS: readonly string[] = [
-  "keyring", "key_file", "schema_newer", "upgrade_copy", "upgrade_failed", "db_busy", "db_corrupt", "storage", "other",
+  "keyring", "key_file", "key_missing", "key_file_missing", "key_mismatch",
+  "schema_newer", "upgrade_copy", "upgrade_failed", "db_busy", "db_corrupt", "storage", "other",
 ] satisfies StartupKind[];
 const ICONS: Record<StartupKind, LucideIcon> = {
   keyring: KeyRound,
   key_file: FileKey,
+  key_missing: KeyRound,
+  key_file_missing: FileX,
+  key_mismatch: ShieldX,
   schema_newer: DatabaseBackup,
   upgrade_copy: DatabaseBackup,
   upgrade_failed: DatabaseBackup,
@@ -25,6 +29,17 @@ const ICONS: Record<StartupKind, LucideIcon> = {
 };
 /** 钥匙串的说明分系统写；别的系统用通用写法 */
 const KEYRING_SYSTEMS = ["macos", "windows", "linux"];
+/** 主密钥找不到或对不上：最后都写想从头开始怎么办，以及从头开始以后要留意什么 */
+const KEY_LOST: readonly string[] = ["key_missing", "key_file_missing", "key_mismatch"] satisfies StartupKind[];
+/** 主密钥在系统的密钥存储里（不在数据目录的 master.key 里）的两类：写主密钥在哪，以及换电脑走备份与恢复 */
+const KEY_IN_STORE: readonly string[] = ["key_missing", "key_mismatch"] satisfies StartupKind[];
+
+/** 文案里用反引号括起来的是技术名称：等宽显示，不在连字符处折行。 */
+function withCode(text: string) {
+  return text.split("`").map((part, index) =>
+    index % 2 === 1 ? <code key={index} className="font-mono text-[12px] whitespace-nowrap">{part}</code> : part,
+  );
+}
 
 /**
  * 启动失败的说明页：打不开数据时主界面不挂，整个窗口只显示这一页。
@@ -40,6 +55,7 @@ export function StartupErrorPage({ failure }: { failure: StartupFailure }) {
   const [manual, setManual] = useState<string | null>(null);
   const kind = (KINDS.includes(failure.kind) ? failure.kind : "other") as StartupKind;
   const Icon = ICONS[kind];
+  const system = KEYRING_SYSTEMS.includes(failure.os) ? failure.os : "other";
   const versions = { found: failure.foundVersion ?? "?", supported: failure.supportedVersion };
   const steps: unknown = t(`startup.kind.${kind}.steps`, { returnObjects: true });
   const dataDir = useMemo(() => (failure.dataDir ? maskSummary(failure.dataDir, "") : null), [failure.dataDir]);
@@ -117,15 +133,28 @@ export function StartupErrorPage({ failure }: { failure: StartupFailure }) {
               <ul data-tauri-drag-region data-startup-steps className="grid list-disc gap-1 pl-5">
                 {kind === "keyring" && (
                   <>
-                    <li data-tauri-drag-region>
-                      {t(KEYRING_SYSTEMS.includes(failure.os) ? `startup.keyring.${failure.os}` : "startup.keyring.other")}
-                    </li>
+                    <li data-tauri-drag-region>{t(`startup.keyring.${system}`)}</li>
                     <li data-tauri-drag-region>{t("startup.keyring.onlyWithData")}</li>
                   </>
+                )}
+                {/* 主密钥在系统的密钥存储里时，先按系统写它放在哪（找不到时还写怎么找回）；在 master.key 里时不提密钥存储 */}
+                {KEY_IN_STORE.includes(kind) && (
+                  <li data-tauri-drag-region data-startup-key-store>
+                    {withCode(t(`startup.keyStore.${system}`))}
+                    {kind === "key_missing" && t(`startup.keyStoreMissing.${system}`)}
+                  </li>
                 )}
                 {(Array.isArray(steps) ? steps : []).map((step) => (
                   <li key={String(step)} data-tauri-drag-region>{String(step)}</li>
                 ))}
+                {/* 主密钥在 master.key 里时它跟着数据目录走，换电脑那一条不适用，那一页自己写只拷了 freemail.db 的情况 */}
+                {KEY_IN_STORE.includes(kind) && <li data-tauri-drag-region>{t("startup.keyHelp.migrate")}</li>}
+                {KEY_LOST.includes(kind) && (
+                  <>
+                    <li data-tauri-drag-region>{t("startup.keyHelp.fresh")}</li>
+                    <li data-tauri-drag-region>{t(`startup.kind.${kind}.afterFresh`)}</li>
+                  </>
+                )}
                 {/* 退回这一条只在真列出了副本时写，免得和下面的「没找到副本」打架 */}
                 {kind === "schema_newer" && copies.length > 0 && <li data-tauri-drag-region>{t("startup.copies.step")}</li>}
               </ul>

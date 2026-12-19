@@ -25,7 +25,7 @@ const DATA_DIR_MARK: &str = "[数据目录]";
 #[serde(rename_all = "camelCase")]
 pub struct StartupFailure {
     /// 说明页按哪一类写原因：见 `Error::startup_kind`；主密钥用的是数据目录里的 master.key 时，
-    /// 钥匙串类改成 key_file。拿不到数据目录时是 other
+    /// 钥匙串类改成 key_file，取不到密钥改成 key_file_missing。拿不到数据目录时是 other
     pub kind: &'static str,
     /// `Error::code()`；拿不到数据目录时是 data_dir
     pub code: &'static str,
@@ -51,10 +51,12 @@ pub struct StartupFailure {
 
 impl StartupFailure {
     /// 打开数据目录出错时的说明。`key_file`：主密钥放在数据目录里的 master.key，不在系统的密钥存储里
-    /// （和 `state::uses_key_file` 同一个判断）。这时钥匙串类的错误只可能是这个文件的内容不对。
+    /// （和 `state::uses_key_file` 同一个判断）。这时钥匙串类的错误只可能是这个文件的内容不对，
+    /// 取不到密钥就是这个文件不在了。
     pub fn from_error(error: &Error, data_dir: &Path, key_file: bool, home: Option<&Path>, app_version: &str) -> Self {
         let kind = match error.startup_kind() {
             "keyring" if key_file => "key_file",
+            "key_missing" if key_file => "key_file_missing",
             kind => kind,
         };
         let (found_version, kept_copy, copies) = match error {
@@ -327,6 +329,16 @@ mod tests {
         let failure = StartupFailure::from_error(&short, &data, true, None, "0.2.0");
         assert_eq!((failure.kind, failure.code), ("key_file", "keyring"));
         assert_eq!(StartupFailure::from_error(&newer, &data, true, None, "0.2.0").kind, "schema_newer", "别的类不受影响");
+
+        // 取不到主密钥：钥匙串里没有这一条按钥匙串说，master.key 不在按密钥文件说；对不上的不分
+        let missing = StartupFailure::from_error(&Error::KeyMissing, &data, false, None, "0.2.0");
+        assert_eq!((missing.kind, missing.code), ("key_missing", "key_missing"));
+        let missing = StartupFailure::from_error(&Error::KeyMissing, &data, true, None, "0.2.0");
+        assert_eq!((missing.kind, missing.code), ("key_file_missing", "key_missing"));
+        for key_file in [false, true] {
+            let mismatch = StartupFailure::from_error(&Error::KeyMismatch, &data, key_file, None, "0.2.0");
+            assert_eq!((mismatch.kind, mismatch.code), ("key_mismatch", "key_mismatch"));
+        }
 
         // 原始说明里的数据目录整段换掉，家目录换成 ~
         let io = Error::Io(std::io::Error::new(

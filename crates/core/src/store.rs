@@ -6,10 +6,14 @@ mod attachment;
 pub(crate) mod backup;
 mod claim;
 pub(crate) mod forward;
+mod key_check;
 mod proxy;
 pub(crate) mod upgrade;
 
 pub(crate) use attachment::AttachmentState;
+#[cfg(test)]
+pub(crate) use key_check::KEY_CHECK_SETTING;
+pub(crate) use key_check::{KeyCheck, check_key_before_open};
 pub use claim::{Claim, Claimed};
 pub use upgrade::{UpgradeCopyInfo, rollback_copies};
 
@@ -1122,6 +1126,72 @@ fn open_file(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
+}
+
+/// 文件的字节数；文件不在时为空。看不到文件（没有权限之类）时报错，不当成文件不在。
+fn file_len(path: &Path) -> Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 另开一条只读连接：不建文件、不升级、不写入；还在 -wal 里没写回主文件的数据也看得到。
+/// 文件不在或者是空文件时为空，不去打开：SQLite 打开空的主文件时会删掉旁边的 -wal。
+fn open_read_only(path: &Path) -> Result<Option<Connection>> {
+    if file_len(path)?.unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(Some(conn))
+}
+
+/// 数据库文件里有没有用主密钥加密的数据，规则见 `sealed_data_exists`。取不到主密钥时据此决定能不能生成新密钥
+/// （见 `Core::open`）。用只读连接查（见 `open_read_only`）。文件不在或者是空文件时当作没有数据；
+/// 主文件是空的、旁边的 -wal 却有内容时按有数据算：这只会来自拷贝出错，先让用户查原因，不生成新密钥。
+pub fn has_sealed_data(path: &Path) -> Result<bool> {
+    if file_len(path)? == Some(0) {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        return Ok(file_len(Path::new(&wal))?.unwrap_or(0) > 0);
+    }
+    match open_read_only(path)? {
+        Some(conn) => sealed_data_exists(&conn),
+        None => Ok(false),
+    }
+}
+
+/// 用主密钥加密、而且丢了就找不回来的数据所在的表：凭据、收发设置、代理、转发目标、邮件正文。
+/// 第二项是额外的条件。`settings` 表不算：本地 API 那一行读不出来时会自己换一份新的，
+/// 每个打开过一次的库都有它；密钥校验行（见 `store/key_check.rs`）也不是用户数据。
+const SEALED_TABLES: [(&str, &str); 5] = [
+    ("secrets", "1"),
+    ("receive_settings", "1"),
+    ("proxies", "1"),
+    ("forward_rules", "1"),
+    ("received_mail", "length(body_ciphertext) > 0"),
+];
+
+/// 库里有没有用主密钥加密的数据（见 `SEALED_TABLES`）。老版本的库可能还没有某张表，先查表在不在。
+fn sealed_data_exists(conn: &Connection) -> Result<bool> {
+    for (table, condition) in SEALED_TABLES {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if present
+            && conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {condition})"), [], |r| r.get(0))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 每条主连接打开后先做的设置：外键检查、遇到锁时等一会儿。

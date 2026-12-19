@@ -1,6 +1,7 @@
 // 启动失败的模拟实现：浏览器预览里按地址栏参数给出各类启动失败的样例，方便验收说明页。
 //
-//   ?startupFail=keyring|keyfile|newer|busy|corrupt|storage|other|copy|upgrade  返回对应类别的样例
+//   ?startupFail=keyring|keyfile|keymissing|keyfilemissing|keymismatch|newer|busy|corrupt|storage|other|copy|upgrade
+//     返回对应类别的样例（keymissing 钥匙串里没有主密钥、keyfilemissing master.key 不在、keymismatch 主密钥和库对不上）
 //   ?startupFail=nodir|newer-empty|upgrade-busy  后端真会给出、上面没覆盖到的情况：拿不到数据目录；
 //     库比程序新但数据目录里没有能退回的副本；升级没成功、里层是库被占着（按被占着说，同时带着刚留的副本）
 //   ?startupFail=throw   问启动情况的接口本身报错（验证界面照常挂上主界面，不白屏）
@@ -42,9 +43,15 @@ const COPIES: UpgradeCopy[] = [
 
 type Sample = Pick<StartupFailure, "kind" | "code" | "detail"> & Partial<StartupFailure>;
 
+/** 和 crates/core/src/error.rs 里 KeyMissing 的说明一字不差 */
+const KEY_MISSING_DETAIL = "找不到本机主密钥，而数据库里已有用它加密的数据；为免这些数据再也解不开，程序没有生成新密钥";
+
 const SAMPLES: Record<string, Sample> = {
   keyring: { kind: "keyring", code: "keyring", detail: "系统密钥存储不可用：Platform secure storage failure: User canceled the operation." },
   keyfile: { kind: "key_file", code: "keyring", detail: "系统密钥存储不可用：主密钥长度应为 32 字节，实际为 0 字节" },
+  keymissing: { kind: "key_missing", code: "key_missing", detail: KEY_MISSING_DETAIL },
+  keyfilemissing: { kind: "key_file_missing", code: "key_missing", detail: KEY_MISSING_DETAIL },
+  keymismatch: { kind: "key_mismatch", code: "key_mismatch", detail: "本机主密钥和这份数据库对不上，库里加密的数据一条也解不开" },
   newer: {
     kind: "schema_newer", code: "schema_newer", foundVersion: 22, copies: COPIES,
     detail: "数据库由更新版本的 FreeMail 创建（结构版本 22），当前程序只认识到版本 21",

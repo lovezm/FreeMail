@@ -16,6 +16,7 @@ use crate::forward::ForwardScope;
 use crate::proxy::ProxyRoute;
 use crate::receive::{FetchedMail, FolderKind};
 use crate::secrets::{KeyStore, MemoryKeyStore};
+use crate::store::KEY_CHECK_SETTING;
 use crate::store::backup::create_db_at;
 use crate::store::backup::tests::{
     API_KEY_PLAIN, BODY_PLAIN, MARK, MS_PASSWORD_PLAIN, PASSWORD_PLAIN, PROXY_PLAIN, RECEIVE_PROXY_PLAIN, Sample,
@@ -123,7 +124,9 @@ fn fingerprint_of(core: &Core) -> Vec<String> {
 #[test]
 fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     let source_dir = tempfile::tempdir().unwrap();
-    let source = open(source_dir.path(), &MemoryKeyStore::default());
+    // 来源那台机器的主密钥留着：恢复以后要拿它核对恢复后的库已经不认它了
+    let source_keys = MemoryKeyStore::default();
+    let source = open(source_dir.path(), &source_keys);
     let (s, group) = populate_core(&source);
     let out_dir = tempfile::tempdir().unwrap();
     let file = out_dir.path().join("全部.freemail-backup");
@@ -144,6 +147,7 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     target.store.insert_account(&crate::model::NewAccount::microsoft("old@example.com", None), &[]).unwrap();
     let seen = inspect(&target, &file, PASSWORD).unwrap();
     assert_eq!((&seen.summary, seen.current_accounts), (summary, 1));
+    let check_before = target.store.get_setting(KEY_CHECK_SETTING).unwrap().expect("打开时写过校验行");
     let (restored, phases) = restore_phases(&target, &file, seen.summary.created_at);
     assert!(phases.iter().all(|p| p.phase != BackupPhase::Upgrade), "同版本的备份不报升级阶段");
     assert_eq!(phases.last().map(|p| (p.phase, p.done, p.total)), Some((BackupPhase::Replace, 1, 1)));
@@ -159,9 +163,16 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     .unwrap();
     assert_eq!(kept.list_accounts().unwrap().iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["old@example.com"]);
     drop(kept);
+    // 重新打开之前：恢复后的库里的校验行是恢复时换过来的那一行（不是恢复前这台机器的），用这台机器的主密钥解得开
+    let check_after = target.store.get_setting(KEY_CHECK_SETTING).unwrap().expect("恢复后的库里有校验行");
+    assert_ne!(check_after, check_before, "校验行来自恢复，不是原来那一行");
+    assert!(target.store.sealed_setting::<String>(KEY_CHECK_SETTING).unwrap().is_some(), "用这台机器的主密钥解得开");
+    drop(target);
+    // 来源那台机器的主密钥对不上恢复后的库：里面的加密内容都换成了这台机器的主密钥
+    let error = Core::open(target_dir.path(), &source_keys).err().expect("来源的密钥应当对不上");
+    assert!(matches!(error, Error::KeyMismatch), "{error:?}");
 
     // 关掉再打开（模拟重启），逐项核对
-    drop(target);
     let target = open(target_dir.path(), &target_keys);
 
     assert_eq!(target.list_accounts().unwrap(), source.list_accounts().unwrap());
@@ -211,6 +222,36 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     assert_eq!(target.backup_estimate().unwrap().last_backup_at, Some(summary.created_at), "上次备份显示恢复自哪份备份");
     // 恢复后的库可以照常写
     target.set_accounts_note(&[s.imap], Some("恢复后")).unwrap();
+}
+
+#[test]
+fn 恢复没有校验行且值全解不开的备份后照样能重启() {
+    // 来源库：凭据是很久以前另一把密钥写的，本机已经解不开；校验行也删掉，当作旧版本做的备份
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = open(source_dir.path(), &MemoryKeyStore::default());
+    let id = source.store.insert_account(&crate::model::NewAccount::microsoft("lost@example.com", None), &[]).unwrap();
+    let stale = crate::store::backup::tests::key(3).seal(format!("{id}|refresh_token").as_bytes(), b"stale-token").unwrap();
+    source.store.with_conn_for_test(|conn| {
+        conn.execute(
+            "INSERT INTO secrets (account_id, kind, nonce, ciphertext, updated_at) VALUES (?1, 'refresh_token', ?2, ?3, 0)",
+            params![id, stale.nonce, stale.ciphertext],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM settings WHERE key = ?1", [KEY_CHECK_SETTING]).unwrap();
+    });
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("旧.freemail-backup");
+    assert_eq!(create(&source, &file, fast()).unwrap().unreadable, 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = MemoryKeyStore::default();
+    let core = open(dir.path(), &keys);
+    assert_eq!(restore(&core, &file).unwrap().unreadable, 1);
+    drop(core);
+    // 恢复后的库从此属于这台电脑的主密钥：抽查虽然一个都解不开，校验行是恢复时写的，照常启动
+    let core = open(dir.path(), &keys);
+    assert_eq!(core.list_accounts().unwrap().len(), 1);
+    assert!(matches!(core.store.get_secret(id, SecretKind::RefreshToken), Err(Error::Crypto)), "解不开的照旧解不开");
 }
 
 #[test]
@@ -656,7 +697,8 @@ fn 恢复后关掉再打开数据完整() {
 #[test]
 fn 备份不能存进数据目录() {
     let dir = tempfile::tempdir().unwrap();
-    let core = open(dir.path(), &MemoryKeyStore::default());
+    let keys = MemoryKeyStore::default();
+    let core = open(dir.path(), &keys);
     populate(&core.store);
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     for target in [dir.path().join("freemail.db"), dir.path().join("备份.freemail-backup"), dir.path().join("sub/../x.freemail-backup"), dir.path().join("sub/y.freemail-backup")] {
@@ -667,7 +709,7 @@ fn 备份不能存进数据目录() {
     }
     assert_eq!(core.list_accounts().unwrap().len(), 2, "数据库没被覆盖");
     drop(core);
-    assert_eq!(open(dir.path(), &MemoryKeyStore::default()).list_accounts().unwrap().len(), 2);
+    assert_eq!(open(dir.path(), &keys).list_accounts().unwrap().len(), 2);
     assert!(leftovers(dir.path(), &["backup-tmp-", "备份"]).is_empty());
 }
 

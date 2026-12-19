@@ -872,12 +872,16 @@ export interface RestoreResult {
 /**
  * 启动失败的类别，说明页按它写原因和处理办法：
  * keyring 钥匙串或密钥服务；key_file 主密钥放在数据目录的 master.key 里，这个文件读不出或内容不对；
+ * key_missing 系统的密钥存储里没有主密钥，而库里已有加密数据（程序没有生成新密钥）；
+ * key_file_missing 同上，但主密钥本该在数据目录的 master.key 里，这个文件不在了；
+ * key_mismatch 取到的主密钥解不开这份库（多半是别处的数据目录拷了过来）；
  * schema_newer 数据由更新版本的程序建的；upgrade_copy 升级前没能留下副本，没有升级；
  * upgrade_failed 升级没成功、已整体撤回；db_busy 数据库被别的程序占着；db_corrupt 数据库损坏或不是数据库；
  * storage 磁盘满、只读、没有权限、打不开；other 其他
  */
 export type StartupKind =
-  | "keyring" | "key_file" | "schema_newer" | "upgrade_copy" | "upgrade_failed" | "db_busy" | "db_corrupt" | "storage" | "other";
+  | "keyring" | "key_file" | "key_missing" | "key_file_missing" | "key_mismatch"
+  | "schema_newer" | "upgrade_copy" | "upgrade_failed" | "db_busy" | "db_corrupt" | "storage" | "other";
 
 /** 数据目录里一份升级前留下的副本 */
 export interface UpgradeCopy {

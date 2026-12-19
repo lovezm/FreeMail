@@ -1,11 +1,14 @@
 // 仅限本机 Vite 模拟数据；此脚本不打开桌面邮箱，也不需要测试账号。
 // 覆盖启动失败时的说明页（模拟数据见 src/ipc/mockStartup.ts）：
-// 九类启动失败（钥匙串、密钥文件、库比程序新、升级前没能留副本、升级没成功、被占用、损坏、读写出错、其他）各自显示说明页，主界面不挂；
+// 十二类启动失败（钥匙串、密钥文件、钥匙串里没有主密钥、密钥文件不在、主密钥和库对不上、库比程序新、升级前没能留副本、升级没成功、
+// 被占用、损坏、读写出错、其他）各自显示说明页，主界面不挂；
 // 预览横幅、标题、原因、处理办法、四个按钮都在，焦点在「重试」上；能滚动的正文容器本身不设拖动区域、里面那层撑满可见高度；
 // 最小窗口下内容超出一屏时，打开停在顶部，不因焦点落在「重试」上把标题滚走；
 // 数据目录以 ~ 开头，页面上没有用户目录名、邮箱地址和令牌
 // （其他类的原始说明里故意混进外壳漏换的用户目录、虚构邮箱和 40 位令牌，验证界面兜底打码）；
-// 钥匙串的说明按 macOS、Windows、Linux 分开写，密钥文件出问题时不提钥匙串；库比程序新时列出两份可以退回的副本和退回步骤
+// 钥匙串的说明按 macOS、Windows、Linux 分开写，密钥文件出问题时不提钥匙串；
+// 主密钥找不到、对不上时按系统写主密钥在哪（钥匙串访问、凭据管理器、密钥环），密钥文件不在时不提系统的密钥存储，
+// 都写明没有生成新密钥或没改数据、换电脑走「备份与恢复」、从头开始只改名不删，也没有删除或改名的按钮；库比程序新时列出两份可以退回的副本和退回步骤
 // （三个文件挪走另存、不覆盖不删除），损坏时的换用步骤同样只挪不删，并提醒副本可能很旧；
 // 升级前没能留副本时说明没有升级、提到磁盘空间和可以删的 upgrade-tmp- 文件夹；升级没成功时写出刚留下的副本名、说明已整体撤回、最多留两份；
 // 后端真会给出的另外三种情况：拿不到数据目录（显示数据目录置灰）、库比程序新但没有能退回的副本（不说「下面列出的」）、
@@ -69,6 +72,20 @@ async (p) => {
   const KINDS = {
     keyring: { kind: "keyring", title: "读不到加密数据用的密钥", phrases: ["点「重试」", "钥匙串"] },
     keyfile: { kind: "key_file", title: "本机的密钥文件读不出来", phrases: ["master.key", "不要随手删掉", "还没有 freemail.db"] },
+    keymissing: {
+      kind: "key_missing", title: "找不到加密数据用的主密钥",
+      phrases: ["没有生成新密钥", "没有改动任何数据", "钥匙串访问", "com.freemail.desktop", "master-key", "搜不到说明这一条已经不在了", "时间机器",
+        "master.key", "拷文件夹带不过来", "备份与恢复", "先点「显示数据目录」", "再点「退出」", "改个名字", "没有删掉", "存一把新的主密钥"],
+    },
+    keyfilemissing: {
+      kind: "key_file_missing", title: "数据目录里的密钥文件不见了",
+      phrases: ["master.key", "没有生成新密钥", "没有改动任何数据", "整机备份", "只拷了 freemail.db", "先点「显示数据目录」", "改个名字", "没有删掉", "改了名的旧文件夹"],
+    },
+    keymismatch: {
+      kind: "key_mismatch", title: "本机的主密钥和这份数据对不上",
+      phrases: ["解不开", "另一台电脑", "悄悄换过一把新密钥", "没有改动任何数据", "钥匙串访问", "master.key", "拷文件夹带不过来", "备份与恢复",
+        "先点「显示数据目录」", "改个名字", "没有删掉", "这台电脑现在的主密钥"],
+    },
     newer: { kind: "schema_newer", title: "这份数据来自更新版本的 FreeMail", phrases: ["第 22 版", "第 21 版", "装回新版本", "没有改动这份数据", "下面列出的"] },
     busy: { kind: "db_busy", title: "数据库正被别的程序占着", phrases: ["另一个 FreeMail", "网盘"] },
     corrupt: {
@@ -135,6 +152,38 @@ async (p) => {
     for (const word of ["钥匙串", "凭据管理器", "密钥服务", "只有已有数据时"]) assert(!fileText.includes(word), os + " 密钥文件页不应写「" + word + "」");
   }
 
+  at("主密钥找不到、对不上分系统");
+  // 主密钥在系统的密钥存储里时按系统写它在哪（工具里实际看到的名字）；在 master.key 里时不提系统的密钥存储，也不写换电脑那一条
+  const storeTexts = {
+    macos: { phrases: ["钥匙串访问"], name: "master-key", missing: ["搜不到说明这一条已经不在了", "时间机器"] },
+    windows: { phrases: ["凭据管理器", "「Windows 凭据」下的「普通凭据」"], name: "master-key.com.freemail.desktop", missing: ["换了账户"] },
+    linux: { phrases: ["密钥环", "GNOME 密钥环"], name: "keyring:master-key@com.freemail.desktop", missing: ["原来的密钥环"] },
+  };
+  const storeWords = ["钥匙串", "凭据管理器", "密钥环"];
+  for (const [os, store] of Object.entries(storeTexts)) {
+    for (const param of ["keymissing", "keymismatch"]) {
+      const text = await open("&startupFail=" + param + "&startupOs=" + os);
+      for (const phrase of [...store.phrases, store.name, "com.freemail.desktop", "备份与恢复", "改个名字"]) {
+        assert(text.includes(phrase), os + " " + param + " 缺少「" + phrase + "」：\n" + text);
+      }
+      // 找不到时怎么找回只写在找不到那一页
+      for (const phrase of store.missing) assert(text.includes(phrase) === (param === "keymissing"), os + " " + param + "「" + phrase + "」");
+      for (const other of storeWords.filter(word => !store.phrases.some(phrase => phrase.includes(word)))) {
+        assert(!text.includes(other), os + " " + param + " 不应写别的系统的「" + other + "」");
+      }
+      assert(await page().locator("[data-startup-key-store]").count() === 1, os + " " + param + " 有一条按系统写的主密钥位置");
+      // 技术名称等宽、不在连字符处折行
+      const names = await page().locator("[data-startup-key-store] code").evaluateAll(els => els.map(el => [el.textContent, getComputedStyle(el).whiteSpace]));
+      assert(names.some(([name, wrap]) => name === store.name && wrap === "nowrap"), os + " " + param + " 技术名称：" + JSON.stringify(names));
+      assert(names.every(([, wrap]) => wrap === "nowrap"), os + " " + param + " 技术名称都不折行：" + JSON.stringify(names));
+      assert(JSON.stringify(await buttons()) === JSON.stringify(["重试", "显示数据目录", "复制诊断信息", "退出"]), "不给删除或改名的按钮");
+    }
+    const fileText = await open("&startupFail=keyfilemissing&startupOs=" + os);
+    // 数据目录一栏里有 com.freemail.desktop，这里看钥匙串条目的账户名 master-key
+    for (const word of [...storeWords, "密钥服务", "master-key", "拷文件夹带不过来"]) assert(!fileText.includes(word), os + " 密钥文件不在时不应写「" + word + "」");
+    assert(await page().locator("[data-startup-key-store]").count() === 0, os + " 密钥文件不在时不写系统的密钥存储");
+  }
+
   at("窗口最小时内容超出一屏");
   // tauri.conf.json 的最小窗口：内容超出时出滚动条，焦点落在「重试」上但不把标题滚出视野
   const viewport = p.viewportSize();
@@ -148,6 +197,27 @@ async (p) => {
     assert(scroller.overflow, "最小窗口下这一页应超出一屏，否则这一步测不到东西");
     assert(scroller.top === 0, "打开时应停在顶部，实际滚到了 " + scroller.top);
     assert(await p.evaluate(() => document.activeElement?.textContent?.trim()) === "重试", "焦点照样在「重试」上");
+    // 三类主密钥说明页更长：同样停在顶部，滚到底四个按钮都在可见范围里
+    for (const param of ["newer", "keymissing", "keyfilemissing", "keymismatch"]) {
+      await open("&startupFail=" + param + "&startupOs=windows");
+      const seen = await page().evaluate(el => {
+        const node = [...el.querySelectorAll("div")].find(div => getComputedStyle(div).overflowY === "auto");
+        const top = node.scrollTop;
+        node.scrollTop = node.scrollHeight;
+        const box = node.getBoundingClientRect();
+        const buttons = [...el.querySelectorAll("button")].map(button => {
+          const rect = button.getBoundingClientRect();
+          const inBox = rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
+          const inWindow = rect.top >= 0 && rect.bottom <= window.innerHeight + 1;
+          return { name: button.textContent.trim(), inside: inBox && inWindow && rect.height > 0 };
+        });
+        return { top, overflow: node.scrollHeight > node.clientHeight, buttons };
+      });
+      assert(seen.top === 0, param + " 打开时应停在顶部，实际滚到了 " + seen.top);
+      assert(JSON.stringify(seen.buttons.map(b => b.name)) === JSON.stringify(["重试", "显示数据目录", "复制诊断信息", "退出"]), param + " 按钮：" + JSON.stringify(seen.buttons));
+      assert(seen.buttons.every(b => b.inside), param + " 滚到底时四个按钮都看得到：" + JSON.stringify(seen.buttons));
+      if (param !== "newer") assert(seen.overflow, param + " 最小窗口下这一页应超出一屏，否则这一步测不到东西");
+    }
   } finally {
     if (viewport) await p.setViewportSize(viewport);
   }
@@ -188,7 +258,7 @@ async (p) => {
   assert(busyReport.includes("\n类别：db_busy\n") && busyReport.includes("\n错误码：upgrade_failed\n") && busyReport.includes("\n升级前副本：pre-upgrade-v20-20261213-101500\n"), "诊断信息：\n" + busyReport);
 
   at("复制诊断信息");
-  for (const param of ["other", "upgrade", "newer"]) {
+  for (const param of ["other", "upgrade", "newer", "keymissing", "keymismatch"]) {
     await open("&startupFail=" + param + "&startupOs=windows");
     await page().getByRole("button", { name: "复制诊断信息" }).click();
     await until(async () => await copiedCount() === 1, param + " 复制了一份");

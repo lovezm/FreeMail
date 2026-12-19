@@ -13,6 +13,8 @@ mod forward;
 mod forward_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod key_tests;
 mod importing;
 mod proxy;
 mod receiving;
@@ -138,12 +140,30 @@ pub struct Core {
 impl Core {
     /// 打开数据目录下的数据库，准备好访问网络的各个部件。需要升级数据库时先在数据目录留一份副本
     /// （见 `store/upgrade.rs`），留不成就不升级。
+    ///
+    /// 主密钥：取不到（钥匙串里没有这一条、密钥文件不在）时，库里还没有加密数据才生成一把新的；
+    /// 已经有了就报 `KeyMissing`，不保存任何新密钥。取到了要在打开数据库之前确认它解得开这份库，
+    /// 解不开报 `KeyMismatch`，库和升级前副本都不动（见 `store/key_check.rs`）。
     pub fn open(data_dir: &Path, key_store: &dyn KeyStore) -> Result<Self> {
         // 上次备份、恢复或拷升级前副本到一半时退出留下的工作目录。放在打开数据库之前：
         // 它们可能正占着磁盘，让这次升级前的拷贝失败；放在后面的话打不开就永远轮不到清理。只读目录，不碰数据库
         backup::sweep_stale_work_dirs(data_dir);
-        let cipher = Cipher::load_or_create(key_store)?;
-        let store = Arc::new(Store::open_for_app(&data_dir.join("freemail.db"), cipher)?);
+        let db = data_dir.join("freemail.db");
+        let cipher = match Cipher::load(key_store)? {
+            Some(cipher) => cipher,
+            // 新密钥解不开库里已有的数据，之后写进去的又和旧数据各用一把密钥：停下来等用户找回原来那把
+            None if crate::store::has_sealed_data(&db)? => return Err(Error::KeyMissing),
+            None => Cipher::create(key_store)?,
+        };
+        // 打开时可能要升级、留副本、清旧副本：对不上的话在这之前就停下
+        let check = crate::store::check_key_before_open(&db, &cipher)?;
+        let store = Arc::new(Store::open_for_app(&db, cipher)?);
+        // 抽查已经放行：校验行这次写不进（磁盘满、库只读）也照常启动，下次打开时再写
+        if check == crate::store::KeyCheck::Accepted
+            && let Err(error) = store.save_key_check()
+        {
+            eprintln!("写入密钥校验值没有成功，下次启动时再写：{}", error.code());
+        }
         let http: Arc<dyn HttpClient> = Arc::new(ReqwestClient::new()?);
         let tester = Arc::new(LiveTester::new(http.clone()));
         Ok(Self::with_parts(store, http, tester))

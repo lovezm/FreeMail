@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use freemail_core::Error;
-use freemail_core::secrets::{FileKeyStore, KeychainKeyStore};
+use freemail_core::secrets::{FileKeyStore, KeyStore, KeychainKeyStore};
 use freemail_core::service::Core;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
@@ -133,7 +133,12 @@ const KEY_FILE: &str = "master.key";
 /// 主密钥直接用数据目录里的 master.key、不去系统的密钥存储：开发构建，或者这个文件已经在了。
 /// 启动失败的说明页用同一个判断区分是钥匙串的问题还是密钥文件的问题。
 pub(crate) fn uses_key_file(data_dir: &Path) -> bool {
-    cfg!(debug_assertions) || data_dir.join(KEY_FILE).exists()
+    key_file_mode(data_dir, cfg!(debug_assertions))
+}
+
+/// `uses_key_file` 的判断，开发构建与否由参数给，测试里可以走正式构建那一路。
+fn key_file_mode(data_dir: &Path, dev_build: bool) -> bool {
+    dev_build || data_dir.join(KEY_FILE).exists()
 }
 
 /// 决定主密钥放在哪里，然后打开核心库。
@@ -142,14 +147,22 @@ pub(crate) fn uses_key_file(data_dir: &Path) -> bool {
 /// - 正式构建用系统钥匙串。
 /// - 全新安装而系统又没有可用的密钥服务时（常见于精简的 Linux 环境），退回到本地密钥文件；
 ///   之后只要这个文件存在就一直用它，不会在两种方式之间来回切换。
+/// - 钥匙串里没有这一条、密钥文件不在：库里还没有加密数据才生成新密钥，已有数据时报 `KeyMissing`；
+///   取到的密钥解不开这份库时报 `KeyMismatch`（见 `Core::open`）。这两种都不会走到上面的退回分支。
 fn open_core(data_dir: &Path, keychain_service: &str) -> freemail_core::Result<Core> {
+    open_core_with(data_dir, &KeychainKeyStore::new(keychain_service), cfg!(debug_assertions))
+}
+
+/// `open_core` 的做法，钥匙串那一侧的密钥存储和是不是开发构建由参数给：正式代码传系统钥匙串，
+/// 测试传内存里的密钥存储，不碰系统钥匙串。
+fn open_core_with(data_dir: &Path, keychain: &dyn KeyStore, dev_build: bool) -> freemail_core::Result<Core> {
     let key_file = data_dir.join(KEY_FILE);
     let file_store = FileKeyStore::new(&key_file);
-    if uses_key_file(data_dir) {
+    if key_file_mode(data_dir, dev_build) {
         return Core::open(data_dir, &file_store);
     }
 
-    match Core::open(data_dir, &KeychainKeyStore::new(keychain_service)) {
+    match Core::open(data_dir, keychain) {
         Err(Error::Keyring(reason)) if !data_dir.join("freemail.db").exists() => {
             eprintln!("系统密钥服务不可用（{reason}），主密钥将保存在本地文件 {}", key_file.display());
             Core::open(data_dir, &file_store)
@@ -240,7 +253,10 @@ pub fn start_probe_job(app: AppHandle, state: Arc<AppState>, ids: Vec<i64>) -> S
 
 #[cfg(test)]
 mod tests {
+    use freemail_core::secrets::MemoryKeyStore;
+
     use super::*;
+    use crate::startup::StartupFailure;
 
     #[test]
     fn 探测任务按编号叫停结束后注销() {
@@ -258,5 +274,100 @@ mod tests {
         assert!(!second.load(Ordering::SeqCst), "结束注销以后再叫停不起作用");
         state.finish_probe("probe-1");
         assert!(lock(&state.probe_jobs).is_empty(), "结束的任务都注销了");
+    }
+
+    /// 说明页按哪一类说：和 lib.rs 里一样经 `StartupFailure::from_error`，密钥文件与否用同一个判断。
+    fn page_kind(error: &Error, data_dir: &Path, dev_build: bool) -> &'static str {
+        StartupFailure::from_error(error, data_dir, key_file_mode(data_dir, dev_build), None, "0.1.0").kind
+    }
+
+    /// 存过一次收发设置：收发设置是加密保存的，库里就有了加密数据。
+    fn save_settings(core: &Core) {
+        let mut settings = core.receive_settings().unwrap();
+        settings.concurrency = 3;
+        core.save_receive_settings(settings).unwrap();
+    }
+
+    /// 读得到、写不进的钥匙串：像系统密钥服务拒绝写入那样报钥匙串类错误。
+    struct RefusingKeychain;
+
+    impl KeyStore for RefusingKeychain {
+        fn load(&self) -> freemail_core::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn save(&self, _key: &[u8]) -> freemail_core::Result<()> {
+            Err(Error::Keyring("用户拒绝了授权".into()))
+        }
+    }
+
+    #[test]
+    fn 开发构建删了密钥文件没删库时不生成新密钥() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join(KEY_FILE);
+        let keychain = MemoryKeyStore::default();
+        let core = open_core_with(dir.path(), &keychain, true).unwrap();
+        assert!(key_file.is_file(), "全新安装生成密钥文件");
+        save_settings(&core);
+        drop(core);
+
+        let saved = std::fs::read(&key_file).unwrap();
+        std::fs::remove_file(&key_file).unwrap();
+        let error = open_core_with(dir.path(), &keychain, true).err().expect("应当拦下");
+        assert!(matches!(error, Error::KeyMissing), "{error:?}");
+        assert!(!key_file.exists(), "没有生成新的密钥文件");
+        assert_eq!(page_kind(&error, dir.path(), true), "key_file_missing", "说明页按密钥文件不见了说");
+        assert_eq!(keychain.load().unwrap(), None, "开发构建不碰钥匙串那一侧");
+
+        std::fs::write(&key_file, saved).unwrap();
+        let core = open_core_with(dir.path(), &keychain, true).unwrap();
+        assert_eq!(core.receive_settings().unwrap().concurrency, 3, "放回原来的密钥文件后照常读得出");
+    }
+
+    #[test]
+    fn 正式构建钥匙串里没有条目而库里有数据时不退回本地文件() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join(KEY_FILE);
+        let keychain = MemoryKeyStore::default();
+        let core = open_core_with(dir.path(), &keychain, false).unwrap();
+        assert!(keychain.load().unwrap().is_some() && !key_file.exists(), "全新安装把密钥存进钥匙串，不生成密钥文件");
+        save_settings(&core);
+        drop(core);
+
+        // 钥匙串里那一条没了（重置钥匙串、换了系统账户……）
+        let lost = MemoryKeyStore::default();
+        let error = open_core_with(dir.path(), &lost, false).err().expect("应当拦下");
+        assert!(matches!(error, Error::KeyMissing), "{error:?}");
+        assert!(!key_file.exists(), "没有退回本地密钥文件，也没有生成 master.key");
+        assert_eq!(lost.load().unwrap(), None, "钥匙串里也没有写进新密钥");
+        assert_eq!(page_kind(&error, dir.path(), false), "key_missing", "说明页按钥匙串里找不到主密钥说");
+
+        // 钥匙串里是另一把：对不上，同样不退回本地文件
+        let other = MemoryKeyStore::default();
+        other.save(&[9; 32]).unwrap();
+        let error = open_core_with(dir.path(), &other, false).err().expect("应当拦下");
+        assert!(matches!(error, Error::KeyMismatch), "{error:?}");
+        assert!(!key_file.exists());
+        assert_eq!(page_kind(&error, dir.path(), false), "key_mismatch");
+
+        let core = open_core_with(dir.path(), &keychain, false).unwrap();
+        assert_eq!(core.receive_settings().unwrap().concurrency, 3, "原来那把照常打开");
+    }
+
+    #[test]
+    fn 正式构建钥匙串写不进时只在全新安装时退回本地文件() {
+        // 全新安装：改用本地密钥文件
+        let fresh = tempfile::tempdir().unwrap();
+        let core = open_core_with(fresh.path(), &RefusingKeychain, false).unwrap();
+        assert!(fresh.path().join(KEY_FILE).is_file(), "退回本地密钥文件");
+        drop(core);
+        assert!(key_file_mode(fresh.path(), false), "之后一直用这个文件");
+
+        // 已经有库（只打开过一次、还没有加密数据）：不退回，按钥匙串说
+        let existing = tempfile::tempdir().unwrap();
+        drop(open_core_with(existing.path(), &MemoryKeyStore::default(), false).unwrap());
+        let error = open_core_with(existing.path(), &RefusingKeychain, false).err().expect("应当报钥匙串类错误");
+        assert!(matches!(error, Error::Keyring(_)), "{error:?}");
+        assert!(!existing.path().join(KEY_FILE).exists());
+        assert_eq!(page_kind(&error, existing.path(), false), "keyring");
     }
 }

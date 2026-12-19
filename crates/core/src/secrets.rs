@@ -148,17 +148,26 @@ fn keyed(key: &[u8]) -> Hmac<Sha256> {
 }
 
 impl Cipher {
-    /// 从密钥存储读取主密钥；第一次运行时生成一把新的并保存。
-    pub fn load_or_create(store: &dyn KeyStore) -> Result<Self> {
-        let key = match store.load()? {
-            Some(key) => key,
-            None => {
-                let key = Key::<XChaCha20Poly1305>::generate().to_vec();
-                store.save(&key)?;
-                key
-            }
-        };
+    /// 从密钥存储读取主密钥；还没有保存过（钥匙串里没有这一条、密钥文件不在）时返回 `None`。
+    pub fn load(store: &dyn KeyStore) -> Result<Option<Self>> {
+        store.load()?.map(|key| Self::from_key(&key)).transpose()
+    }
+
+    /// 生成一把新的主密钥并保存。正式启动只在确认库里没有加密数据时才调它（见 `Core::open`）：
+    /// 库里已有数据时换一把新密钥，旧数据就再也解不开了。
+    pub fn create(store: &dyn KeyStore) -> Result<Self> {
+        let key = Key::<XChaCha20Poly1305>::generate().to_vec();
+        store.save(&key)?;
         Self::from_key(&key)
+    }
+
+    /// 读不到就生成一把新的。只供测试用：不看库里有没有数据，正式启动走 `Core::open`。
+    #[doc(hidden)]
+    pub fn load_or_create(store: &dyn KeyStore) -> Result<Self> {
+        match Self::load(store)? {
+            Some(cipher) => Ok(cipher),
+            None => Self::create(store),
+        }
     }
 
     pub fn from_key(key: &[u8]) -> Result<Self> {
@@ -265,6 +274,19 @@ mod tests {
             .unwrap();
         let again = Cipher::load_or_create(&store).unwrap();
         assert_eq!(again.open(b"ctx", &sealed).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn 读取不生成密钥而新建会保存() {
+        let store = MemoryKeyStore::default();
+        assert!(Cipher::load(&store).unwrap().is_none(), "没有保存过时读不到");
+        assert_eq!(store.load().unwrap(), None, "读取不会顺手生成一把");
+        let sealed = Cipher::create(&store).unwrap().seal(b"ctx", b"secret").unwrap();
+        assert!(store.load().unwrap().is_some(), "新建的密钥已保存");
+        let loaded = Cipher::load(&store).unwrap().expect("读得到刚保存的");
+        assert_eq!(loaded.open(b"ctx", &sealed).unwrap(), b"secret");
+        store.save(&[0u8; 16]).unwrap();
+        assert!(matches!(Cipher::load(&store), Err(Error::Keyring(_))), "长度不对照旧报钥匙串类错误");
     }
 
     #[test]

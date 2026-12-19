@@ -71,7 +71,7 @@ async p => {
   const markedMailAction = menu(/^刷新选中邮件所属邮箱的令牌/);
   const checked = id => p.locator(`li[data-mail-row="${id}"] input[type=checkbox]`);
   try {
-    await p.getByPlaceholder("搜索邮箱、备注或服务器").fill(note);
+    await p.getByLabel("搜索邮箱、别名、备注、分组或服务器").fill(note);
     await row(ms[0]).click({ button: "right" }); await menu(/^刷新令牌$/).click(); await inspect([ms[0]]);
     check((await calls()).length === 0, "右键打开不能自动执行");
     await close();

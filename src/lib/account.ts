@@ -1,6 +1,8 @@
-// 账号相关的纯函数：状态归类、地址拆分、服务器类型识别等。
+// 账号相关的纯函数：状态归类、地址拆分、服务器类型识别、侧栏搜索等。
+// Node 测试直接 import，除了同样是纯函数的 aliasMatch.ts 只用类型导入。
 
-import type { AccountDto } from "@/ipc";
+import type { AccountDto, MailAlias } from "@/ipc";
+import { addressResolver, splitAddress, wildcardDomain, type Resolved } from "../features/aliases/aliasMatch.ts";
 
 /** 界面上的五种状态：可用 / 需重新授权 / 出错 / 未探测 / 探测中 */
 export type StatusKind = "ok" | "auth" | "error" | "new" | "probing";
@@ -177,9 +179,10 @@ export function autoReceiveDue(
   return lastTry === 0 || lastTry > now || now - lastTry >= retryMs;
 }
 
-export function matchesQuery(account: AccountDto, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (needle === "") return true;
+type DirectFields = Pick<AccountDto, "email" | "displayName" | "note" | "serverName" | "imapHost">;
+
+/** 地址、显示名、备注、服务器名、主机里有这段文字。needle 已经去掉首尾空白、转成小写、不为空 */
+function directMatch(account: DirectFields, needle: string): boolean {
   return (
     account.email.toLowerCase().includes(needle) ||
     (account.displayName?.toLowerCase().includes(needle) ?? false) ||
@@ -187,6 +190,116 @@ export function matchesQuery(account: AccountDto, query: string): boolean {
     (account.serverName?.toLowerCase().includes(needle) ?? false) ||
     (account.imapHost?.toLowerCase().includes(needle) ?? false)
   );
+}
+
+export function matchesQuery(account: AccountDto, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  return needle === "" || directMatch(account, needle);
+}
+
+// ---------- 侧栏搜索：别名、加号地址、整域登记、分组名 ----------
+
+/**
+ * 侧栏搜索为什么列出这个邮箱。只有地址、显示名、备注、服务器都没对上时才有：
+ * alias 是名下登记的地址里有这段文字（整域登记的 *@域名 也算）；plus、domain 是输入的完整地址
+ * 经加号规则或整域登记归这个邮箱；group 是所在分组的名字里有这段文字，标在组头上
+ */
+export type SearchReason =
+  | { kind: "alias"; alias: MailAlias }
+  | { kind: "plus"; address: string }
+  | { kind: "domain"; address: string; rule: string }
+  | { kind: "group" };
+
+/** 命中了；reason 为 null 表示地址、显示名、备注或服务器直接对上 */
+export type SearchHit = { reason: SearchReason | null };
+
+type SearchAccount = DirectFields & Pick<AccountDto, "id" | "groupId">;
+
+export interface SearchData {
+  accounts: readonly Pick<AccountDto, "id" | "email">[];
+  aliases: readonly MailAlias[];
+  groups: readonly { id: number; name: string }[];
+  /** 「未分组」三个字：未分组和指向已删分组的邮箱也能按它找到 */
+  ungroupedLabel: string;
+}
+
+/** 侧栏搜索的查找表，账号、别名、分组变了才重建 */
+export interface SearchIndex {
+  aliasesOf(accountId: number): readonly MailAlias[] | undefined;
+  /** 分组编号和小写的组名，「未分组」的编号是 null */
+  names: readonly { id: number | null; name: string }[];
+  groupIds: ReadonlySet<number>;
+  /** 一个完整地址归哪个邮箱；查找表第一次用到时才建 */
+  resolve(address: string): Resolved | null;
+}
+
+export function searchIndex({ accounts, aliases, groups, ungroupedLabel }: SearchData): SearchIndex {
+  const byAccount = new Map<number, MailAlias[]>();
+  for (const alias of aliases) {
+    const list = byAccount.get(alias.accountId);
+    if (list) list.push(alias);
+    else byAccount.set(alias.accountId, [alias]);
+  }
+  let resolver: ((address: string) => Resolved | null) | null = null;
+  return {
+    aliasesOf: (accountId) => byAccount.get(accountId),
+    names: [...groups.map((group) => ({ id: group.id, name: group.name.toLowerCase() })), { id: null, name: ungroupedLabel.toLowerCase() }],
+    groupIds: new Set(groups.map((group) => group.id)),
+    resolve(address) {
+      resolver ??= addressResolver(accounts, aliases);
+      return resolver(address);
+    },
+  };
+}
+
+/** 组名至少输入这么多个字才算对上：输入单字「未」「组」这类时，不把整组整组地列出来 */
+export const GROUP_MIN_CHARS = 2;
+
+const DIRECT: SearchHit = { reason: null };
+const BY_GROUP: SearchHit = { reason: { kind: "group" } };
+const NO_GROUPS: ReadonlySet<number | null> = new Set();
+
+/**
+ * 按一次查询建出逐个判断的函数，规则和 matchesQuery 一样把整段文字当一个词、不分大小写，不做拼音和模糊匹配。
+ * 依次看：地址、显示名、备注、服务器；名下登记的地址；输入的是完整地址时，经加号规则或整域登记归不归这个邮箱
+ * （查询只解析一次，规则全在 aliasMatch 的 addressResolver 里；只写了一半的地址对不上任何登记，不猜）；
+ * 所在分组的名字（指向已删分组的算未分组，至少输入两个字才看组名）。groups 是名字对上的分组，「未分组」是 null
+ */
+export interface SidebarSearch {
+  /** 列不列出这个邮箱、为什么；null 是不列 */
+  hit(account: SearchAccount): SearchHit | null;
+  /**
+   * 按 N 取下一个未用邮箱时认不认它：地址、显示名、备注、服务器直接对上的和所在分组的名字对上的认；
+   * 只靠别名、加号地址、整域登记找到的不认（取号复制的是邮箱的登录地址，不是搜的那个别名），侧栏照样列出它们
+   */
+  takeable(account: SearchAccount): boolean;
+  groups: ReadonlySet<number | null>;
+}
+
+export function sidebarSearch(index: SearchIndex, query: string): SidebarSearch {
+  const needle = query.trim().toLowerCase();
+  if (needle === "") return { hit: () => DIRECT, takeable: () => true, groups: NO_GROUPS };
+  const full = !/\s/.test(needle) && splitAddress(needle) !== null && wildcardDomain(needle) === null;
+  const resolved = full ? index.resolve(needle) : null;
+  // 经登录账号本身或登记过的完整地址对上的，上面的子串已经认出来了
+  const viaRule: SearchHit | null = resolved?.via === "plus" ? { reason: { kind: "plus", address: needle } }
+    : resolved?.via === "domain" ? { reason: { kind: "domain", address: needle, rule: `*@${splitAddress(needle)![1]}` } }
+    : null;
+  const groups = [...needle].length < GROUP_MIN_CHARS ? NO_GROUPS
+    : new Set(index.names.filter((group) => group.name.includes(needle)).map((group) => group.id));
+  const inGroup = (account: SearchAccount) =>
+    groups.size > 0 && groups.has(account.groupId !== null && index.groupIds.has(account.groupId) ? account.groupId : null);
+  return {
+    groups,
+    hit(account) {
+      if (directMatch(account, needle)) return DIRECT;
+      const alias = index.aliasesOf(account.id)?.find((item) => item.address.includes(needle));
+      if (alias) return { reason: { kind: "alias", alias } };
+      if (viaRule && resolved!.accountId === account.id) return viaRule;
+      return inGroup(account) ? BY_GROUP : null;
+    },
+    takeable: (account) => directMatch(account, needle) || inGroup(account),
+  };
 }
 
 export function formatUnread(count: number): string {

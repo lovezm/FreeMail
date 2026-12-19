@@ -14,7 +14,7 @@ use freemail_core::backup::{
     default_file_name,
 };
 use freemail_core::service::watch::Halt;
-use freemail_core::service::{BackupInspect, BackupOptions};
+use freemail_core::service::{BackupInspect, BackupOptions, LocalCopies};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -166,6 +166,16 @@ pub async fn backup_estimate(state: Shared<'_>) -> CommandResult<BackupEstimate>
     tauri::async_runtime::spawn_blocking(move || state.core.backup_estimate())
         .await
         .map_err(|_| AppError::new("io", "估算备份大小时意外中止"))?
+        .map_err(Into::into)
+}
+
+/// 数据目录里还留着几份升级前、恢复前的副本：删除账号的确认框据此提醒副本里还有旧凭据。只读，不删任何东西。
+#[tauri::command]
+pub async fn local_copies(state: Shared<'_>) -> CommandResult<LocalCopies> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.core.local_copies())
+        .await
+        .map_err(|_| AppError::new("io", "查看本地副本时意外中止"))?
         .map_err(Into::into)
 }
 

@@ -12,6 +12,11 @@
 //   · unreadableNext(n)：下一次生成或恢复成功时，报告有 n 项数据解不开
 //   · tamperNextRestore()：下一次恢复时文件已经在确认后被换掉（创建时间对不上）
 //   · receivingFor(ms)：下一次恢复开始时，有一轮收取还要这么久才结束（不用真去收取）
+//   · localCopies(升级前, 恢复前)：数据目录里有几份升级前、恢复前的副本（默认都是 0）
+//   · failLocalCopies()：下一次查副本份数失败
+//   · copiesLog()：到现在为止每次查副本份数的结果（"ok" 或 "fail"，查完才记）
+// 地址栏参数：?copies=2,1 一打开就有 2 份升级前、1 份恢复前的副本；?copiesFail=2 开头两次查副本份数失败。
+// 「显示数据目录」在预览里不会真的打开，只报一句预览的提示。
 // 控制状态放在全局对象上：开发服务器热更新过这个文件以后，验收脚本拿到的可能是另一份模块，状态仍要是同一份。
 
 import type { Api, ApiEvents } from "./api";
@@ -38,8 +43,14 @@ interface Control {
   unreadable: number;
   tamper: boolean;
   receivingMs: number;
+  copies: { upgrade: number; restore: number };
+  copiesFail: boolean;
+  copiesLog: string[];
 }
-const DEFAULTS: Control = { pick: "sample", cancelSave: false, createFail: null, estimateFail: false, unreadable: 0, tamper: false, receivingMs: 0 };
+const DEFAULTS: Control = {
+  pick: "sample", cancelSave: false, createFail: null, estimateFail: false, unreadable: 0, tamper: false, receivingMs: 0,
+  copies: { upgrade: 0, restore: 0 }, copiesFail: false, copiesLog: [],
+};
 const shared = globalThis as { __freemailBackupControl?: Control };
 // 旧的那份模块可能还拿着这个对象：只补上缺的字段，不换成新对象
 const control: Control = Object.assign(shared.__freemailBackupControl ??= { ...DEFAULTS }, { ...DEFAULTS, ...shared.__freemailBackupControl });
@@ -52,6 +63,9 @@ export const mockBackupControl = {
   unreadableNext(count: number) { control.unreadable = count; },
   tamperNextRestore() { control.tamper = true; },
   receivingFor(ms: number) { control.receivingMs = ms; },
+  localCopies(upgrade: number, restore: number) { control.copies = { upgrade, restore }; },
+  failLocalCopies() { control.copiesFail = true; },
+  copiesLog() { return [...control.copiesLog]; },
 };
 
 /** 用一次就回到默认的开关 */
@@ -112,13 +126,19 @@ export function createMockBackup(deps: {
   /** 叫停正在进行的收取：没开始的邮箱不再收，正在收的收完 */
   stopReceiving(): void;
 }): Pick<Api,
-  "backupEstimate" | "backupCreate" | "backupCancel" | "backupPick" | "backupInspect" | "backupRestore" | "appRestart"> {
+  "backupEstimate" | "backupCreate" | "backupCancel" | "backupPick" | "backupInspect" | "backupRestore" | "appRestart" | "localCopies" | "dataDirReveal"> {
   let lastBackupAt: number | null = null;
   let latest: MockFile | null = null;
   let picked: { id: string; file: MockFile } | null = null;
   let running: { cancelled: boolean } | null = null;
   let restored = false;
   let sequence = 0;
+  const params = new URLSearchParams(location.search);
+  const seeded = (params.get("copies") ?? "").split(",").map(Number);
+  if (seeded.length === 2 && seeded.every((n) => Number.isInteger(n) && n >= 0)) control.copies = { upgrade: seeded[0], restore: seeded[1] };
+  let copiesFailures = Math.max(0, Math.floor(Number(params.get("copiesFail")) || 0));
+  // 每次打开页面重新记，不和默认值共用一个数组
+  control.copiesLog = [];
 
   const estimate = () => {
     const mailBytes = deps.mails() * MAIL_BYTES;
@@ -267,6 +287,21 @@ export function createMockBackup(deps: {
       } finally {
         release(job);
       }
+    },
+
+    async localCopies() {
+      await sleep(60);
+      if (copiesFailures > 0 || take("copiesFail")) {
+        copiesFailures = Math.max(0, copiesFailures - 1);
+        control.copiesLog.push("fail");
+        throw fail("io", "模拟：读取数据目录失败");
+      }
+      control.copiesLog.push("ok");
+      return { ...control.copies };
+    },
+
+    async dataDirReveal() {
+      throw fail("preview", "浏览器预览：不会真的打开数据目录");
     },
 
     async appRestart() {

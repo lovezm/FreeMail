@@ -27,7 +27,7 @@ pub use importing::{
     RowStatus, ServerCount,
 };
 pub use attachments::{AttachmentList, AttachmentView, FailedItem, ListState, SaveAllReport, SavedFile, SavedItem, TempAttachment};
-pub use backup::{BackupInspect, BackupOptions, BackupReport, RestoreReport};
+pub use backup::{BackupInspect, BackupOptions, BackupReport, LocalCopies, RestoreReport};
 pub use receiving::SeenOutcome;
 pub use token_status::TokenStatus;
 

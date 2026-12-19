@@ -130,6 +130,8 @@ pub fn run() {
             startup::startup_reveal_data_dir,
             startup::startup_quit,
             backup::backup_estimate,
+            backup::local_copies,
+            commands::data_dir_reveal,
             backup::backup_create,
             backup::backup_cancel,
             backup::backup_pick,

@@ -12,6 +12,8 @@
 //     启动失败，只显示对应类别的说明页；
 //               throw 让问启动情况的接口本身报错（应照常进入主界面）；不认识的值或不带时照常启动（见 mockStartup.ts）
 //   ?startupOs=macos|windows|linux 说明页按哪个系统写，不给时按浏览器判断
+//   ?used=0      内置账号一个都不预先标为已用（默认每九个里有一个已用）
+//   ?problems=12 内置账号里状态异常（需重新授权、出错）的最多这么多个，多出的改成可用；用来造侧栏页签的各种计数
 //
 // 另外有几个固定的触发方式，方便稳定复现错误态：
 //   · 服务器地址包含 "timeout" 或 "bad"：连接这一步失败
@@ -400,6 +402,18 @@ function buildSeedAccounts(count: number, seedServerList: MockServer[], seedGrou
 let servers = seedServers();
 let groups: GroupDto[] = SEED_COUNT > 0 ? seedGroups() : [];
 let accounts: MockAccount[] = buildSeedAccounts(SEED_COUNT, servers, groups);
+// ?used=0、?problems= 在种子建好以后再改，不多取随机数，别的账号的数据和不带参数时一样
+{
+  if (params.get("used") === "0") for (const a of accounts) a.usedAt = null;
+  const cap = Math.max(0, Math.floor(numberParam("problems", Infinity)));
+  let problems = 0;
+  for (const a of accounts) {
+    if (a.probing || (a.state !== "auth_required" && a.state !== "error") || ++problems <= cap) continue;
+    a.state = "ok";
+    a.lastError = null;
+    a.channel ??= "imap";
+  }
+}
 // 预览只记录本次会话的模拟兑换，不把导入或打开窗口当作成功。
 const tokenStatuses = new WeakMap<MockAccount, TokenStatus>();
 const emptyTokenStatus = (): TokenStatus => ({ lastRefreshedAt: null, lastRotatedAt: null, accessExpiresAt: null });

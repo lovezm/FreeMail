@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState, type MouseEvent } from "react";
-import { FileOutput, Loader2, Trash2 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { FileOutput, FolderOpen, Loader2, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   AlertDialog,
@@ -12,14 +13,18 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
+import { api } from "@/ipc";
+import { showError } from "@/lib/errors";
 import { useUi } from "@/stores/ui";
 import { removeAccounts } from "./actions";
 
 /** 最多列出几个待删除的邮箱地址，其余用“等 N 个”概括 */
 const PREVIEW_LIMIT = 4;
 
-/** 删除后会怎样，按这个顺序分条写 */
+/** 删除后会怎样，按这个顺序分条写；数据目录里还有副本时最后再加一条，只写存在的那种副本，带「显示数据目录」 */
 const CONSEQUENCES = ["local", "mail", "links", "reimport"] as const;
+
+const LOCAL_COPIES_KEY = ["localCopies"] as const;
 
 /**
  * 删除账号前的二次确认。由 useUi.requestRemove(ids) 打开，批量时写明数量。
@@ -32,6 +37,15 @@ export function RemoveAccountsDialog() {
   const { data: accounts } = useAccounts();
   const [busy, setBusy] = useState(false);
   const domId = useId();
+  const open = target !== null;
+  // 数据目录里还有几份升级前、恢复前的副本：挂上时先查一次，第一次打开时这一条就已经在，读屏打开确认框时听得到；
+  // 每次打开再查一次（用户可能刚按说明删掉了），这次没查到时沿用上次的结果，一次都没查到就不写这一条
+  const copies = useQuery({ queryKey: LOCAL_COPIES_KEY, queryFn: () => api.localCopies() });
+  const { refetch } = copies;
+  useEffect(() => {
+    if (open) void refetch();
+  }, [open, refetch]);
+  const { upgrade = 0, restore = 0 } = copies.data ?? {};
 
   // 关闭动画期间 target 已经清空，这里留住最后一次的内容，避免文字闪掉
   const [shown, setShown] = useState<number[]>([]);
@@ -101,6 +115,20 @@ export function RemoveAccountsDialog() {
           {CONSEQUENCES.map((key) => (
             <li key={key}>{t(`accounts.remove.consequences.${key}`)}</li>
           ))}
+          {upgrade + restore > 0 && (
+            <li data-remove-copies>
+              {upgrade > 0 && restore > 0 ? t("accounts.remove.copies.both", { upgrade, restore })
+                : upgrade > 0 ? t("accounts.remove.copies.upgrade", { count: upgrade })
+                : t("accounts.remove.copies.restore", { count: restore })}
+              {/* 只打开数据目录，不删任何东西：删副本要用户退出程序以后自己删 */}
+              <div className="mt-1">
+                <Button variant="outline" size="xs" data-reveal-data-dir onClick={() => void api.dataDirReveal().catch((error) => showError(error))}>
+                  <FolderOpen />
+                  {t("accounts.remove.copies.reveal")}
+                </Button>
+              </div>
+            </li>
+          )}
         </ul>
 
         {emails.length > 0 && (

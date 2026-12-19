@@ -823,6 +823,11 @@ export interface BackupEstimate {
   /** 上次生成备份的时间；恢复过的库里是所恢复那份备份的生成时间 */
   lastBackupAt: number | null;
 }
+/** 数据目录里还留着几份副本：升级前副本（升级时会自动清掉较旧的，用户动过的不清，可能不止两份）和恢复前副本（不会自动清理） */
+export interface LocalCopies {
+  upgrade: number;
+  restore: number;
+}
 /** 备份文件头里的概要，没有密码看不到 */
 export interface BackupSummary {
   format: number;

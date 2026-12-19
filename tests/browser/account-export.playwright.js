@@ -86,7 +86,7 @@ async (p) => {
     assert(call?.op === op && sameIds(call.ids, targets.map(a => a.id)), "接口目标与确认清单不符");
   };
   try {
-    await p.getByPlaceholder("搜索邮箱、备注或服务器").fill(note);
+    await p.getByLabel("搜索邮箱、别名、备注、分组或服务器").fill(note);
     await row(ms).dblclick();
     await editor.getByLabel("刷新令牌", { exact: true }).waitFor();
     assert((await report()).calls.length === 0, "双击查看不应自动导出");
@@ -199,6 +199,98 @@ async (p) => {
     await confirm.waitFor({ state: "hidden" });
     state = await report();
     assert(state.removes.length === 0 && await row(ms).count() === 1 && await row(missing).count() === 1, "只导出、取消时不应删除账号");
-    return "通过：编辑窗和右键复制最新四段式、未保存时禁用、空密码、混合批量及跳过、文件取消、剪贴板错误、邮件按所属账号去重和选区边界、删除确认框的无障碍描述含后果和导出说明、先导出凭据（焦点回到按钮、取消后不删）；全程仅模拟数据。";
+
+    // 数据目录里还有升级前、恢复前的副本时，后果清单最后多一条：只写存在的那种副本的份数、规则和前缀，带「显示数据目录」（只打开、不删），
+    // 读屏描述里也有；没有副本时不出现；每次打开重新查，这次没查到时沿用上次的结果、不弹错误
+    const copiesControl = (method, ...args) => p.evaluate(async ([method, args]) => {
+      const { mockBackupControl } = await import("/src/ipc/mockBackup.ts");
+      return mockBackupControl[method](...args);
+    }, [method, args]);
+    const until = async (check, what) => {
+      for (const end = Date.now() + 10000; !(await check());) {
+        assert(Date.now() < end, "等待超时：" + what);
+        await p.waitForTimeout(100);
+      }
+    };
+    // 确认框里查副本份数的那个查询：查完（不在查了）、失败过几次
+    const copiesQuery = () => p.evaluate(async () => {
+      const { queryClient } = await import("/src/lib/queryClient.ts");
+      const state = queryClient.getQueryState(["localCopies"]);
+      return { idle: state?.fetchStatus === "idle", errors: state?.errorUpdateCount ?? 0 };
+    });
+    const copiesLine = confirm.locator("[data-remove-copies]");
+    const errorToast = p.locator("[data-sonner-toast]", { hasText: "读取数据目录失败" });
+    const reopen = async () => {
+      await row(ms).click();
+      await p.keyboard.press("Delete");
+      await confirm.waitFor();
+    };
+    const closeConfirm = async () => {
+      await confirm.getByRole("button", { name: "取消", exact: true }).click();
+      await confirm.waitFor({ state: "hidden" });
+    };
+    const describedTexts = () => confirm.evaluate(el => (el.getAttribute("aria-describedby") ?? "").trim().split(/\s+/).map(id => document.getElementById(id)?.textContent ?? ""));
+    const lineFor = async (prefix, what) => {
+      await until(async () => (await copiesLine.count()) === 1 && (await copiesLine.innerText()).startsWith(prefix), what);
+      return copiesLine.innerText();
+    };
+    await copiesControl("localCopies", 2, 1);
+    await reopen();
+    let copiesText = await lineFor("数据目录里还有 2 份升级前、1 份恢复前留下的副本", "两种副本都有时两种都写");
+    assert(["pre-upgrade-", "pre-restore-", "整份数据的拷贝", "那时已经在的账号", "退出 FreeMail", "freemail.db", "导出的备份文件"].every(part => copiesText.includes(part))
+      && !copiesText.includes("删除前") && !copiesText.includes("两份"), "副本那一条写明份数和清理办法：" + copiesText);
+    assert(await confirm.locator("[data-remove-consequences] li").count() === 5 && await confirm.locator("[data-remove-consequences] li").last().getAttribute("data-remove-copies") !== null, "副本那一条排在后果清单最后");
+    assert((await describedTexts()).some(text => text.includes("2 份升级前、1 份恢复前")), "读屏描述里有副本那一条");
+    // 「显示数据目录」只打开：预览里只弹提示，确认框还开着，什么都没删
+    await copiesLine.getByRole("button", { name: "显示数据目录", exact: true }).click();
+    await p.locator("[data-sonner-toast]", { hasText: "浏览器预览：不会真的打开数据目录" }).waitFor();
+    assert(await confirm.isVisible() && (await report()).removes.length === 0, "点「显示数据目录」不关确认框、不删账号");
+    await closeConfirm();
+    // 这次查失败了：沿用上次的结果，不弹错误
+    await copiesControl("failLocalCopies");
+    const failedBefore = (await copiesQuery()).errors;
+    await reopen();
+    await until(async () => { const q = await copiesQuery(); return q.idle && q.errors > failedBefore; }, "打开时又查了一次，查失败了");
+    assert((await copiesControl("copiesLog")).at(-1) === "fail", "这一次查失败");
+    assert((await copiesLine.innerText()).startsWith("数据目录里还有 2 份升级前、1 份恢复前留下的副本") && await errorToast.count() === 0, "没查到时沿用上次的结果、不弹错误");
+    await closeConfirm();
+    await copiesControl("localCopies", 0, 1);
+    await reopen();
+    copiesText = await lineFor("数据目录里还有 1 份恢复前留下的副本（不会自动清理）", "只剩恢复前副本时只写它");
+    assert(copiesText.includes("pre-restore-") && !copiesText.includes("pre-upgrade-") && !copiesText.includes("升级"), "只写恢复前副本的规则和前缀：" + copiesText);
+    await closeConfirm();
+    await copiesControl("localCopies", 3, 0);
+    await reopen();
+    copiesText = await lineFor("数据目录里还有 3 份升级前留下的副本（升级时会自动清掉较旧的）", "只有升级前副本时只写它");
+    assert(copiesText.includes("pre-upgrade-") && !copiesText.includes("pre-restore-") && !copiesText.includes("恢复"), "只写升级前副本的规则和前缀：" + copiesText);
+    await closeConfirm();
+    await copiesControl("localCopies", 0, 0);
+    await reopen();
+    await until(async () => await copiesLine.count() === 0, "没有副本时不写这一条");
+    assert(await confirm.locator("[data-remove-consequences] li").count() === 4, "没有副本时仍是四条");
+    await closeConfirm();
+    assert((await report()).removes.length === 0, "只是打开再取消，不删账号");
+
+    // 应用挂上之前就有副本：第一次打开确认框时这一条已经在读屏描述引用的清单里，不用等
+    await p.goto(url.origin + "/?count=42&fail=0&copies=2,1");
+    await p.getByText("预览模式：", { exact: false }).waitFor();
+    await until(async () => (await copiesControl("copiesLog")).length >= 1, "挂上时查过一次");
+    await reopen();
+    const first = await describedTexts();
+    assert(first.some(text => text.includes("2 份升级前、1 份恢复前")), "第一次打开时不等待就在读屏描述里：" + JSON.stringify(first));
+    await closeConfirm();
+    // 一次都没查到：不写这一条、不弹错误；之后查到了照常写
+    await p.goto(url.origin + "/?count=42&fail=0&copies=2,1&copiesFail=2");
+    await p.getByText("预览模式：", { exact: false }).waitFor();
+    await reopen();
+    await until(async () => { const q = await copiesQuery(); return q.idle && q.errors >= 2; }, "挂上时和打开时各查了一次，都失败了");
+    const log = await copiesControl("copiesLog");
+    assert(log.length >= 2 && log.every(result => result === "fail"), "两次都失败：" + log.join("、"));
+    assert(await copiesLine.count() === 0 && await errorToast.count() === 0, "一次都没查到时不写这一条、不弹错误");
+    await closeConfirm();
+    await reopen();
+    await lineFor("数据目录里还有 2 份升级前、1 份恢复前留下的副本", "之后查到了照常写");
+    await closeConfirm();
+    return "通过：编辑窗和右键复制最新四段式、未保存时禁用、空密码、混合批量及跳过、文件取消、剪贴板错误、邮件按所属账号去重和选区边界、删除确认框的无障碍描述含后果和导出说明、先导出凭据（焦点回到按钮、取消后不删）、有副本时多一条副本提醒（只写存在的那种、显示数据目录只打开、每次打开重新查、没查到时沿用上次、一次都没查到不写也不报错、挂上前就有副本时第一次打开就在读屏描述里，没有时不出现）；全程仅模拟数据。";
   } finally { await p.reload(); }
 }

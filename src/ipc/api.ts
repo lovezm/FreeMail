@@ -16,6 +16,7 @@ import type {
   BackupProgress,
   BackupSaveResult,
   ConnTestReport,
+  LocalCopies,
   ExportCopyResult,
   ExportSaveResult,
   ExportText,
@@ -127,6 +128,10 @@ export interface Api {
   backupInspect(id: string, password: string): Promise<BackupInspect>;
   /** 用选中的备份整库替换当前数据。expectedCreatedAt 是确认前看到的创建时间 */
   backupRestore(id: string, password: string, expectedCreatedAt: number): Promise<RestoreResult>;
+  /** 数据目录里还留着几份升级前、恢复前的副本。只读；删除账号的确认框据此提醒副本里还有旧凭据 */
+  localCopies(): Promise<LocalCopies>;
+  /** 正常运行时在访达（资源管理器）里显示数据目录，有 freemail.db 时选中它。只打开，不改动任何东西 */
+  dataDirReveal(): Promise<void>;
   /** 恢复完成后重启程序 */
   appRestart(): Promise<void>;
 

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import type { AccountDto, GroupDto } from "@/ipc";
 import { ariaShortcut, keyName, shortcutDef } from "@/features/commands/shortcuts";
+import type { SearchReason } from "@/lib/account";
 import { isMac } from "@/lib/platform";
 import { groupKey, useUi } from "@/stores/ui";
 import { copyEmails } from "./actions";
@@ -28,6 +29,10 @@ interface AccountListProps {
   groups: GroupDto[];
   /** 搜索或筛选中：展示匹配账号，临时展开，不写入平时的折叠偏好。 */
   filtering: boolean;
+  /** 侧栏搜索靠别名、加号地址或整域登记找到的邮箱和原因 */
+  reasons?: ReadonlyMap<number, SearchReason>;
+  /** 组名对上侧栏搜索的分组，「未分组」是 null */
+  groupHits?: ReadonlySet<number | null>;
 }
 
 /** 列表里的一行：组头，或者一个账号 */
@@ -45,7 +50,7 @@ type MenuTarget = { kind: "blank" } | { kind: "accounts" } | { kind: "group"; gr
  * Cmd/Ctrl+A 全选；Cmd/Ctrl+C 按显示顺序复制所选的地址；Esc 收回到单选；Delete（macOS 上为 Cmd+Backspace）删除。
  * 折叠起来的账号不参与这些操作。
  */
-export function AccountList({ accounts, allAccounts, groups, filtering }: AccountListProps) {
+export function AccountList({ accounts, allAccounts, groups, filtering, reasons, groupHits }: AccountListProps) {
   const { t } = useTranslation();
   const selectedIds = useUi((state) => state.selectedIds);
   const revealIds = useUi((state) => state.revealIds);
@@ -293,6 +298,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
                     start={item.start}
                     onToggle={handleGroupToggle}
                     onContextMenu={handleGroupContextMenu}
+                    nameHit={groupHits?.has(row.group?.id ?? null) ?? false}
                   />
                 );
               }
@@ -305,6 +311,7 @@ export function AccountList({ accounts, allAccounts, groups, filtering }: Accoun
                   onEdit={openAccountEditor}
                   onContextMenu={handleRowContextMenu}
                   start={item.start}
+                  hit={reasons?.get(row.account.id) ?? null}
                 />
               );
             })}

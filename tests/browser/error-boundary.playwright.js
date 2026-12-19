@@ -180,7 +180,7 @@ async (p) => {
 
   at("侧栏和列表照常能用");
   // 搜这个邮箱自己的地址：它还列着，选中不变（搜成别的会把它筛掉、清掉选中，阅读窗格跟着回到空白页）
-  const search = p.getByPlaceholder("搜索邮箱、备注或服务器");
+  const search = p.getByLabel("搜索邮箱、别名、备注、分组或服务器");
   await search.fill(owner.email);
   await until(async () => await p.locator("[data-account-id]").count() === 1, "侧栏搜索只剩这个邮箱");
   assert(await reader.count() === 1, "搜索账号时出错提示应还在");

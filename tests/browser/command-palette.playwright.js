@@ -104,13 +104,13 @@ async (p) => {
   await p.keyboard.press(mac ? "Control+k" : "Meta+k");
   await p.waitForTimeout(300);
   assert(await palette.count() === 0, "另一个修饰键不该打开面板");
-  const accountSearch = p.getByRole("textbox", { name: "搜索邮箱、备注或服务器" });
+  const accountSearch = p.getByRole("textbox", { name: "搜索邮箱、别名、备注、分组或服务器" });
   assert(await accountSearch.getAttribute("aria-keyshortcuts") === (mac ? "Meta+F" : "Control+F"), "侧栏搜索框应写明快捷键");
   await accountSearch.click();
   await openPalette();
   await p.keyboard.press("Escape");
   await palette.waitFor({ state: "detached" });
-  await until(async () => (await active()).label === "搜索邮箱、备注或服务器", "从侧栏搜索框打开，关掉后焦点回到搜索框", 3000);
+  await until(async () => (await active()).label === "搜索邮箱、别名、备注、分组或服务器", "从侧栏搜索框打开，关掉后焦点回到搜索框", 3000);
 
   at("面板加载期间的按键");
   // 让面板的分块晚一点到，模拟第一次打开、还在加载的那段时间（实际约三百毫秒）

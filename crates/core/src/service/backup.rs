@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::local_api::LocalApiSettings;
 use crate::model::now_ms;
 use crate::store::backup::LAST_BACKUP_SETTING;
-use crate::store::upgrade::{UPGRADE_WORK_PREFIX, claim_stamped_dir, stamp};
+use crate::store::upgrade::{UPGRADE_WORK_PREFIX, claim_stamped_dir, is_plain_dir, is_upgrade_copy_name, stamp};
 
 const BACKUP_WORK_PREFIX: &str = "backup-tmp-";
 const RESTORE_WORK_PREFIX: &str = "restore-tmp-";
@@ -76,6 +76,41 @@ pub struct RestoreReport {
     pub local_api_disabled: bool,
 }
 
+/// 数据目录里还留着几份副本。删除账号的确认框据此提醒：副本里仍有删除前的凭据和邮件。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCopies {
+    /// 升级前副本 `pre-upgrade-v版本-时间`。升级时会自动清掉较旧的（只清里面只有数据库文件的，
+    /// 用户在里面放过别的文件的不动，所以可能不止两份）
+    pub upgrade: u32,
+    /// 恢复前副本 `pre-restore-*`，不会自动清理
+    pub restore: u32,
+}
+
+/// 数一数数据目录下的升级前副本和恢复前副本。升级前副本的名字要严格合格（和清理旧副本、说明页列副本是同一个规则），
+/// 恢复前副本的名字以 `pre-restore-` 开头；都得是真目录（符号链接、目录连接点不算，也不跟过去），
+/// 里面有 `freemail.db` 这个普通文件（是链接的不算）。只读目录和文件属性，不打开数据库，不删不改任何东西。
+pub(crate) fn count_local_copies(data_dir: &Path) -> Result<LocalCopies> {
+    let mut found = LocalCopies::default();
+    for entry in std::fs::read_dir(data_dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let slot = if is_upgrade_copy_name(name) {
+            &mut found.upgrade
+        } else if name.starts_with(PRE_RESTORE_PREFIX) {
+            &mut found.restore
+        } else {
+            continue;
+        };
+        // 先确认是真目录再看里面：是链接的话不经过它去读别处
+        let dir = entry.path();
+        if is_plain_dir(&dir) && dir.join("freemail.db").symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    Ok(found)
+}
+
 /// 备份不能存进数据目录，防止选中 `freemail.db` 这类文件把数据库覆盖掉。两边都规范化后比较。
 fn reject_inside_data_dir(target: &Path, data_dir: &Path) -> Result<()> {
     let data = std::fs::canonicalize(data_dir)?;
@@ -120,6 +155,16 @@ fn sweep_older_than(data_dir: &Path, age: Duration) {
 }
 
 impl Core {
+    /// 数据目录里还留着几份升级前、恢复前的副本（见 `count_local_copies`）。只读。
+    pub fn local_copies(&self) -> Result<LocalCopies> {
+        count_local_copies(&self.store.data_dir()?)
+    }
+
+    /// 数据目录：数据库文件所在的目录。外壳的「显示数据目录」用它，只用来打开，不在这里改动任何东西。
+    pub fn data_dir(&self) -> Result<PathBuf> {
+        self.store.data_dir()
+    }
+
     /// 估算备份的大小，以及上次备份的时间。用另一条只读连接，不挡收取。
     pub fn backup_estimate(&self) -> Result<BackupEstimate> {
         self.store.backup_estimate()

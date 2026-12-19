@@ -623,12 +623,12 @@ async (p) => {
   assert(await jobId() === jobBefore, "不应开始收取");
   await p.keyboard.press("Escape");
   await until(async () => await searchBox.inputValue() === "", "清空搜索框");
-  const accountSearch = p.getByRole("textbox", { name: "搜索邮箱、备注或服务器" });
+  const accountSearch = p.getByRole("textbox", { name: "搜索邮箱、别名、备注、分组或服务器" });
   await accountSearch.click();
   await p.keyboard.type("j?");
   assert(await accountSearch.inputValue() === "j?", "侧栏搜索框里的字");
   assert(await p.locator("[data-shortcut-help]").count() === 0, "侧栏搜索框里按 ? 不打开说明");
-  assert(await p.evaluate(() => document.activeElement?.getAttribute("aria-label")) === "搜索邮箱、备注或服务器", "焦点留在侧栏搜索框");
+  assert(await p.evaluate(() => document.activeElement?.getAttribute("aria-label")) === "搜索邮箱、别名、备注、分组或服务器", "焦点留在侧栏搜索框");
   await p.keyboard.press("Escape");
   await toBody();
   await p.evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", isComposing: true, bubbles: true, cancelable: true })));

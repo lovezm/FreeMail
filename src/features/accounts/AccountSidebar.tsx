@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type RefObject } from "react";
 import { FolderPlus, Inbox, Plus, RotateCw, Search, SearchX, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { PaneHeader } from "@/components/app/PaneHeader";
@@ -7,13 +7,17 @@ import { Button } from "@/components/ui/button";
 import { useAccounts } from "@/hooks/useAccounts";
 import { useGroups } from "@/hooks/useGroups";
 import { useClockValue } from "@/hooks/useMinuteClock";
-import type { AccountDto, GroupDto } from "@/ipc";
+import type { AccountDto, GroupDto, MailAlias } from "@/ipc";
+import { useAliases } from "@/features/aliases/useAliases";
 import { ariaShortcut, shortcutDef } from "@/features/commands/shortcuts";
 import { useShortcut } from "@/features/commands/useShortcut";
 import { parseAddresses } from "@/features/mail/mailSearch";
-import { attentionCounts, formatUnread, groupOf, matchesQuery, needsAttention, type AttentionKind, type StatusGroup } from "@/lib/account";
+import {
+  attentionCounts, formatUnread, groupOf, needsAttention, searchIndex, sidebarSearch, type AttentionKind, type SearchReason,
+} from "@/lib/account";
 import { errorMessage } from "@/lib/errors";
 import { isMac, TRAFFIC_LIGHT_WIDTH } from "@/lib/platform";
+import { canvasFont } from "@/lib/textFit";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/stores/ui";
 import { AccountList } from "./AccountList";
@@ -24,9 +28,8 @@ import { ReleaseFooter } from "@/components/app/ReleaseFooter";
 import { ProbeIndicator } from "./ProbeIndicator";
 import { SidebarEmpty } from "./SidebarEmpty";
 import { SidebarMoreMenu } from "./SidebarMoreMenu";
+import { StatusFilter, type Filter } from "./StatusFilter";
 import { useTakeNext } from "./useTakeNext";
-
-type Filter = "all" | StatusGroup;
 
 const ServerManager = lazy(() => import("@/features/servers/ServerManager").then((m) => ({ default: m.ServerManager })));
 const LocalApiDialog = lazy(() => import("@/features/local-api/LocalApiDialog").then((m) => ({ default: m.LocalApiDialog })));
@@ -47,6 +50,7 @@ const HEADER = isMac
 
 const NO_ACCOUNTS: AccountDto[] = [];
 const NO_GROUPS: GroupDto[] = [];
+const NO_ALIASES: MailAlias[] = [];
 const NO_SELECTION: ReadonlySet<number> = new Set();
 const NO_ATTENTION: readonly AttentionKind[] = [];
 const SEARCH_KEYS = ariaShortcut(shortcutDef("accountSearch"), isMac);
@@ -58,6 +62,8 @@ export function AccountSidebar() {
   const accounts = data ?? NO_ACCOUNTS;
   const groupQuery = useGroups();
   const groups = groupQuery.data ?? NO_GROUPS;
+  // 别名簿和中栏共用一份缓存；读不到时只是搜不到别名
+  const aliases = useAliases().data ?? NO_ALIASES;
   // 邮局服务器管理、别名簿、本地 API、转发规则从「更多」菜单或命令面板打开。关掉以后焦点回到打开前的位置，
   // 那里已经不在了才回到这个按钮（从菜单打开时，打开前的位置就是这个按钮）
   const moreButtonRef = useRef<HTMLButtonElement>(null);
@@ -109,15 +115,35 @@ export function AccountSidebar() {
     return result;
   }, [accounts, unusedOnly, attentionOn, attention, now]);
 
-  /** 侧栏的显示条件；取下一个未用邮箱也只在这些邮箱里挑 */
-  const matches = useCallback(
+  // 搜索：查找表只在账号、别名、分组变了时重建，每次按键只按查询建一次判断函数，几千个邮箱、上万个别名也不卡
+  const ungroupedLabel = t("groups.ungrouped");
+  const index = useMemo(() => searchIndex({ accounts, aliases, groups, ungroupedLabel }), [accounts, aliases, groups, ungroupedLabel]);
+  const search = useMemo(() => sidebarSearch(index, deferredQuery), [index, deferredQuery]);
+
+  /** 侧栏除搜索以外的显示条件 */
+  const shown = useCallback(
     (account: AccountDto) =>
       (!unusedOnly || account.usedAt === null || sticky.has(account.id))
       && (!attentionOn || sticky.has(account.id) || needsAttention(account, attention, now))
-      && (filter === "all" || groupOf(account) === filter) && matchesQuery(account, deferredQuery),
-    [unusedOnly, attentionOn, attention, now, sticky, filter, deferredQuery],
+      && (filter === "all" || groupOf(account) === filter),
+    [unusedOnly, attentionOn, attention, now, sticky, filter],
   );
-  const visible = useMemo(() => accounts.filter(matches), [accounts, matches]);
+  /**
+   * 取下一个未用邮箱只在侧栏列出的邮箱里挑（输入组名时就在这个组里挑），但只靠别名、加号地址、整域登记列出来的不取：
+   * 复制的是登录地址，不是搜的那个别名
+   */
+  const takeable = useCallback((account: AccountDto) => shown(account) && search.takeable(account), [shown, search]);
+  // 列出的邮箱，和靠别名、加号地址、整域登记找到的那些的原因（分组名的原因标在组头上，不进这里）
+  const { visible, reasons } = useMemo(() => {
+    const reasons = new Map<number, SearchReason>();
+    const visible = accounts.filter((account) => {
+      if (!shown(account)) return false;
+      const hit = search.hit(account);
+      if (hit?.reason && hit.reason.kind !== "group") reasons.set(account.id, hit.reason);
+      return hit !== null;
+    });
+    return { visible, reasons };
+  }, [accounts, shown, search]);
 
   // 账号被删除后，清掉指向它们的选择
   useEffect(() => {
@@ -161,7 +187,7 @@ export function AccountSidebar() {
   const filtering = filter !== "all" || deferredQuery.trim() !== "" || unusedOnly || attentionOn;
 
   // N：取下一个未用邮箱（复制地址、标为已用、选中）。命令面板也走这里
-  const take = useTakeNext(matches, filtering, groups);
+  const take = useTakeNext(takeable, filtering, groups);
   useShortcut("accountTakeNext", () => take());
 
   const clearFilters = () => {
@@ -227,45 +253,9 @@ export function AccountSidebar() {
         <SidebarEmpty />
       ) : (
         <>
-          {/* 搜索框右边是「留意」按钮；输入框的右内边距只在有搜索词、出现清空按钮时才留，侧栏最窄时占位文字也放得下 */}
+          {/* 搜索框右边是「留意」按钮 */}
           <div className="flex items-center gap-1 px-2.5 pb-2">
-            <div className="relative min-w-0 flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
-              <input
-                ref={searchRef}
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onPaste={pasteList}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape" && query !== "") {
-                    event.stopPropagation();
-                    setQuery("");
-                  }
-                }}
-                placeholder={t("accounts.searchPlaceholder")}
-                aria-label={t("accounts.searchPlaceholder")}
-                aria-keyshortcuts={SEARCH_KEYS}
-                spellCheck={false}
-                autoComplete="off"
-                className={cn(
-                  "h-[30px] w-full rounded-md border border-sidebar-border bg-background/70 pl-8 text-[12.5px] outline-none transition-[border-color,box-shadow,background-color] placeholder:text-faint focus-visible:border-ring focus-visible:bg-background focus-visible:ring-3 focus-visible:ring-ring/30",
-                  query !== "" ? "pr-7" : "pr-2",
-                )}
-              />
-              {query !== "" && (
-                <button
-                  type="button"
-                  aria-label={t("accounts.clearSearch")}
-                  onClick={() => {
-                    setQuery("");
-                    searchRef.current?.focus();
-                  }}
-                  className="absolute top-1/2 right-1.5 grid size-5 -translate-y-1/2 place-items-center rounded text-faint outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
-                >
-                  <X className="size-3" />
-                </button>
-              )}
-            </div>
+            <SearchBox inputRef={searchRef} query={query} onQuery={setQuery} onPaste={pasteList} />
             <AttentionMenu selected={attention} counts={hits} onToggle={toggleAttention} onClear={() => setAttention(NO_ATTENTION)} />
           </div>
 
@@ -299,6 +289,8 @@ export function AccountSidebar() {
                 allAccounts={accounts}
                 groups={groups}
                 filtering={filtering}
+                reasons={reasons}
+                groupHits={search.groups}
               />
             </AttentionNow.Provider>
           ) : (
@@ -351,79 +343,85 @@ export function AccountSidebar() {
   );
 }
 
-interface StatusFilterProps {
-  filter: Filter;
-  onChange(filter: Filter): void;
-  counts: { all: number; ok: number; problem: number; pending: number };
-  /** 「未用」开关：有已用的邮箱或开关开着时才有 */
-  unused: { on: boolean; count: number; toggle(): void } | null;
+/**
+ * 输入框放得下完整的占位文字就用它，放不下（侧栏拖窄时）换成短的。按输入框的实际宽度和字体量，
+ * 侧栏宽度变了、字体换好了都重新量；读屏名称一直用完整的那句
+ */
+function useFittingPlaceholder(inputRef: RefObject<HTMLInputElement | null>, full: string, short: string): string {
+  const [fits, setFits] = useState(true);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    const context = document.createElement("canvas").getContext("2d");
+    if (!input || !context) return;
+    const measure = () => {
+      const style = getComputedStyle(input);
+      // clientWidth 在有的浏览器里不去掉内边距，按外框宽度自己减
+      const room = input.getBoundingClientRect().width - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth)
+        - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      context.font = canvasFont(style);
+      setFits(context.measureText(full).width <= room);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(input);
+    document.fonts?.addEventListener("loadingdone", measure);
+    return () => {
+      observer.disconnect();
+      document.fonts?.removeEventListener("loadingdone", measure);
+    };
+  }, [inputRef, full]);
+  return fits ? full : short;
 }
 
-/**
- * 汇总兼筛选：共多少账号、多少可用、多少异常、多少待检测；点一下只看那一类。
- * 右边的「未用」是独立的开关，不属于这一组页签，可以和它们叠加。
- */
-function StatusFilter({ filter, onChange, counts, unused }: StatusFilterProps) {
-  const { t } = useTranslation();
-  const items: { key: Filter; count: number; dot?: string }[] = [
-    { key: "all", count: counts.all },
-    { key: "ok", count: counts.ok, dot: "bg-ok" },
-    { key: "problem", count: counts.problem, dot: "bg-danger" },
-    { key: "pending", count: counts.pending, dot: "bg-idle" },
-  ];
+interface SearchBoxProps {
+  inputRef: RefObject<HTMLInputElement | null>;
+  query: string;
+  onQuery(query: string): void;
+  onPaste(event: ClipboardEvent<HTMLInputElement>): void;
+}
 
-  // 有「未用」开关时侧栏窄到 300 像素以下就收紧页签：去掉圆点、减小内边距，四个页签和开关的字都不挤成省略号。
-  // 开关上的数字到 340 像素以下就不显示。类名要写全，Tailwind 才认得出来
-  const compact = unused !== null;
+/** 侧栏搜索框。输入框的右内边距只在有搜索词、出现清空按钮时才留，侧栏最窄时占位文字也放得下 */
+function SearchBox({ inputRef, query, onQuery, onPaste }: SearchBoxProps) {
+  const { t } = useTranslation();
+  const label = t("accounts.searchPlaceholder");
+  const placeholder = useFittingPlaceholder(inputRef, label, t("accounts.searchPlaceholderShort"));
   return (
-    <div className="mx-2.5 mt-2.5 mb-1.5 flex items-center gap-0.5 border-b border-sidebar-border pb-1.5">
-    <div role="tablist" aria-label={t("accounts.filter.label")} className="flex min-w-0 flex-1 items-center gap-0.5">
-      {items.map((item) => {
-        const active = filter === item.key;
-        return (
-          <button
-            key={item.key}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            onClick={() => onChange(active && item.key !== "all" ? "all" : item.key)}
-            className={cn(
-              // 宽度按内容分配：数字到了三位数也不会把文字挤成省略号
-              "flex h-6 min-w-0 flex-auto items-center justify-center gap-1 rounded-[5px] px-1 text-[11.5px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-              compact && "@max-[300px]/accounts:px-0.5",
-              active
-                ? "bg-foreground/[0.08] font-medium text-foreground"
-                : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",
-            )}
-          >
-            {item.dot && <span className={cn("size-[5px] shrink-0 rounded-full", item.dot, compact && "@max-[300px]/accounts:hidden")} />}
-            <span className="truncate">{t(`accounts.filter.${item.key}`)}</span>
-            <span className={cn("font-mono text-[11px] tabular-nums", active ? "text-foreground/70" : "text-faint")}>
-              {item.count}
-            </span>
-          </button>
-        );
-      })}
-    </div>
-    {unused && (
-      <button
-        type="button"
-        data-unused-filter
-        aria-pressed={unused.on}
-        title={t("accounts.filter.unusedHint", { count: unused.count })}
-        onClick={unused.toggle}
+    <div className="relative min-w-0 flex-1">
+      <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint" />
+      <input
+        ref={inputRef}
+        value={query}
+        onChange={(event) => onQuery(event.target.value)}
+        onPaste={onPaste}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && query !== "") {
+            event.stopPropagation();
+            onQuery("");
+          }
+        }}
+        placeholder={placeholder}
+        aria-label={label}
+        aria-keyshortcuts={SEARCH_KEYS}
+        spellCheck={false}
+        autoComplete="off"
         className={cn(
-          "flex h-6 shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[11.5px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/50 @max-[300px]/accounts:px-1",
-          unused.on
-            ? "bg-primary/[0.12] font-medium text-primary"
-            : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",
+          "h-[30px] w-full rounded-md border border-sidebar-border bg-background/70 pl-8 text-[12.5px] outline-none transition-[border-color,box-shadow,background-color] placeholder:text-faint focus-visible:border-ring focus-visible:bg-background focus-visible:ring-3 focus-visible:ring-ring/30",
+          query !== "" ? "pr-7" : "pr-2",
         )}
-      >
-        <span>{t("accounts.filter.unused")}</span>
-        {/* 侧栏较窄时只留文字 */}
-        <span className={cn("font-mono text-[11px] tabular-nums @max-[340px]/accounts:hidden", unused.on ? "text-primary/70" : "text-faint")}>{unused.count}</span>
-      </button>
-    )}
+      />
+      {query !== "" && (
+        <button
+          type="button"
+          aria-label={t("accounts.clearSearch")}
+          onClick={() => {
+            onQuery("");
+            inputRef.current?.focus();
+          }}
+          className="absolute top-1/2 right-1.5 grid size-5 -translate-y-1/2 place-items-center rounded text-faint outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          <X className="size-3" />
+        </button>
+      )}
     </div>
   );
 }

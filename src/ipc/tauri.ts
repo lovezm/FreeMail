@@ -22,6 +22,8 @@ export const tauriApi: Api = {
   backupInspect: (id, password) => invoke("backup_inspect", { id, password }),
   backupRestore: (id, password, expectedCreatedAt) => invoke("backup_restore", { id, password, expectedCreatedAt }),
   appRestart: () => invoke("app_restart"),
+  localCopies: () => invoke("local_copies"),
+  dataDirReveal: () => invoke("data_dir_reveal"),
   aliasList: () => invoke("alias_list"),
   aliasSave: (input, allowMove = false) => invoke("alias_save", { input, allowMove }),
   aliasRemove: (address) => invoke("alias_remove", { address }),

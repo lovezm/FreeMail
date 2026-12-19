@@ -46,7 +46,8 @@ function patchUsed(qc: QueryClient, id: number, usedAt: number | null, only?: (c
 }
 
 /**
- * 侧栏用的取号处理函数。matches 是侧栏的显示条件（搜索、状态筛选、未用开关），filtering 表示开着其中某一个。
+ * 侧栏用的取号处理函数。matches 是能取的范围：侧栏的显示条件（搜索、状态筛选、未用开关），但只靠别名、加号地址、
+ * 整域登记列出来的不算（见 SidebarSearch.takeable）；filtering 表示开着其中某一个。
  * 返回 false 表示账号还没加载完，按键照常放行
  */
 export function useTakeNext(matches: (account: AccountDto) => boolean, filtering: boolean, groups: readonly GroupDto[]) {

@@ -266,7 +266,7 @@ async (p) => {
   const narrow = await p.evaluate(() => {
     const button = document.querySelector("[data-attention-trigger]");
     const sidebar = document.querySelector("[data-shortcut-area=sidebar]");
-    const input = document.querySelector('input[placeholder="搜索邮箱、备注或服务器"]');
+    const input = document.querySelector('input[aria-label="搜索邮箱、别名、备注、分组或服务器"]');
     const style = getComputedStyle(input);
     const ctx = document.createElement("canvas").getContext("2d");
     ctx.font = style.font;
@@ -293,7 +293,7 @@ async (p) => {
   at("分组右键：筛选时选中组内列出的邮箱");
   await ui("showAllInboxes");
   list = await accounts();
-  const search = p.getByPlaceholder("搜索邮箱、备注或服务器");
+  const search = p.getByLabel("搜索邮箱、别名、备注、分组或服务器");
   const matches = (acc, q) => [acc.email, acc.displayName, acc.note, acc.serverName, acc.imapHost].some(v => v?.toLowerCase().includes(q));
   // 挑一个搜索词和分组：组里对上的有两个以上，又不是组里全部
   let pick = null;

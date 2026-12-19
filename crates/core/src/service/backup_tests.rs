@@ -155,6 +155,7 @@ fn 往返恢复后各类数据逐项一致且换了主密钥也能解开() {
     assert_eq!(restored.unreadable, 0);
     assert!(restored.pre_restore_dir.join("freemail.db").is_file());
     assert!(restored.pre_restore_dir.starts_with(std::fs::canonicalize(target_dir.path()).unwrap()));
+    assert_eq!(target.local_copies().unwrap(), LocalCopies { upgrade: 0, restore: 1 }, "恢复前另存的那份算一份恢复前副本");
     // 另存的是恢复前的库，仍用这台机器的主密钥加密
     let kept = crate::store::Store::open(
         &restored.pre_restore_dir.join("freemail.db"),
@@ -782,6 +783,7 @@ fn 从旧版本库启动时留下升级前副本() {
     let copies = leftovers(dir.path(), &["pre-upgrade-"]);
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert!(copies[0].starts_with("pre-upgrade-v20-"), "{copies:?}");
+    assert_eq!(core.local_copies().unwrap(), LocalCopies { upgrade: 1, restore: 0 }, "升级时留下的副本算一份升级前副本");
     let copy = Connection::open_with_flags(
         dir.path().join(&copies[0]).join("freemail.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -794,6 +796,105 @@ fn 从旧版本库启动时留下升级前副本() {
     // 再打开一次：已经是最新的，不再留
     drop(open(dir.path(), &MemoryKeyStore::default()));
     assert_eq!(leftovers(dir.path(), &["pre-upgrade-"]), copies);
+}
+
+/// 目录下每一项（不跟随链接）：相对路径、种类和内容（文件的字节、链接指向哪里）。前后一比就知道动没动过。
+fn tree(root: &Path) -> BTreeSet<(PathBuf, String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<(PathBuf, String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            if kind.is_symlink() {
+                out.insert((rel, "link".into(), std::fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes()));
+            } else if kind.is_dir() {
+                out.insert((rel, "dir".into(), Vec::new()));
+                walk(root, &path, out);
+            } else {
+                out.insert((rel, "file".into(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn 本地副本只数名字合格且有数据库文件的真目录并且什么都不动() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(dir.path(), &MemoryKeyStore::default());
+    assert_eq!(core.local_copies().unwrap(), LocalCopies::default(), "新的数据目录里没有副本");
+    // SQLite 记的是规范化以后的路径（macOS 上临时目录在 /private 下），两边都规范化再比
+    assert_eq!(
+        std::fs::canonicalize(core.data_dir().unwrap()).unwrap(),
+        std::fs::canonicalize(dir.path()).unwrap(),
+        "数据目录就是数据库文件所在的目录"
+    );
+    let make = |name: &str, files: &[&str]| -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        for file in files {
+            std::fs::write(path.join(file), format!("{name}/{file}")).unwrap();
+        }
+        path
+    };
+    // 算数的：多出别的文件也算，里面的数据库还在
+    make("pre-upgrade-v20-20261201-080000", &["freemail.db"]);
+    make("pre-upgrade-v19-20261202-080000-2", &["freemail.db", "freemail.db-wal", "说明.txt"]);
+    make("pre-restore-20261211-153045", &["freemail.db"]);
+    make("pre-restore-20261211-153045-2", &["freemail.db", "freemail.db-shm"]);
+    make("pre-restore-改过名的", &["freemail.db"]);
+    // 名字不合格的
+    for name in [
+        "pre-upgrade-v20-bad",
+        "pre-upgrade-v20-20261301-000000",
+        "pre-upgrade-v020-20261201-000000",
+        "pre-upgrade-v20-20261201-000000-1",
+        "pre-upgrade-v20-20261201-000000.bak",
+        "Pre-Upgrade-v20-20261201-000000-3",
+        "pre-upgrade-20261201-000000",
+        "pre-restore",
+        "release-backup-v12",
+        "restore-tmp-abcd",
+        "upgrade-tmp-abcd",
+        "backup-tmp-abcd",
+    ] {
+        make(name, &["freemail.db"]);
+    }
+    // 名字合格、里面没有 freemail.db 这个普通文件的
+    make("pre-upgrade-v20-20261203-000000", &["freemail.db-wal"]);
+    make("pre-restore-20261212-000000", &[]);
+    std::fs::create_dir(make("pre-restore-20261213-000000", &[]).join("freemail.db")).unwrap();
+    // 名字合格、却是文件的
+    std::fs::write(dir.path().join("pre-upgrade-v20-20261204-000000"), b"x").unwrap();
+    std::fs::write(dir.path().join("pre-restore-20261214-000000"), b"x").unwrap();
+    // 链接：指向数据目录外面的真副本也不算，也不经过它去读
+    let outside = tempfile::tempdir().unwrap();
+    let real = outside.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(real.join("freemail.db"), b"outside").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&real, dir.path().join("pre-upgrade-v20-20261205-000000")).unwrap();
+        symlink(&real, dir.path().join("pre-restore-20261215-000000")).unwrap();
+        symlink(real.join("freemail.db"), make("pre-upgrade-v20-20261206-000000", &[]).join("freemail.db")).unwrap();
+        symlink(real.join("freemail.db"), make("pre-restore-20261216-000000", &[]).join("freemail.db")).unwrap();
+    }
+    let (before, outside_before) = (tree(dir.path()), tree(outside.path()));
+    assert_eq!(core.local_copies().unwrap(), LocalCopies { upgrade: 2, restore: 3 });
+    assert_eq!(super::backup::count_local_copies(dir.path()).unwrap(), LocalCopies { upgrade: 2, restore: 3 });
+    assert_eq!(tree(dir.path()), before, "只读：数据目录里一项都没变");
+    assert_eq!(tree(outside.path()), outside_before);
+    assert_eq!(
+        serde_json::to_value(LocalCopies { upgrade: 2, restore: 1 }).unwrap(),
+        serde_json::json!({ "upgrade": 2, "restore": 1 }),
+        "界面按这两个字段名读"
+    );
+    drop(core);
+    // 数据目录读不了时报错，不当成没有副本
+    assert!(super::backup::count_local_copies(&dir.path().join("不存在")).is_err());
 }
 
 #[test]

@@ -153,7 +153,7 @@ async (p) => {
   for (const group of folded) await ui("setGroupCollapsed", "g" + group.id, true);
   for (const group of folded) await p.locator("button[data-group-header]").filter({ hasText: group.name }).first().waitFor().catch(() => {});
   await p.getByRole("tablist", { name: "按状态筛选" }).getByRole("tab", { name: /^异常/ }).click();
-  const searchBox = p.getByLabel("搜索邮箱、备注或服务器");
+  const searchBox = p.getByLabel("搜索邮箱、别名、备注、分组或服务器");
   await searchBox.fill("不会有这个邮箱");
   await p.getByText("没有符合条件的账号", { exact: true }).waitFor();
   await panel(first.id).locator("[data-failures-reveal]").click();

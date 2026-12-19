@@ -57,7 +57,7 @@ async (p) => {
   const reads = () => p.evaluate(() => window.__accountEditorQa.reads.slice());
   const writes = () => p.evaluate(() => window.__accountEditorQa.writes.slice());
   const row = async a => {
-    await p.getByPlaceholder("搜索邮箱、备注或服务器").fill(a.email);
+    await p.getByLabel("搜索邮箱、别名、备注、分组或服务器").fill(a.email);
     const target = p.locator('[role=option][data-account-id="' + a.id + '"]');
     await target.waitFor();
     return target;

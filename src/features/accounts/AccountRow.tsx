@@ -3,12 +3,13 @@ import { Clock, ClockAlert, Network, TicketCheck, TriangleAlert } from "lucide-r
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import type { AccountDto } from "@/ipc";
-import { autoSlowed, formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, TOKEN_STALE_DAYS, tokenAgeDays, type StatusKind } from "@/lib/account";
+import { autoSlowed, formatUnread, receiveBadge, receiveFailed, splitEmail, statusOf, TOKEN_STALE_DAYS, tokenAgeDays, type SearchReason, type StatusKind } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { useAttentionNow } from "./attentionNow";
 import { ChannelTag } from "./ChannelTag";
 import { routeNote } from "@/features/proxy/proxy";
 import { describeRoute, stampText } from "./describe";
+import { searchHitText, SearchHitTag } from "./SearchHitTag";
 import { StatusDot } from "./StatusDot";
 
 /** 每一行占用的高度（像素），虚拟滚动按这个值排布 */
@@ -23,6 +24,8 @@ interface AccountRowProps {
   onClick(event: MouseEvent, account: AccountDto): void;
   onEdit(id: number): void;
   onContextMenu(account: AccountDto): void;
+  /** 侧栏搜索靠别名、加号地址或整域登记找到它时的原因；地址、备注、服务器直接对上时没有 */
+  hit?: SearchReason | null;
 }
 
 export const AccountRow = memo(function AccountRow({
@@ -32,6 +35,7 @@ export const AccountRow = memo(function AccountRow({
   onClick,
   onEdit,
   onContextMenu,
+  hit = null,
 }: AccountRowProps) {
   const { t } = useTranslation();
   const kind = statusOf(account);
@@ -92,10 +96,11 @@ export const AccountRow = memo(function AccountRow({
               <TriangleAlert data-receive-failed role="img" aria-label={t("accounts.receiveFailed.badge")} className="size-3 shrink-0 text-warn" />
             )}
             {used && <TicketCheck data-used role="img" aria-label={t("accounts.used.badge")} className="size-3 shrink-0 text-muted-foreground" />}
+            {hit && <SearchHitTag reason={hit} />}
             <ChannelTag account={account} />
           </div>
         </TooltipPrimitive.Trigger>
-        <AccountTooltip account={account} kind={kind} />
+        <AccountTooltip account={account} kind={kind} hit={hit} />
       </TooltipPrimitive.Root>
     </div>
   );
@@ -120,8 +125,8 @@ function TokenNote({ refreshedAt }: { refreshedAt: number | null }) {
   );
 }
 
-/** 悬停提示：完整地址、状态、通道或服务器、上次成功收取和上次检测，出错时附上 lastError 和收取失败的原因。 */
-function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKind }) {
+/** 悬停提示：完整地址、状态、通道或服务器、上次成功收取和上次检测，出错时附上 lastError 和收取失败的原因；搜索靠别名这类规则找到它时写明原因。 */
+function AccountTooltip({ account, kind, hit }: { account: AccountDto; kind: StatusKind; hit: SearchReason | null }) {
   const { t } = useTranslation();
   const errorShown = !!account.lastError && kind !== "ok";
   // 收取失败的原因和上面已经显示的检测错误一样时不重复
@@ -145,6 +150,7 @@ function AccountTooltip({ account, kind }: { account: AccountDto; kind: StatusKi
         {account.displayName && (
           <div className="mt-0.5 text-[12px] text-muted-foreground">{account.displayName}</div>
         )}
+        {hit && <div data-search-hit-note className="mt-1 text-[12px] break-all text-primary">{searchHitText(t, hit).title}</div>}
         <div className="mt-2 flex items-center gap-1.5 text-[12px]">
           <StatusDot kind={kind} />
           <span className="font-medium">{t(`status.${kind}`)}</span>

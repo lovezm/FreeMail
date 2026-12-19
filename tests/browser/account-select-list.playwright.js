@@ -53,7 +53,7 @@ async (p) => {
   const summary = dialog.locator("[data-select-list-summary]");
   const confirm = dialog.locator("[data-select-list-confirm]");
   // 对话框开着时外面的内容对读屏隐藏，按角色找不到，用属性找
-  const searchBox = p.locator('input[aria-label="搜索邮箱、备注或服务器"]');
+  const searchBox = p.locator('input[aria-label="搜索邮箱、别名、备注、分组或服务器"]');
   const listbox = p.locator("[data-shortcut-area=sidebar] [role=listbox]");
   const toastText = () => p.locator("[data-sonner-toast]:not([data-removed=true])").evaluateAll(els => els.map(el => el.textContent).join(" | "));
   const active = () => p.evaluate(() => ({ more: !!document.activeElement?.hasAttribute("data-more-entry"), list: document.activeElement?.getAttribute("role") === "listbox" }));

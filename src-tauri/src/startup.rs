@@ -166,6 +166,13 @@ pub(crate) fn reveal_target(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find(|path| !path.as_os_str().is_empty() && path.is_dir()).map(Path::to_path_buf)
 }
 
+/// 在访达或资源管理器里显示数据目录（选中什么见 `reveal_target`）。只打开，不改动任何东西。
+/// 启动失败的说明页和正常运行时的 `data_dir_reveal` 共用。
+pub(crate) fn reveal_data_dir(app: &AppHandle, dir: &Path) -> CommandResult<()> {
+    let target = reveal_target(dir).ok_or_else(|| AppError::new("not_found", "不知道数据目录在哪里"))?;
+    app.opener().reveal_item_in_dir(target).map_err(|_| AppError::new("io", "没能打开数据目录"))
+}
+
 /// 重试、显示数据目录、退出只在启动失败时可用。
 fn ensure_failed(failure: Option<&StartupFailure>) -> CommandResult<&StartupFailure> {
     failure.ok_or_else(|| AppError::new("invalid", "程序已经正常启动，不需要这个操作"))
@@ -190,12 +197,8 @@ pub fn startup_restart(app: AppHandle) -> CommandResult<()> {
 pub fn startup_reveal_data_dir(app: AppHandle) -> CommandResult<()> {
     let failure = app.try_state::<StartupFailure>();
     let failure = ensure_failed(failure.as_deref())?;
-    let target = failure
-        .data_path
-        .as_deref()
-        .and_then(reveal_target)
-        .ok_or_else(|| AppError::new("not_found", "不知道数据目录在哪里"))?;
-    app.opener().reveal_item_in_dir(target).map_err(|_| AppError::new("io", "没能打开数据目录"))
+    let dir = failure.data_path.as_deref().ok_or_else(|| AppError::new("not_found", "不知道数据目录在哪里"))?;
+    reveal_data_dir(&app, dir)
 }
 
 /// 退出程序。界面没有关窗的权限，也没装 process 插件，所以由外壳来退。

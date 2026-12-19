@@ -546,7 +546,7 @@ async (p) => {
 
   at("不该触发的情况：搜索框里、开着快捷键说明、按住重复");
   before = await copiedCount();
-  const searchBox = p.getByRole("textbox", { name: "搜索邮箱、备注或服务器" });
+  const searchBox = p.getByRole("textbox", { name: "搜索邮箱、别名、备注、分组或服务器" });
   await searchBox.click();
   await p.keyboard.press("n");
   assert(await searchBox.inputValue() === "n", "搜索框里按 N 是打字");

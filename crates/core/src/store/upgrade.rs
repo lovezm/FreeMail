@@ -233,6 +233,11 @@ fn all_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 是名字严格合格的升级前副本目录名（规则见 `parse_copy_name`）。删除账号前数本地副本时用。
+pub(crate) fn is_upgrade_copy_name(name: &str) -> bool {
+    parse_copy_name(name).is_some()
+}
+
 /// 严格解析 `pre-upgrade-v<版本>-<年月日>-<时分秒>[-<序号>]`：版本 1 到 9 位、不以 0 开头；
 /// 日期时间必须是真实存在的时刻；序号 2 到 99、不以 0 开头。别的写法一律不认。
 fn parse_copy_name(name: &str) -> Option<CopyName> {
@@ -266,7 +271,7 @@ fn parse_copy_name(name: &str) -> Option<CopyName> {
 }
 
 /// 是真目录：不是符号链接，Windows 上也不是目录连接点。
-fn is_plain_dir(path: &Path) -> bool {
+pub(crate) fn is_plain_dir(path: &Path) -> bool {
     let Ok(meta) = path.symlink_metadata() else { return false };
     #[cfg(windows)]
     {

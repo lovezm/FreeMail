@@ -212,7 +212,7 @@ async (p) => {
   await p.waitForTimeout(300);
   assert(await dialog.count() === 0, "拖入不支持的文件不打开添加账号对话框");
   const foreign = await p.evaluate(() => {
-    const field = document.querySelector('input[aria-label="搜索邮箱、备注或服务器"]');
+    const field = document.querySelector('input[aria-label="搜索邮箱、别名、备注、分组或服务器"]');
     if (!field) return null;
     const files = new DataTransfer();
     files.items.add(new File(["foreign@example.com----SECRET-foreign\n"], "foreign.txt", { type: "text/plain" }));

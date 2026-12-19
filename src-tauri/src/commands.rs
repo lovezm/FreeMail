@@ -29,6 +29,17 @@ use crate::state::{
 type Shared<'a> = State<'a, Arc<AppState>>;
 type CommandResult<T> = Result<T, AppError>;
 
+// ---------- 数据目录 ----------
+
+/// 正常运行时在访达或资源管理器里显示数据目录（有 freemail.db 时选中它，见 `startup::reveal_target`）。
+/// 只打开，不改名、不删除任何东西；删除账号确认框里的副本提醒用它，排查问题时也可以用。
+/// 启动失败时说明页用的是 `startup_reveal_data_dir`。
+#[tauri::command]
+pub fn data_dir_reveal(app: AppHandle, state: Shared<'_>) -> CommandResult<()> {
+    let dir = state.core.data_dir()?;
+    crate::startup::reveal_data_dir(&app, &dir)
+}
+
 /// 邮局按编号索引，用来把账号引用的邮局展开成名称和地址。
 fn servers_by_id(state: &AppState) -> freemail_core::Result<HashMap<i64, MailServer>> {
     Ok(state

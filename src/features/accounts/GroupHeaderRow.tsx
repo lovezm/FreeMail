@@ -5,9 +5,12 @@ import { ChevronRight, MailOpen, Network } from "lucide-react";
 import { routeNote } from "@/features/proxy/proxy";
 import type { GroupDto } from "@/ipc";
 import { cn } from "@/lib/utils";
+import { SearchHitTag } from "./SearchHitTag";
 
 /** 组头占用的高度（像素），虚拟滚动按这个值排布 */
 export const GROUP_ROW_HEIGHT = 30;
+
+const BY_NAME = { kind: "group" } as const;
 
 interface GroupHeaderRowProps {
   /** null 表示“未分组” */
@@ -19,6 +22,8 @@ interface GroupHeaderRowProps {
   start: number;
   onToggle(group: GroupDto | null): void;
   onContextMenu(group: GroupDto | null): void;
+  /** 侧栏搜索的文字在组名里：整组都列出，组头上标出来 */
+  nameHit?: boolean;
 }
 
 /** 分组的组头：点击折叠或展开，右键出分组菜单。在虚拟滚动里和账号行一样算一行。 */
@@ -30,6 +35,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
   start,
   onToggle,
   onContextMenu,
+  nameHit = false,
 }: GroupHeaderRowProps) {
   const { t } = useTranslation();
   const active = useUi((s) => !!s.groupMailbox && s.groupMailbox.id === (group?.id ?? null));
@@ -66,6 +72,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
             <Network aria-label={routeNote(t, group.proxy) ?? undefined} className="size-3 text-primary/70" />
           </span>
         )}
+        {nameHit && <SearchHitTag reason={BY_NAME} />}
         <span className="shrink-0 font-mono text-[11px] text-faint tabular-nums">{count}</span>
       </button>
       <button type="button" aria-label={t("mail.viewGroup", { name: label })} title={t("mail.viewGroup", { name: label })}

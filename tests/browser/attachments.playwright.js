@@ -73,7 +73,11 @@ async (p) => {
     await p.locator(`button[data-mail-id="${row.id}"]`).click();
     await p.locator("article h2").filter({ hasText: row.subject }).waitFor();
   };
-  const frameImages = selector => p.evaluate(s => document.querySelector("article iframe")?.contentDocument?.querySelectorAll(s).length ?? -1, selector);
+  // 正文框架和应用不同源，外层读不到里面：到框架里去数。补图是发消息给框架里的脚本填的，断言都要等
+  const frameImages = async selector => {
+    const frame = await (await p.$("article iframe"))?.contentFrame();
+    return frame ? frame.evaluate(s => document.querySelectorAll(s).length, selector).catch(() => -1) : -1;
+  };
   const quiet = async () => { await p.mouse.move(700, 500); await until(async () => !(await p.locator("[data-sonner-toast]").count()), "提示条消失", 10000); };
   const results = {};
   let stage = "准备";
@@ -262,10 +266,10 @@ async (p) => {
   await open(chart);
   const hint = p.locator("[data-missing-cid]");
   await hint.getByText("有 2 张内嵌图片没有随缓存保存").waitFor();
-  assert(await frameImages("img[data-fm-cid]:not([src])") === 2, "没缓存的图片先空着");
+  await until(async () => await frameImages("img[data-fm-cid]:not([src])") === 2, "没缓存的图片先空着");
   await hint.getByRole("button", { name: "加载内嵌图片" }).click();
   await hint.waitFor({ state: "detached" });
-  assert(await frameImages('img[data-fm-cid][src^="data:image"]') === 2, "补回来的图片填上了");
+  await until(async () => await frameImages('img[data-fm-cid][src^="data:image"]') === 2, "补回来的图片填上了");
   await section.getByRole("button", { name: "另有 2 张内嵌图片" }).click();
   assert(await section.locator("li[data-attachment-part]").count() === 3);
 
@@ -326,10 +330,10 @@ async (p) => {
   const missing = p.locator("[data-missing-cid]");
   await missing.getByRole("button", { name: "加载内嵌图片" }).click();
   await missing.getByText("还有 1 张内嵌图片没能取回").waitFor();
-  assert(await frameImages('img[data-fm-cid][src^="data:image"]') === 1, "补回来的那张先填上");
+  await until(async () => await frameImages('img[data-fm-cid][src^="data:image"]') === 1, "补回来的那张先填上");
   await missing.getByRole("button", { name: "再试一次" }).click();
   await missing.waitFor({ state: "detached" });
-  assert(await frameImages('img[data-fm-cid][src^="data:image"]') === 2, "再试一次补齐");
+  await until(async () => await frameImages('img[data-fm-cid][src^="data:image"]') === 2, "再试一次补齐");
 
   at("清单截断时说明还有几个没列出");
   await p.goto(origin + "/?attachList=truncated");

@@ -503,16 +503,11 @@ async (p) => {
   await clearMarks();
 
   at("正文里按键");
-  // 点一下正文里的一段字，焦点进到正文框架里。正文框架不准脚本，位置从主页面算好以后用鼠标点
+  // 点一下正文里的一段字，焦点进到正文框架里。正文框架和应用不同源，用框架定位器去点（会等它显示出来、位置稳定）
+  const bodyFrame = async () => (await p.$('iframe[title="邮件 HTML 正文"]'))?.contentFrame();
   const clickBody = async () => {
-    const point = await until(() => p.evaluate(() => {
-      const box = document.querySelector('iframe[title="邮件 HTML 正文"]');
-      const line = [...(box?.contentDocument?.querySelectorAll("p") ?? [])].find(el => el.textContent.includes("这是一封浏览器预览使用的示例邮件"));
-      if (!line) return null;
-      const outer = box.getBoundingClientRect(), inner = line.getBoundingClientRect();
-      return { x: outer.left + inner.left + 6, y: outer.top + inner.top + inner.height / 2 };
-    }), "正文显示出来", 5000);
-    await p.mouse.click(point.x, point.y);
+    await p.frameLocator('iframe[title="邮件 HTML 正文"]').locator("p", { hasText: "这是一封浏览器预览使用的示例邮件" })
+      .click({ position: { x: 6, y: 8 }, timeout: 5000 });
     await until(() => p.evaluate(() => document.activeElement?.tagName === "IFRAME"), "焦点进到正文框架里", 3000);
   };
   const now2 = await pageIds();
@@ -551,10 +546,10 @@ async (p) => {
   await p.keyboard.press("ControlOrMeta+a");
   await p.waitForTimeout(200);
   assert(await p.locator("li[data-mail-row] input:checked").count() === checkedBefore, "正文里全选不应勾选列表");
-  const selectedText = await p.evaluate(() => document.querySelector('iframe[title="邮件 HTML 正文"]').contentDocument.getSelection().toString());
+  const selectedText = await (await bodyFrame()).evaluate(() => getSelection().toString());
   assert(selectedText.includes("这是一封浏览器预览使用的示例邮件"), "正文里的字应被选中：" + selectedText.slice(0, 40));
   // 合成的按键不算：往正文框架里发一个 j，什么也不发生
-  await p.evaluate(() => document.querySelector('iframe[title="邮件 HTML 正文"]').contentDocument.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, cancelable: true })));
+  await (await bodyFrame()).evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, cancelable: true })));
   await p.waitForTimeout(400);
   assert(await button(weekly).getAttribute("aria-pressed") === "true", "合成的按键不应打开别的邮件");
   assert(await p.evaluate(() => document.activeElement?.tagName) === "IFRAME", "合成的按键不应挪走焦点");

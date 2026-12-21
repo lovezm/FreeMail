@@ -22,14 +22,15 @@ export function useMailLinkMenu() {
   const { t } = useTranslation();
   const [url, setUrl] = useState("");
   const trigger = useRef<HTMLSpanElement>(null);
-  const focused = useRef<HTMLElement | null>(null);
-  const show = useCallback((url: string, x: number, y: number, target: HTMLElement) => {
-    focused.current = target; setUrl(url);
+  // 菜单关掉以后怎样把焦点放回去：纯文本正文是链接本身；HTML 正文在框架里，外层够不着，交给框架里的脚本
+  const restore = useRef<(() => void) | null>(null);
+  const show = useCallback((url: string, x: number, y: number, back: () => void) => {
+    restore.current = back; setUrl(url);
     trigger.current?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
   }, []);
   const menu = <ContextMenu>
     <ContextMenuTrigger asChild><span ref={trigger} aria-hidden className="pointer-events-none fixed size-0" /></ContextMenuTrigger>
-    <ContextMenuContent className="max-w-80" onCloseAutoFocus={(e) => { e.preventDefault(); focused.current?.focus({ preventScroll: true }); }}>
+    <ContextMenuContent className="max-w-80" onCloseAutoFocus={(e) => { e.preventDefault(); restore.current?.(); }}>
       <ContextMenuLabel className="text-[11px] font-normal break-all text-muted-foreground">{url}</ContextMenuLabel><ContextMenuSeparator />
       <ContextMenuItem onSelect={() => { void copyMailLink(url); }}><Copy />{t("mail.copyLink")}</ContextMenuItem>
       <ContextMenuItem onSelect={() => openMailLink(url)}><ExternalLink />{t("mail.openLink")}</ContextMenuItem>
@@ -76,10 +77,10 @@ export function PlainLetter({ text }: { text: string }) {
   const links = useMemo(() => [...new Set(parts.flatMap(p => p.url ? [p.url] : []))], [parts]);
   return <><div dir="auto" className="scroll-thin min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-7 whitespace-pre-wrap [overflow-wrap:anywhere] md:px-7">
     {parts.map((p, i) => !p.url ? p.text : <button key={i} type="button" role="link" title={p.url} className="inline cursor-pointer text-left align-baseline text-primary underline underline-offset-2"
-      onClick={() => openMailLink(p.url!)} onContextMenu={(e) => { e.preventDefault(); show(p.url!, e.clientX, e.clientY, e.currentTarget); }}
+      onClick={() => openMailLink(p.url!)} onContextMenu={(e) => { e.preventDefault(); const el = e.currentTarget; show(p.url!, e.clientX, e.clientY, () => el.focus({ preventScroll: true })); }}
       onKeyDown={(e) => {
         if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
-        e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); show(p.url!, r.left + 4, r.bottom, e.currentTarget);
+        e.preventDefault(); const el = e.currentTarget, r = el.getBoundingClientRect(); show(p.url!, r.left + 4, r.bottom, () => el.focus({ preventScroll: true }));
       }}>{p.text}</button>)}{menu}
   </div><MailLinkList links={links.slice(0, 50)} more={links.length > 50} /></>;
 }

@@ -94,6 +94,14 @@ interface DemoAttachments {
   missing: Record<string, string>;
 }
 
+/**
+ * 「设计稿评审邀请」那几封的正文末尾多一张福利清单：几条链接的文字都是「这个链接」、地址各不相同，
+ * 验收正文里的链接能直接点开，点哪一个就打开哪一个的地址
+ */
+const PERKS_HTML = `<ul><li><strong>甲云服务：</strong>访问<a href="https://example.invalid/perks/cloud">这个链接</a>领取额度。</li>` +
+  `<li><strong>乙广告平台：</strong>访问<a href="https://example.invalid/perks/ads">这个链接</a>领取。</li>` +
+  `<li><strong>丙设计工具：</strong>免费用 12 个月，<a href="https://example.invalid/perks/design">点这里</a>。</li></ul>`;
+
 /** 来信里第 i 封带不带验证码或验证链接：每六封有一封带验证码，另有少数只带验证链接 */
 function verificationOf(i: number): "code" | "link" | null {
   return i % 6 === 2 ? "code" : i % 18 === 5 ? "link" : null;
@@ -505,7 +513,7 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
             const sender = i === 53 ? "news@example.invalid <Alerts@Example.invalid>" : i >= 51 ? "Alerts@Example.invalid" : "示例通讯 <news@example.invalid>";
             rows.set(id, { ...base, sender, subject, code: null, link: null });
             const text = subject + "\n\n这是一封浏览器预览使用的示例邮件。请在本周五前回复。\nhttps://example.invalid/weekly";
-            const html = i % 4 === 3 && !demo?.html ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记">${demo?.html ?? ""}</body></html>`;
+            const html = i % 4 === 3 && !demo?.html ? null : `<!doctype html><html><head><style>.letter {border-top: 3px solid #285c9a}</style></head><body><table class="letter" width="100%" cellpadding="14" style="background:#f1f5fa;color:#193c65"><tr><td><strong>${subject}</strong></td></tr></table><p>这是一封浏览器预览使用的示例邮件。</p><p>请在<strong>本周五前</strong>回复。</p><a href="https://example.invalid/weekly">查看周报</a><img src="https://example.invalid/weekly.png" width="24" height="12" alt="周报标记">${i % 4 === 2 ? PERKS_HTML : ""}${demo?.html ?? ""}</body></html>`;
             bodies.set(id, { text, html, complete: true, legacy: false, inlineImages: demo?.cached ?? [] });
             if (folders !== "sent" && i % 3 !== 0) a.unread++;
           }

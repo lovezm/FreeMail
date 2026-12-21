@@ -5,7 +5,7 @@ import { Image as ImageIcon } from "lucide-react";
 import { api, type AppError, type InlineMailImage } from "@/ipc";
 import { dispatchShortcut } from "@/features/commands/useShortcut";
 import { toAppError } from "@/lib/errors";
-import { isRasterData, mailDocument, type MailDocument } from "./mailDocument";
+import { isRasterData, mailDocument, type BridgeMessage, type MailDocument } from "./mailDocument";
 import { MailLinkList, openMailLink, PlainLetter, useMailLinkMenu } from "./MailLinks";
 
 export default function HtmlLetter({ raw, text, inlineImages, mailId }: { raw: string; text: string; inlineImages?: InlineMailImage[]; mailId?: number }) {
@@ -19,11 +19,29 @@ export default function HtmlLetter({ raw, text, inlineImages, mailId }: { raw: s
 }
 interface LoadRun { failures: Map<number, AppError>; ready: Map<number, string>; prepared: MailDocument; aborted: boolean; done: boolean }
 interface Status { prepared: MailDocument; loaded: number; failed: number; done: boolean; reasons: string[]; dnsFailed: number }
-function fillImages(doc: Document, ready: Map<number, string>, attribute = "fmImage") {
-  const selector = attribute === "fmImage" ? "img[data-fm-image]" : "img[data-fm-cid]";
-  for (const image of Array.from(doc.querySelectorAll<HTMLImageElement>(selector))) {
-    const data = ready.get(Number(image.dataset[attribute]));
-    if (data && !image.hasAttribute("src")) image.setAttribute("src", data);
+/**
+ * 把补回来的图片交给框架里的桥接脚本填上（框架和应用不同源，外层碰不到里面的 DOM）。
+ * target 是远程图片（data-fm-image）还是内嵌图片（data-fm-cid）；只发这次新补的，框架重新加载时再整份发一遍
+ */
+function sendImages(box: HTMLIFrameElement | null, channel: string, target: "image" | "cid", images: Iterable<[number, string]>) {
+  const entries = [...images];
+  if (entries.length) box?.contentWindow?.postMessage({ fm: channel, kind: "fill", target, images: entries }, "*");
+}
+const flag = (value: unknown) => value === true;
+/** 框架发来的消息先核对形状：序号是本封邮件里的链接，坐标是有限的数，按键名不超长 */
+function bridgeMessage(data: unknown, prepared: MailDocument): BridgeMessage | null {
+  if (!data || typeof data !== "object") return null;
+  const message = data as Record<string, unknown>;
+  if (message.fm !== prepared.channel) return null;
+  const link = (value: unknown) => Number.isInteger(value) && (value as number) >= 0 && (value as number) < prepared.links.length;
+  switch (message.kind) {
+    case "open": return link(message.link) ? { fm: prepared.channel, kind: "open", link: message.link as number } : null;
+    case "menu": return link(message.link) && Number.isFinite(message.x) && Number.isFinite(message.y)
+      ? { fm: prepared.channel, kind: "menu", link: message.link as number, x: message.x as number, y: message.y as number } : null;
+    case "key": return typeof message.key === "string" && message.key.length <= 32 && typeof message.code === "string" && message.code.length <= 32
+      ? { fm: prepared.channel, kind: "key", key: message.key, code: message.code, shiftKey: flag(message.shiftKey), ctrlKey: flag(message.ctrlKey),
+        altKey: flag(message.altKey), metaKey: flag(message.metaKey), repeat: flag(message.repeat) } : null;
+    default: return null;
   }
 }
 /** 补回来的内嵌图片合计最多这么大（按 data: 地址的长度算）。和后端一致：后端合计最多给 32 MiB 原始字节，
@@ -38,12 +56,11 @@ function missingCidText(inline: { ready: Map<number, string>; loading: boolean; 
   return t("mail.missingCidPartial", { count: left });
 }
 
-// iframe 不准脚本、弹窗和表单。仅宿主可读取净化后的 DOM 并在可信用户手势下处理编号；
-// 无 href、无 srcset，浏览器的中键、拖放或菜单都不会把应用内页面导向邮件目标。
+// 框架和应用不同源，不准弹窗、表单和跳转，只运行程序自己的桥接脚本（见 mailDocument）。链接没有 href、没有 srcset，
+// 浏览器的中键、拖放或菜单都不会把应用内页面导向邮件目标；点击、右键、按键由桥接脚本转来，这里核对来源和令牌后处理。
 function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: number }) {
   const { t } = useTranslation();
   const frame = useRef<HTMLIFrameElement>(null);
-  const cleanup = useRef<(() => void) | null>(null);
   const run = useRef<LoadRun | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const { show, menu } = useMailLinkMenu();
@@ -68,7 +85,7 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
         ready.set(index, image.dataUrl);
       }
       setInline({ prepared, ready, loading: false, error: ready.size ? null : t("mail.missingCidNone") });
-      const doc = frame.current?.contentDocument; if (doc) fillImages(doc, ready, "fmCid");
+      sendImages(frame.current, prepared.channel, "cid", ready);
     } catch (e) {
       setInline({ prepared, ready, loading: false, error: toAppError(e).message });
     }
@@ -76,50 +93,39 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
   const inlineRef = useRef(inlineNow);
   inlineRef.current = inlineNow;
   useEffect(() => () => {
-    cleanup.current?.(); cleanup.current = null;
     if (run.current) { run.current.aborted = true; run.current = null; }
   }, [prepared]);
+  // 框架加载好以后把已经补回来的图片整份发过去（加载完成前发的可能落空）
   const attach = useCallback(() => {
-    cleanup.current?.(); const box = frame.current; const doc = box?.contentDocument;
-    if (!box || !doc) return;
-    if (run.current?.prepared === prepared) fillImages(doc, run.current.ready);
-    // iframe 重新加载以后把补回来的内嵌图片也填回去
-    if (inlineRef.current?.prepared === prepared) fillImages(doc, inlineRef.current.ready, "fmCid");
-    const handle = (event: Event) => {
-      const elem = (event.target as Element | null)?.closest?.("a[data-fm-link]") as HTMLElement | null;
-      if (!elem) return;
-      const url = prepared.links[Number(elem.dataset.fmLink)]; if (!url) return;
-      const key = event as KeyboardEvent, mouse = event as MouseEvent;
-      if (event.type === "keydown" && !(key.key === "Enter" || key.key === "ContextMenu" || (key.shiftKey && key.key === "F10"))) return;
-      event.preventDefault(); event.stopPropagation();
-      if (!event.isTrusted) return;
-      if (event.type === "contextmenu" || (event.type === "keydown" && key.key !== "Enter")) {
-        const r = box.getBoundingClientRect(), a = elem.getBoundingClientRect();
-        show(url, r.left + (event.type === "keydown" ? a.left + 4 : mouse.clientX),
-          r.top + (event.type === "keydown" ? a.bottom : mouse.clientY), elem);
-      } else if ((event.type === "click" && mouse.button === 0 && !mouse.ctrlKey) || (event.type === "keydown" && !key.repeat)) openMailLink(url);
+    const box = frame.current;
+    if (run.current?.prepared === prepared) sendImages(box, prepared.channel, "image", run.current.ready);
+    if (inlineRef.current?.prepared === prepared) sendImages(box, prepared.channel, "cid", inlineRef.current.ready);
+  }, [prepared]);
+  // 桥接脚本转来的操作。只认这个框架发来、带着这封邮件令牌的消息；框架里的脚本只认真实的用户操作
+  useEffect(() => {
+    const receive = (event: MessageEvent) => {
+      const box = frame.current;
+      if (!box || event.source !== box.contentWindow) return;
+      const message = bridgeMessage(event.data, prepared);
+      if (!message) return;
+      if (message.kind === "open") openMailLink(prepared.links[message.link]);
+      else if (message.kind === "menu") {
+        // 菜单关掉以后焦点回到框架里的这个链接。焦点离开框架时，有的浏览器会清掉框架里的焦点，所以让框架里的脚本重新聚焦它
+        const outer = box.getBoundingClientRect(), link = message.link;
+        show(prepared.links[link], outer.left + message.x, outer.top + message.y, () => {
+          box.focus({ preventScroll: true });
+          box.contentWindow?.postMessage({ fm: prepared.channel, kind: "focus", link }, "*");
+        });
+      } else {
+        // 正文框架里的按键到不了窗口：交给快捷键分发器，区域算阅读窗格，J、K、U、Delete 这些照样起作用。
+        // 链接上的回车、菜单键框架里已经处理了，不会转过来；方向键只在邮件列表里登记，⌘C、⌘A 在阅读窗格匹配不到快捷键，
+        // 框架里照常滚动、复制、全选正文
+        const { key, code, shiftKey, ctrlKey, altKey, metaKey, repeat } = message;
+        dispatchShortcut(new KeyboardEvent("keydown", { key, code, shiftKey, ctrlKey, altKey, metaKey, repeat, cancelable: true }), "reader");
+      }
     };
-    const names = ["click", "auxclick", "contextmenu", "dragstart", "keydown"];
-    names.forEach(n => doc.addEventListener(n, handle, true));
-    // 正文是同源的 iframe：文件或链接拖到正文上时，不让它把 iframe 导航过去。
-    // 这里的拖放事件到不了外层窗口的导入监听，光标明确显示不能放，免得松手后什么也没发生
-    const blockDrop = (event: Event) => {
-      event.preventDefault();
-      const transfer = (event as DragEvent).dataTransfer;
-      if (transfer) transfer.dropEffect = "none";
-    };
-    const drops = ["dragover", "drop"];
-    drops.forEach(n => doc.addEventListener(n, blockDrop, true));
-    // 正文框架里的按键到不了窗口：交给快捷键分发器，区域算阅读窗格，J、K、U、Delete 这些照样起作用。
-    // 只认真实的按键；链接上的回车、菜单键已经由上面捕获阶段的 handle 处理并 preventDefault，分发器看到就跳过。
-    // 方向键只在邮件列表里登记，正文里照常滚动；⌘C、⌘A 在阅读窗格匹配不到快捷键，照常复制、全选正文
-    const keys = (event: KeyboardEvent) => { if (event.isTrusted) dispatchShortcut(event, "reader"); };
-    doc.addEventListener("keydown", keys);
-    cleanup.current = () => {
-      names.forEach(n => doc.removeEventListener(n, handle, true));
-      drops.forEach(n => doc.removeEventListener(n, blockDrop, true));
-      doc.removeEventListener("keydown", keys);
-    };
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
   }, [prepared, show]);
   async function loadImages(publicDns = false) {
     const previous = run.current?.prepared === prepared ? run.current : null;
@@ -147,7 +153,7 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
           if (work.aborted) return;
           if (!isRasterData(data) || bytes + data.length > 16 * 1024 * 1024) throw new Error(t("mail.imageLimit"));
           bytes += data.length; work.ready.set(index, data);
-          const doc = frame.current?.contentDocument; if (doc) fillImages(doc, work.ready);
+          sendImages(frame.current, prepared.channel, "image", [[index, data]]);
         } catch (e) { work.failures.set(index, toAppError(e)); }
         update();
       }
@@ -176,7 +182,7 @@ function SafeLetter({ prepared, mailId }: { prepared: MailDocument; mailId?: num
         className="rounded px-1 font-medium text-primary underline underline-offset-2 disabled:opacity-50"
         onClick={() => void loadInline()}>{inlineNow?.loading ? t("mail.missingCidLoading") : t(inlineNow ? "mail.missingCidRetry" : "mail.missingCidLoad")}</button>}
     </p>}
-    <iframe ref={frame} title={t("mail.formattedBody")} sandbox="allow-same-origin" referrerPolicy="no-referrer"
+    <iframe ref={frame} title={t("mail.formattedBody")} sandbox="allow-scripts" referrerPolicy="no-referrer"
       onLoad={attach} srcDoc={prepared.srcDoc} className="min-h-0 w-full flex-1 border-0 bg-white" />
     {menu}
     <MailLinkList links={prepared.links} more={prepared.moreLinks} />

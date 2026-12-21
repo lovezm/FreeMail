@@ -124,20 +124,25 @@ async (p) => {
   at("阅读窗格里的验证码一栏");
   await p.locator('button[data-mail-id="' + both.id + '"]').click();
   await panel.waitFor();
-  // 文件拖到 HTML 正文上：正文里的拖放到不了外层的导入监听，要拦下默认行为并让光标显示不能放
-  await p.waitForFunction(() => {
-    const frame = document.querySelector('iframe[title="邮件 HTML 正文"]');
-    const win = frame?.contentWindow;
-    const body = frame?.contentDocument?.body;
-    if (!win || !body) return false;
-    const files = new win.DataTransfer();
-    files.items.add(new win.File(["x"], "accounts.txt", { type: "text/plain" }));
-    // 脚本造的 DataTransfer 改不了 dropEffect（总是 none），换成自己的属性，记下正文里的监听设成了什么
-    let effect = "未设置";
-    Object.defineProperty(files, "dropEffect", { configurable: true, get: () => effect, set: value => { effect = value; } });
-    const passed = body.dispatchEvent(new win.DragEvent("dragover", { dataTransfer: files, bubbles: true, cancelable: true }));
-    return !passed && effect === "none";
-  });
+  // 文件拖到 HTML 正文上：正文里的拖放到不了外层的导入监听，要拦下默认行为并让光标显示不能放。
+  // 正文框架和应用不同源，到框架里去造拖放事件（拦的是框架里的桥接脚本）
+  let dropBlocked = false;
+  for (let tries = 0; tries < 100 && !dropBlocked; tries++) {
+    const frame = await (await p.$('iframe[title="邮件 HTML 正文"]'))?.contentFrame();
+    dropBlocked = !!frame && await frame.evaluate(() => {
+      const body = document.body;
+      if (!body || !body.querySelector("p")) return false;
+      const files = new DataTransfer();
+      files.items.add(new File(["x"], "accounts.txt", { type: "text/plain" }));
+      // 脚本造的 DataTransfer 改不了 dropEffect（总是 none），换成自己的属性，记下正文里的监听设成了什么
+      let effect = "未设置";
+      Object.defineProperty(files, "dropEffect", { configurable: true, get: () => effect, set: value => { effect = value; } });
+      const passed = body.dispatchEvent(new DragEvent("dragover", { dataTransfer: files, bubbles: true, cancelable: true }));
+      return !passed && effect === "none";
+    }).catch(() => false);
+    if (!dropBlocked) await p.waitForTimeout(100);
+  }
+  assert(dropBlocked, "文件拖到 HTML 正文上应拦下默认行为、光标显示不能放");
   assert((await panel.locator("[data-mail-code]").innerText()).trim() === both.code, "邮件头里应显示验证码");
   assert((await panel.innerText()).includes(both.link), "邮件头里应显示验证链接");
   await panel.getByRole("button", { name: "复制验证码", exact: true }).click();

@@ -330,6 +330,19 @@ pub enum Wanted {
     Any,
 }
 
+impl Wanted {
+    /// 取码表从界面传来的写法，只认 "code"、"link" 和 "any"（大小写、空白都不放过）。
+    /// 认不出时报错，报错里不回显传入的值；前端模拟层 src/features/mail/codeTable.ts 用同一句话
+    pub fn parse(text: &str) -> crate::Result<Self> {
+        match text {
+            "code" => Ok(Self::Code),
+            "link" => Ok(Self::Link),
+            "any" => Ok(Self::Any),
+            _ => Err(crate::Error::Invalid("取码表只能按验证码、验证链接或任一来查".into())),
+        }
+    }
+}
+
 /// 查邮件列表时的附加条件；都不填就是不筛选。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MailFilter<'a> {

@@ -22,6 +22,7 @@
     "test:diagnostics": "node --test tests/diagnostics.test.mjs",
     "test:account-attention": "node --test tests/account-attention.test.mjs",
     "test:sidebar-search": "node --test tests/sidebar-search.test.mjs",
+    "test:code-table": "node --test tests/code-table.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

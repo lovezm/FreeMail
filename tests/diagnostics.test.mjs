@@ -456,7 +456,7 @@ test("错误边界按层清理：每一层只关自己画的窗口，别的层�
     const ui = useUi.getState();
     ui.openAddDialog("import"); ui.requestRemove([1]); ui.openNoteDialog([account]); ui.openAccountAction("export", [account]);
     ui.openAccountEditor(1, "password"); ui.openGroupRename(group); ui.requestRemoveGroup(group); ui.openProxyRoute({ kind: "accounts", accounts: [account] });
-    ui.openProxyPool(); ui.openPalette(); ui.openShortcutHelp();
+    ui.openProxyPool(); ui.openPalette(); ui.openShortcutHelp(); ui.openCodeTable({ kind: "group", groupId: 2 });
     ui.openServerManager(); ui.openLocalApi(); ui.openForward(); ui.openAliasBook({ search: "x" }); ui.openBackup(); ui.openSelectByList();
     ui.openReceiveSettings();
   };
@@ -467,11 +467,12 @@ test("错误边界按层清理：每一层只关自己画的窗口，别的层�
     proxyPoolOpen: state.proxyPoolOpen, paletteOpen: state.paletteOpen, shortcutHelpOpen: state.shortcutHelpOpen,
     serverManagerOpen: state.serverManagerOpen, localApiOpen: state.localApiOpen, forwardOpen: state.forwardOpen, aliasBook: state.aliasBook !== null,
     backupOpen: state.backupOpen, selectByListOpen: state.selectByListOpen, receiveSettingsOpen: state.receiveSettingsOpen,
+    codeTable: state.codeTable !== null,
   });
   const layers = {
     // App.tsx 里对话框那一层画的
     dialogs: ["addDialog", "removeTarget", "noteTargets", "accountAction", "editingAccountId", "editingFocus", "groupDialog", "removeGroupTarget",
-      "proxyRoute", "proxyPoolOpen", "paletteOpen", "shortcutHelpOpen"],
+      "proxyRoute", "proxyPoolOpen", "paletteOpen", "shortcutHelpOpen", "codeTable"],
     // AccountSidebar.tsx 画的
     sidebar: ["serverManagerOpen", "localApiOpen", "forwardOpen", "aliasBook", "backupOpen", "selectByListOpen"],
     // MessageListPane.tsx 画的

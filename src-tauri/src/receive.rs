@@ -418,6 +418,19 @@ pub async fn mail_list(
     let filter = query.filter(recipient.as_deref());
     Ok(state.core.mail_search(&scope, folder, &filter, offset, limit)?)
 }
+/// 取码表：`ids` 这些邮箱各自最新的一封验证码（或验证链接）邮件，从新到旧，没有的邮箱不返回。
+/// `since` 是邮件时间的起点（毫秒，不早于 7 天前），`want` 是 "code"、"link" 或 "any"。只查本机，不联网；
+/// 编号最多 5000 个。报错不回显传入的值
+#[tauri::command]
+pub async fn mail_latest_verifications(
+    state: Shared<'_>,
+    ids: Vec<i64>,
+    since: i64,
+    want: String,
+) -> CommandResult<Vec<receive::MailRow>> {
+    let want = receive::Wanted::parse(&want)?;
+    Ok(state.core.latest_verifications(&ids, since, want)?)
+}
 #[tauri::command]
 pub async fn mail_body(state: Shared<'_>, id: i64) -> CommandResult<String> {
     Ok(state.core.mail_body(id)?)

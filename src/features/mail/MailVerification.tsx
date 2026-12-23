@@ -194,14 +194,14 @@ export async function copyLatestLink(args: LatestCodeArgs & { aliases: readonly 
 
 /**
  * 邮件列表一行右侧的标签：点验证码就复制，不用打开邮件；只有验证链接时点一下复制链接。复制过的验证码标签变淡。
- * 点了链接标签的邮件记进跳过名单，下次等验证码时不算
+ * 点了链接标签的邮件记进跳过名单，下次等验证码时不算。取码表里也用它，`className` 调整排版
  */
-export function RowVerification({ row }: { row: Found }) {
+export function RowVerification({ row, className }: { row: Found; className?: string }) {
   const { t } = useTranslation();
   const { id, code, link } = row;
   const copied = useCopiedCodes((s) => s.ids.has(id));
   if (!code && !link) return null;
-  return <span className="flex shrink-0 flex-col items-end justify-center gap-1 pr-2.5">
+  return <span className={cn("flex shrink-0 flex-col items-end justify-center gap-1 pr-2.5", className)}>
     {code && <button type="button" data-mail-code={code} data-copied={copied || undefined} title={t(copied ? "mail.codeCopiedBefore" : "mail.codeCopy")}
       aria-label={t(copied ? "mail.codeCopyNamedAgain" : "mail.codeCopyNamed", { code })}
       onClick={() => void copyMailCode(code, id)}

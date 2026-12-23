@@ -66,6 +66,7 @@ import type {
   ServerSaveResult,
   TokenStatus,
   UpdateCheckResult,
+  VerificationWant,
   WatchEvent,
   WatchStatus,
   WatchWant,
@@ -165,6 +166,11 @@ export interface Api {
   localApiToken(key: string, email: string): Promise<string>;
   /** 给出 recipient 时只返回邮件头里有这个收件地址（连同它的加号变体；*@域名 是整个域名）的邮件 */
   mailList(scope: MailScope, folder: MailFolder, offset: number, limit: number, recipient?: string | null, query?: MailQuery | null): Promise<MailPage>;
+  /**
+   * 取码表：这些邮箱各自最新的一封验证码（或验证链接）邮件，从新到旧；没有的邮箱不返回。只查本机，不联网。
+   * 只看收件箱和垃圾箱、邮件时间不早于 since 的；编号最多 5000 个，since 不能早于 7 天前
+   */
+  mailLatestVerifications(ids: number[], since: number, want: VerificationWant): Promise<MailRow[]>;
   mailSend(draft: OutgoingMail): Promise<void>;
   mailContent(id: number): Promise<MailContent>;
   /** mailId 是图片所在的邮件：它的邮箱走代理时不下载（图片是直连下载的） */

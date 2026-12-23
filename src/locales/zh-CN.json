@@ -427,6 +427,57 @@
       "retry": "重新等待",
       "startFailed": "没能开始等验证码"
     },
+    "codeTable": {
+      "menu": "取码表",
+      "button": "取码表",
+      "buttonHint": "取码表：每个邮箱一行，看各自最新的验证码或验证链接",
+      "title": "取码表",
+      "scopeAll": "全部邮箱",
+      "scopeMany": "所选 {{count}} 个邮箱",
+      "description": "每个邮箱一行，列出时间窗口里各自最新的一封验证码或验证链接邮件。只查本机已经收下来的邮件，开着时每 4 秒重查一次；新邮件要先收下来才看得到。",
+      "window": "时间",
+      "windows": {
+        "5": "最近 5 分钟",
+        "15": "最近 15 分钟",
+        "60": "最近 1 小时",
+        "1440": "最近 24 小时"
+      },
+      "want": "种类",
+      "wants": {
+        "any": "验证码或链接",
+        "code": "只看验证码",
+        "link": "只看验证链接"
+      },
+      "receive": "收取这些邮箱",
+      "receiving": "正在收取",
+      "receiveHint": "增量收取这些邮箱的收件箱和垃圾箱；收完表格马上刷新",
+      "summary": "{{total}} 个邮箱里 {{found}} 个收到了",
+      "loading": "正在读取…",
+      "error": "没能读出取码表",
+      "columns": {
+        "mailbox": "邮箱",
+        "via": "寄给",
+        "code": "验证码或链接",
+        "age": "收到",
+        "used": "已用"
+      },
+      "copyAddress": "复制邮箱地址 {{email}}",
+      "addressCopied": "已复制 {{email}}",
+      "direct": "直接寄给这个邮箱",
+      "markUsed": "标为已用",
+      "markUsedNamed": "把 {{email}} 标为已用",
+      "used": "已用",
+      "none": "这段时间里还没有邮箱收到",
+      "allFound": "范围里的邮箱都收到了",
+      "waiting": "还没收到的 {{count}} 个邮箱",
+      "copyWaiting": "复制这些地址",
+      "waitingCopied": "已复制 {{count}} 个还没收到的邮箱地址",
+      "showMore": "再列出 {{count}} 个",
+      "hidden": "还有 {{count}} 个没列出",
+      "clockHint": "时间窗口按邮件上写的时间算，不按收下来的时间。这台电脑的时钟不准时，刚到的邮件可能算不进来，稍早的也可能被算进来",
+      "noScope": "当前范围里没有邮箱",
+      "tooMany": "当前范围有 {{count}} 个邮箱，取码表一次最多看 5000 个，请先在侧栏选中要看的邮箱或分组"
+    },
     "age": {
       "unknown": "时间未知",
       "now": "刚刚收到",
@@ -1737,6 +1788,10 @@
       "copyLatestLink": {
         "title": "复制最新验证链接",
         "keywords": "复制当前范围最新的验证链接 验证链接 激活链接 确认邮箱 最新 复制 copy verify link"
+      },
+      "codeTable": {
+        "title": "取码表",
+        "keywords": "取码表 多邮箱 每个邮箱 各自 最新验证码 验证码表 批量取码 批量注册 表格 验证链接 code table otp"
       },
       "watchCode": {
         "title": "等验证码",

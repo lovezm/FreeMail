@@ -16,6 +16,7 @@ import { normalizeSenderAddress } from "@/lib/mailAddress";
 import { publicMailUrl } from "@/lib/mailUrl";
 import { recipientMatches } from "@/features/aliases/aliasMatch";
 import { AUTO_AUTH_RETRY_MS, autoReceiveDue } from "@/lib/account";
+import { latestVerifications } from "@/features/mail/codeTable";
 import type { Api, ApiEvents } from "./api";
 import type { MockAttachmentStore } from "./mockAttachments";
 import type { AccountDto, InlineMailImage, MailAlias, MailAttachment, MailContent, MailRow, MailScope, OutgoingMail, ReceiveFailure, ReceiveFolders, ReceiveJob, ReceiveMode, ReceiveSettings, ReceiveStatus } from "./types";
@@ -159,7 +160,7 @@ function demoAttachments(slot: number): DemoAttachments {
  * `deliverCode`：给一个邮箱收下一封刚到的未读验证码邮件（等验证码的模拟用它；kind 为 link 时只带验证链接），收件人默认是邮箱本身。
  */
 export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorized: (id: number) => void, getAliases: (accountId: number) => MailAlias[] = () => [], emit: Emit = () => {}, onArrived: (rows: MailRow[]) => void = () => {}): Pick<Api,
-  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveCancel" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore; deliverCode: DeliverCode; haltReceive(): void; forgetAccounts(ids: Iterable<number>): boolean } {
+  "mailTranslate" | "mailTranslateLocal" | "mailTranslationSettings" | "mailCopyLink" | "receiveStart" | "receiveStatus" | "receiveCancel" | "receiveSettings" | "receiveSettingsSave" | "mailSend" | "mailList" | "mailLatestVerifications" | "mailBody" | "mailContent" | "mailSetSeen" | "mailMarkAllRead" | "accountMarkViewed" | "mailDeleteLocal" | "mailPurge" | "mailOpenLink" | "mailImage"> & { mailRows(): MailRow[]; attachmentStore: MockAttachmentStore; deliverCode: DeliverCode; haltReceive(): void; forgetAccounts(ids: Iterable<number>): boolean } {
   let settings: ReceiveSettings = { concurrency: 40, proxyUrl: null, proxyPool: false, markReadOnOpen: true, autoReceive: true, autoIntervalMinutes: 5, notifyNewMail: true, notifyShowCode: true, keepInTray: false, historyDays: 365 };
   // 地址栏带 ?seenFail=1 时模拟"写回服务器失败"：本机照常改，结果里说明还没同步
   const seenFails = new URLSearchParams(location.search).get("seenFail") === "1";
@@ -361,6 +362,12 @@ export function createMockReceive(getAccounts: () => Owner[], onReceiveAuthorize
       const all = [...rows.values()].filter((r) => owners.has(r.accountId) && (folder === "all" ? r.kind !== "sent" : r.kind === folder)
         && (!address || !!r.recipients?.some((to) => recipientMatches(address, to.address))) && matches(r)).sort((a, b) => b.receivedAt - a.receivedAt || b.id - a.id);
       return { total: all.length, items: all.slice(offset, offset + limit) };
+    },
+    // 取码表：规则和后端逐条一致（见 codeTable.ts 的 latestVerifications），只看还在的邮箱的邮件
+    mailLatestVerifications: async (ids, since, want) => {
+      const existing = new Set(getAccounts().map((a) => a.id));
+      const owned = function* () { for (const r of rows.values()) if (existing.has(r.accountId)) yield r; };
+      return latestVerifications(owned(), ids, since, want, Date.now()).map((r) => ({ ...r }));
     },
     mailBody: async (id) => read(id).text,
     mailContent: async (id) => id === crashMail ? { ...read(id), html: null, text: 42 as unknown as string } : { ...read(id) },

@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { AppShell } from "@/components/app/AppShell";
 import { ErrorBoundary } from "@/components/app/ErrorBoundary";
@@ -19,6 +20,9 @@ import { useApiEvents } from "@/hooks/useApiEvents";
 import { CommandPalette } from "@/features/commands/CommandPalette";
 import { ShortcutHelpDialog } from "@/features/commands/ShortcutHelpDialog";
 
+/** 取码表单独分块：打开时才加载 */
+const CodeTableDialog = lazy(() => import("@/features/mail/CodeTableDialog").then((m) => ({ default: m.CodeTableDialog })));
+
 /**
  * 对话框那一层的清理：只关这一层自己画的对话框，账号栏、邮件列表里开着的窗口不动。
  * 添加账号窗口开着时走它自己的收尾，把出错的登录状态和导入结果一起清掉，免得再打开马上又出同一个错
@@ -36,6 +40,7 @@ export default function App() {
   const editId = useUi(s => s.editingAccountId);
   const editFocus = useUi(s => s.editingFocus);
   const closeEditor = useUi(s => s.closeAccountEditor);
+  const codeTable = useUi(s => s.codeTable);
 
   return (
     <TooltipProvider delayDuration={500} skipDelayDuration={150}>
@@ -57,6 +62,9 @@ export default function App() {
         <ProxyPoolDialog />
         <CommandPalette />
         <ShortcutHelpDialog />
+        {codeTable && <Suspense fallback={null}>
+          <CodeTableDialog scope={codeTable.scope} onClose={() => useUi.getState().closeCodeTable()} />
+        </Suspense>}
       </ErrorBoundary>
       <Toaster position="bottom-right" containerAriaLabel={t("shell.notifications")} />
     </TooltipProvider>

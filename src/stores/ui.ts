@@ -3,7 +3,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { AccountDto, AliasKind, GroupDto } from "@/ipc";
+import type { AccountDto, AliasKind, GroupDto, MailScope } from "@/ipc";
 
 export type AddAccountTab = "microsoft" | "import" | "imap";
 
@@ -102,6 +102,8 @@ interface UiState {
   paletteOpen: boolean;
   /** 键盘快捷键说明窗口 */
   shortcutHelpOpen: boolean;
+  /** 取码表看的是哪个范围；null 表示没开着。侧栏右键菜单、中栏工具条和命令面板都能打开 */
+  codeTable: { scope: MailScope } | null;
   /** 折叠起来的分组（groupKey），记在本机 */
   collapsedGroups: string[];
 
@@ -166,6 +168,9 @@ interface UiState {
   closePalette(): void;
   openShortcutHelp(): void;
   closeShortcutHelp(): void;
+  /** 打开取码表。选中邮箱的范围里一个邮箱都没有时不打开 */
+  openCodeTable(scope: MailScope): void;
+  closeCodeTable(): void;
   /**
    * 关掉某一层错误边界自己渲染的窗口（栏宽、折叠、侧栏选中都不动），给错误边界的清理用。
    * sidebar 是账号栏里的邮局服务器管理、本地 API、转发规则、别名簿、备份与恢复、按清单选中；list 是收发设置；
@@ -215,6 +220,7 @@ export const useUi = create<UiState>()(
       selectByListOpen: false,
       paletteOpen: false,
       shortcutHelpOpen: false,
+      codeTable: null,
       collapsedGroups: [],
       sidebarWidth: SIDEBAR_WIDTH.initial,
       listWidth: LIST_WIDTH.initial,
@@ -335,6 +341,12 @@ export const useUi = create<UiState>()(
       closePalette: () => set({ paletteOpen: false }),
       openShortcutHelp: () => set({ shortcutHelpOpen: true }),
       closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
+      openCodeTable: (scope) => {
+        if (scope.kind === "accounts" && !scope.ids.length) return;
+        // 固定在打开那一刻：之后侧栏怎么选都不影响这张表看哪些邮箱
+        set({ codeTable: { scope: scope.kind === "accounts" ? { kind: "accounts", ids: [...scope.ids] } : { ...scope } } });
+      },
+      closeCodeTable: () => set({ codeTable: null }),
       closeLayerWindows: (layer) => set((state) => {
         if (layer === "sidebar") {
           return { serverManagerOpen: false, localApiOpen: false, forwardOpen: false, aliasBook: null, backupOpen: false, selectByListOpen: false };
@@ -344,7 +356,7 @@ export const useUi = create<UiState>()(
         return {
           addDialog: { ...state.addDialog, open: false }, removeTarget: null, noteTargets: null, accountAction: null,
           editingAccountId: null, editingFocus: null, groupDialog: null, removeGroupTarget: null,
-          proxyRoute: null, proxyPoolOpen: false, paletteOpen: false, shortcutHelpOpen: false,
+          proxyRoute: null, proxyPoolOpen: false, paletteOpen: false, shortcutHelpOpen: false, codeTable: null,
         };
       }),
       setGroupCollapsed: (key, collapsed) =>

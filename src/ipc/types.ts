@@ -710,6 +710,8 @@ export interface MailRow {
   attachmentCount: number | null;
 }
 export interface InlineMailImage { cid: string; dataUrl: string }
+/** 取码表要哪一种：code 认出了验证码的；link 认出了验证链接的；any 有一样就算。两样都有的邮件哪一种都算 */
+export type VerificationWant = "code" | "link" | "any";
 
 // ---------- 等验证码 ----------
 

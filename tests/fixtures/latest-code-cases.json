@@ -1,0 +1,35 @@
+{
+  "说明": "取码表的查询规则样例。核心库（crates/core/src/store/mail.rs 的 latest_verifications）和浏览器预览的模拟层（src/features/mail/codeTable.ts 的 latestVerifications）都跑这一份，结果要一致。accounts 是邮箱个数，编号从 1 起；mails 按先后入库，同一时间的后入库的算更新；secondsAgo 是邮件时间离现在多少秒；bits 是认出了什么：1 验证码，2 验证链接，3 两样都有，0 都没有。cases 里 ids 写的是邮箱编号（大于邮箱个数的算不存在的邮箱），pad 是另外再加多少个不存在的不同编号，sinceSeconds 是起点离现在多少秒，sinceExtraMs 是起点再往后挪多少毫秒；expect 是返回的邮件（按顺序），error 是报错里应有的文字。",
+  "accounts": 6,
+  "mails": [
+    { "key": "a-old", "account": 1, "kind": "inbox", "secondsAgo": 600, "bits": 1 },
+    { "key": "a-new", "account": 1, "kind": "inbox", "secondsAgo": 120, "bits": 1 },
+    { "key": "a-link", "account": 1, "kind": "inbox", "secondsAgo": 60, "bits": 2 },
+    { "key": "a-plain", "account": 1, "kind": "inbox", "secondsAgo": 30, "bits": 0 },
+    { "key": "a-sent", "account": 1, "kind": "sent", "secondsAgo": 5, "bits": 3 },
+    { "key": "b-junk", "account": 2, "kind": "junk", "secondsAgo": 180, "bits": 3 },
+    { "key": "b-old", "account": 2, "kind": "inbox", "secondsAgo": 1200, "bits": 1 },
+    { "key": "c-old", "account": 3, "kind": "inbox", "secondsAgo": 1800, "bits": 1 },
+    { "key": "d-first", "account": 4, "kind": "inbox", "secondsAgo": 240, "bits": 1 },
+    { "key": "d-second", "account": 4, "kind": "junk", "secondsAgo": 240, "bits": 1 },
+    { "key": "e-ancient", "account": 5, "kind": "inbox", "secondsAgo": 518400, "bits": 3 },
+    { "key": "f-tie", "account": 6, "kind": "inbox", "secondsAgo": 180, "bits": 1 }
+  ],
+  "cases": [
+    { "name": "只要验证码：每个邮箱取窗口里最新的一封，更晚的只带链接的、普通的、已发送的都不算", "ids": [1, 2, 3, 4, 5], "sinceSeconds": 900, "want": "code", "expect": ["a-new", "b-junk", "d-second"] },
+    { "name": "不同邮箱的两封同一时刻：后入库（编号大）的排在前面", "ids": [1, 2, 3, 4, 5, 6], "sinceSeconds": 900, "want": "code", "expect": ["a-new", "f-tie", "b-junk", "d-second"] },
+    { "name": "只要链接：两样都有的也算", "ids": [1, 2, 3, 4, 5], "sinceSeconds": 900, "want": "link", "expect": ["a-link", "b-junk"] },
+    { "name": "任一：a 最新的是只带链接的那封", "ids": [1, 2, 3, 4, 5], "sinceSeconds": 900, "want": "any", "expect": ["a-link", "b-junk", "d-second"] },
+    { "name": "同一时间的两封取后入库的那封", "ids": [4], "sinceSeconds": 900, "want": "code", "expect": ["d-second"] },
+    { "name": "窗口放大到一小时：c 也出来了，b 仍是更新的那封", "ids": [1, 2, 3], "sinceSeconds": 3600, "want": "code", "expect": ["a-new", "b-junk", "c-old"] },
+    { "name": "窗口缩到一分钟：只有 a 的链接邮件，正好在起点上的也算", "ids": [1, 2, 3, 4, 5], "sinceSeconds": 60, "want": "any", "expect": ["a-link"] },
+    { "name": "起点晚一毫秒就不算", "ids": [1], "sinceSeconds": 60, "sinceExtraMs": 1, "want": "any", "expect": [] },
+    { "name": "六天前的邮件在七天的窗口里", "ids": [5], "sinceSeconds": 604740, "want": "any", "expect": ["e-ancient"] },
+    { "name": "没有符合的邮箱不返回，不存在的编号不算错，重复的编号只算一次", "ids": [3, 3, 99, 2, 2], "sinceSeconds": 900, "want": "any", "expect": ["b-junk"] },
+    { "name": "没有编号时什么都不返回", "ids": [], "sinceSeconds": 900, "want": "any", "expect": [] },
+    { "name": "去重以后正好 5000 个编号时照常查", "ids": [1, 1], "pad": 4999, "sinceSeconds": 900, "want": "code", "expect": ["a-new"] },
+    { "name": "5001 个不同的编号报错", "ids": [1], "pad": 5000, "sinceSeconds": 900, "want": "code", "error": "5000" },
+    { "name": "起点早于 7 天前报错", "ids": [1], "sinceSeconds": 604860, "want": "code", "error": "7 天" },
+    { "name": "种类只认 code、link、any", "ids": [1], "sinceSeconds": 900, "want": "Code", "error": "验证码、验证链接或任一" }
+  ]
+}

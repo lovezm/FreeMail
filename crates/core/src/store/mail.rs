@@ -62,6 +62,10 @@ fn parse_kind(kind: &str) -> Result<FolderKind> {
 /// 搜索内容最多这么多个字；批量筛选最多这么多个收件地址。
 const SEARCH_TEXT: usize = 200;
 const SEARCH_ADDRESSES: usize = 5000;
+/// 取码表一次最多查这么多个邮箱（和批量筛选收件地址的上限一样）。前端 src/features/mail/codeTable.ts 有一份同样的
+const LATEST_ACCOUNTS: usize = 5000;
+/// 取码表的起点最早只能是这么久以前：它只用来看刚到的验证码，窗口再大就要扫很多旧邮件。前端有一份同样的
+const LATEST_LOOKBACK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAIL_ROW_COLUMNS: &str = "m.id,m.account_id,a.email,m.folder,m.subject,m.sender,m.received_at,m.seen,m.kind,m.recipients,m.remote_id,m.verification,m.attachment_count";
 
 /// 一封还没识别过验证码的旧邮件，连同解开正文要用的东西。
@@ -446,11 +450,7 @@ impl Store {
         // 数据库自带的 lower 只管英文字母，要找的文字也只把英文字母转成小写，两边才对得上
         let sender = given(filter.sender).map(str::to_ascii_lowercase);
         let subject = given(filter.subject).map(str::to_ascii_lowercase);
-        let has = filter.has.map(|wanted| match wanted {
-            Wanted::Code => 1,
-            Wanted::Link => 2,
-            Wanted::Any => 3,
-        });
+        let has = filter.has.map(wanted_bits);
         let terms = match given(filter.text) {
             None => None,
             Some(text) => {
@@ -570,6 +570,32 @@ impl Store {
             )
             .optional()?;
         Ok(sealed.map(|row| self.reveal(row)))
+    }
+
+    /// 取码表：这些邮箱各自最新的一封验证码（或验证链接）邮件，从新到旧。
+    ///
+    /// 只看收件箱和垃圾箱、邮件时间不早于 `since` 的；`want` 定要认出了验证码的、认出了验证链接的，还是有一样就行。
+    /// 每个邮箱最多一行，没有符合的邮箱不返回；重复的编号只算一次，不存在的编号不算错。
+    /// 每个邮箱按收件邮箱加时间的索引（received_mail_by_account_time）从新往旧找，找到第一封符合的就停，
+    /// 不碰别的邮箱的邮件，也不看窗口以前的邮件。编号最多 5000 个，起点不能早于 7 天前；报错不回显传入的值
+    pub fn latest_verifications(&self, ids: &[i64], since: i64, want: Wanted) -> Result<Vec<MailRow>> {
+        let ids: BTreeSet<i64> = ids.iter().copied().collect();
+        if ids.len() > LATEST_ACCOUNTS {
+            return Err(Error::Invalid(format!("取码表一次最多查 {LATEST_ACCOUNTS} 个邮箱")));
+        }
+        if since < now_ms().saturating_sub(LATEST_LOOKBACK_MS) {
+            return Err(Error::Invalid("取码表最多只看最近 7 天收到的邮件".into()));
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sealed: Vec<SealedRow> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare_cached(&latest_verifications_sql())?;
+            stmt.query_map(params![serde_json::json!(ids).to_string(), since, wanted_bits(want)], sealed_row)?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        Ok(sealed.into_iter().map(|row| self.reveal(row)).collect())
     }
 
     pub fn mail_body(&self, id: i64) -> Result<String> {
@@ -1021,6 +1047,30 @@ fn scope_clause(scope: &MailScope) -> (&'static str, Option<String>) {
             ("m.account_id IN (SELECT value FROM json_each(?1))", Some(serde_json::json!(ids).to_string()))
         }
         MailScope::Group { group_id } => ("a.group_id IS CAST(?1 AS INTEGER)", group_id.map(|id| id.to_string())),
+    }
+}
+
+/// 取码表的查询：?1 是邮箱编号的 JSON 数组，?2 是起点，?3 是 `wanted_bits`。
+/// 里面那层的 m 遮住外面的 m，好照搬 kind_clause；每个编号取一封（没有时是空值，IN 不认空值）
+fn latest_verifications_sql() -> String {
+    format!(
+        "SELECT {MAIL_ROW_COLUMNS} FROM received_mail m JOIN accounts a ON a.id=m.account_id
+         WHERE m.id IN (SELECT (SELECT m.id FROM received_mail m
+                                WHERE m.account_id=j.value AND m.received_at>=?2 AND {}
+                                  AND (m.verification_kind & ?3) <> 0
+                                ORDER BY m.received_at DESC, m.id DESC LIMIT 1)
+                        FROM json_each(?1) j)
+         ORDER BY m.received_at DESC, m.id DESC",
+        kind_clause(FolderView::All)
+    )
+}
+
+/// 要哪一样换成和 `verification_kind` 按位比的数（见升级脚本 0012）：两样都有的邮件，要哪一样都算
+fn wanted_bits(wanted: Wanted) -> i64 {
+    match wanted {
+        Wanted::Code => 1,
+        Wanted::Link => 2,
+        Wanted::Any => 3,
     }
 }
 
@@ -2140,6 +2190,304 @@ mod tests {
         let page = db.mail_search(&MailScope::All, FolderView::All, &MailFilter { has: Some(Wanted::Code), ..Default::default() }, 0, 1)?;
         assert_eq!((page.total, page.items.len(), page.items[0].code.as_deref()), (3, 1, Some("555666")));
         assert_eq!(memory_store().last_mail_id()?, 0);
+        Ok(())
+    }
+
+    // ---------- 取码表 ----------
+
+    /// 只带验证码、没有验证链接的邮件
+    fn code_only(uid: &str, stamp: i64, code: &str) -> FetchedMail {
+        FetchedMail {
+            subject: "登录验证".into(),
+            sender: "Example 账号 <no-reply@example.test>".into(),
+            body: format!("你的验证码是 {code}，10 分钟内有效。"),
+            html: None,
+            recipients: vec![to("a+shop@example.test")],
+            ..message(FolderKind::Inbox, uid, stamp)
+        }
+    }
+
+    /// 只带验证链接、没有验证码的邮件
+    fn link_only(uid: &str, stamp: i64) -> FetchedMail {
+        FetchedMail {
+            subject: "欢迎".into(),
+            body: "点击下面的按钮完成注册".into(),
+            html: Some(format!(r#"<a href="https://example.test/activate?k={uid}">激活账号</a>"#)),
+            ..message(FolderKind::Inbox, uid, stamp)
+        }
+    }
+
+    #[test]
+    fn 取码表每个邮箱只取窗口里最新的一封而且只认收件箱和垃圾箱() -> Result<()> {
+        let db = memory_store();
+        let now = now_ms();
+        let ago = |minutes: i64| now - minutes * 60_000;
+        let a = add(&db, "a@example.test");
+        let b = add(&db, "b@example.test");
+        let c = add(&db, "c@example.test");
+        let d = add(&db, "d@example.test");
+        // a：窗口里两封验证码，更晚有一封只带链接的和一封普通邮件；最晚的一封验证码邮件被挪成了已发送
+        db.save_mail_page(&a, "r", "fixture", &[
+            code_only("a-old", ago(10), "111111"),
+            code_only("a-new", ago(2), "222222"),
+            link_only("a-link", ago(1)),
+            message(FolderKind::Inbox, "a-plain", now - 30_000),
+            code_only("a-sent", now - 5_000, "999999"),
+        ])?;
+        db.conn().execute("UPDATE received_mail SET kind='sent', folder='sent' WHERE remote_id='a-sent'", [])?;
+        // b：垃圾箱里的一封在窗口里，收件箱里更早的一封在 15 分钟以外
+        let junk = FetchedMail { folder: "junk".into(), kind: FolderKind::Junk, ..code_only("b-junk", ago(3), "333333") };
+        db.save_mail_page(&b, "r", "fixture", &[junk, code_only("b-old", ago(20), "444444")])?;
+        // c：只有 30 分钟前的一封；d 什么都没有
+        db.save_mail_page(&c, "r", "fixture", &[code_only("c-old", ago(30), "555555")])?;
+        // 挪成已发送的那封仍然带着识别结果：不靠识别结果为空把它排除
+        let kind: i64 = db.conn().query_row("SELECT verification_kind FROM received_mail WHERE remote_id='a-sent'", [], |r| r.get(0))?;
+        assert_eq!(kind, 1);
+
+        let all = [a.id, b.id, c.id, d.id];
+        // 一行里要核对的几项：邮箱、验证码、有没有链接、邮件时间
+        type Seen = (String, Option<String>, bool, i64);
+        let table = |ids: &[i64], since: i64, want: Wanted| -> Result<Vec<Seen>> {
+            Ok(db
+                .latest_verifications(ids, since, want)?
+                .into_iter()
+                .map(|r| (r.email, r.code, r.link.is_some(), r.received_at))
+                .collect())
+        };
+        let row = |email: &str, code: Option<&str>, link: bool, at: i64| (email.to_string(), code.map(String::from), link, at);
+        // 只要验证码：a 取窗口里最新的那封（更晚的链接邮件、普通邮件、已发送都不算），b 取垃圾箱里的，c 在窗口外，d 没有
+        assert_eq!(
+            table(&all, ago(15), Wanted::Code)?,
+            [row("a@example.test", Some("222222"), false, ago(2)), row("b@example.test", Some("333333"), false, ago(3))]
+        );
+        // 只要链接：只有 a 有
+        assert_eq!(table(&all, ago(15), Wanted::Link)?, [row("a@example.test", None, true, ago(1))]);
+        // 任一：a 最新的是只带链接的那封
+        assert_eq!(
+            table(&all, ago(15), Wanted::Any)?,
+            [row("a@example.test", None, true, ago(1)), row("b@example.test", Some("333333"), false, ago(3))]
+        );
+        // 窗口放到一小时：c 也出来了，b 仍是更新的那封；按时间从新到旧
+        assert_eq!(
+            table(&all, ago(60), Wanted::Code)?,
+            [
+                row("a@example.test", Some("222222"), false, ago(2)),
+                row("b@example.test", Some("333333"), false, ago(3)),
+                row("c@example.test", Some("555555"), false, ago(30)),
+            ]
+        );
+        // 起点正好等于邮件时间时算在里面，晚一毫秒就不算
+        assert_eq!(table(&[a.id], ago(2), Wanted::Code)?, [row("a@example.test", Some("222222"), false, ago(2))]);
+        assert_eq!(table(&[a.id], ago(2) + 1, Wanted::Code)?, []);
+        // 重复的编号只算一次，不存在的编号不算错；没有编号时什么都不查
+        assert_eq!(table(&[a.id, a.id, 987_654], ago(15), Wanted::Code)?.len(), 1);
+        assert_eq!(table(&[], ago(15), Wanted::Any)?, []);
+        assert_eq!(table(&[d.id], ago(60), Wanted::Any)?, []);
+
+        // 返回的行和邮件列表里的同一封一字不差：编号、邮箱、主题、发件人、收件地址
+        let got = &db.latest_verifications(&[a.id], ago(15), Wanted::Code)?[0];
+        let listed = db
+            .mail_search(&MailScope::Accounts { ids: vec![a.id] }, FolderView::All, &MailFilter { has: Some(Wanted::Code), ..Default::default() }, 0, 10)?
+            .items
+            .into_iter()
+            .find(|r| r.received_at == ago(2))
+            .unwrap();
+        assert_eq!(
+            (got.id, got.account_id, &got.email, &got.subject, &got.sender, got.kind, got.recipients.as_ref().map(|r| r[0].address.as_str())),
+            (listed.id, a.id, &listed.email, &listed.subject, &listed.sender, FolderKind::Inbox, Some("a+shop@example.test"))
+        );
+        // 删掉邮箱以后它的邮件跟着没了
+        db.delete_accounts(&[b.id])?;
+        assert_eq!(table(&all, ago(15), Wanted::Code)?.len(), 1);
+        Ok(())
+    }
+
+    /// 直接往库里写一封邮件，识别结果按 `bits` 现造并加密（和收信时同一种写法），返回行号。造大量数据和共用样例时用，不跑识别
+    fn insert_raw(db: &Store, account: i64, kind: &str, remote: &str, at: i64, bits: i64) -> Result<i64> {
+        let found = Verification {
+            code: (bits & 1 != 0).then(|| format!("{:06}", at.rem_euclid(1_000_000))),
+            link: (bits & 2 != 0).then(|| format!("https://example.test/verify?t={remote}")),
+        };
+        let (kind_bits, sealed) = db.seal_verification(account, kind, remote, &found)?;
+        let recipients = serde_json::to_string(&[to("box@example.test")]).unwrap();
+        let conn = db.conn();
+        conn.prepare_cached(
+            "INSERT INTO received_mail(account_id,folder,kind,remote_id,subject,sender,received_at,seen,body_nonce,body_ciphertext,round,source_key,recipients,verification_kind,verification,attachment_count)
+             VALUES (?1,?2,?2,?3,'登录验证','Example 账号 <no-reply@example.test>',?4,0,x'00',x'00','r','fixture',?5,?6,?7,0)",
+        )?
+        .execute(params![account, kind, remote, at, recipients, kind_bits, sealed])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    #[test]
+    fn 取码表和模拟层共用的样例() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Mail { key: String, account: i64, kind: String, seconds_ago: i64, bits: i64 }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Case {
+            name: String,
+            ids: Vec<i64>,
+            #[serde(default)]
+            pad: i64,
+            since_seconds: i64,
+            #[serde(default)]
+            since_extra_ms: i64,
+            want: String,
+            expect: Option<Vec<String>>,
+            error: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture { accounts: usize, mails: Vec<Mail>, cases: Vec<Case> }
+        let fixture: Fixture = serde_json::from_str(include_str!("../../../../tests/fixtures/latest-code-cases.json")).unwrap();
+        let db = memory_store();
+        let now = now_ms();
+        let accounts: Vec<i64> = (1..=fixture.accounts).map(|n| add(&db, &format!("box{n}@example.test")).id).collect();
+        // 样例里的邮箱编号换成库里的；大于邮箱个数的换成库里没有的编号
+        let real = |n: i64| usize::try_from(n - 1).ok().and_then(|i| accounts.get(i).copied()).unwrap_or(1_000_000 + n);
+        let mut keys = HashMap::new();
+        for mail in &fixture.mails {
+            let id = insert_raw(&db, real(mail.account), &mail.kind, &mail.key, now - mail.seconds_ago * 1000, mail.bits)?;
+            keys.insert(id, mail.key.clone());
+        }
+        for case in &fixture.cases {
+            let mut ids: Vec<i64> = case.ids.iter().map(|&n| real(n)).collect();
+            ids.extend((0..case.pad).map(|i| 2_000_001 + i));
+            let since = now - case.since_seconds * 1000 + case.since_extra_ms;
+            let result = Wanted::parse(&case.want).and_then(|want| db.latest_verifications(&ids, since, want));
+            match (&case.expect, &case.error) {
+                (Some(expect), None) => {
+                    let got: Vec<&str> = result?.iter().map(|row| keys[&row.id].as_str()).collect();
+                    assert_eq!(got, *expect, "{}", case.name);
+                }
+                (None, Some(text)) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(text.as_str()), "{}：{error}", case.name);
+                    // 报错不回显传入的值
+                    assert!(
+                        !error.contains(&since.to_string()) && !error.contains("2000001") && !error.contains(case.want.as_str()),
+                        "{}：{error}",
+                        case.name
+                    );
+                }
+                _ => panic!("{}：expect 和 error 只能有一个", case.name),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn 取码表的编号上限和起点下限_报错不回显传入的值() -> Result<()> {
+        let db = memory_store();
+        let a = add(&db, "a@example.test");
+        db.save_mail_page(&a, "r", "fixture", &[code_only("1", now_ms() - 60_000, "246810")])?;
+        let now = now_ms();
+        let week = 7 * 24 * 60 * 60 * 1000;
+        // 5001 个不同的编号报错，报错里没有传进来的编号
+        let many: Vec<i64> = (1_000_001..=1_005_001).collect();
+        let error = db.latest_verifications(&many, now - 60_000, Wanted::Any).unwrap_err().to_string();
+        assert!(error.contains("5000") && !error.contains("1000001") && !error.contains("1005001"), "{error}");
+        // 去重以后正好 5000 个时照常查
+        let mut repeated: Vec<i64> = (1_000_000..1_004_999).collect();
+        repeated.extend([a.id, a.id, 1_000_000]);
+        assert_eq!(db.latest_verifications(&repeated, now - 15 * 60_000, Wanted::Code)?.len(), 1);
+        // 起点早于 7 天前报错，报错里没有传进来的时间；晚一分钟照常查
+        let early = now - week - 60_000;
+        let error = db.latest_verifications(&[a.id], early, Wanted::Code).unwrap_err().to_string();
+        assert!(error.contains("7 天") && !error.contains(&early.to_string()), "{error}");
+        assert_eq!(db.latest_verifications(&[a.id], now - week + 60_000, Wanted::Code)?.len(), 1);
+        // 起点在将来时照常查，只是查不到
+        assert!(db.latest_verifications(&[a.id], now + 60_000, Wanted::Any)?.is_empty());
+        // 种类只认三种写法，大小写和空白都不放过；报错是核心库里那一句，不回显传入的写法
+        assert_eq!(["code", "link", "any"].map(|text| Wanted::parse(text).ok()), [Some(Wanted::Code), Some(Wanted::Link), Some(Wanted::Any)]);
+        for bad in ["Code", " any", "", "both", "code,link"] {
+            let error = Wanted::parse(bad).unwrap_err();
+            assert!(matches!(error, Error::Invalid(_)), "{bad}");
+            let text = error.to_string();
+            assert_eq!(text, "取码表只能按验证码、验证链接或任一来查");
+            assert!(bad.is_empty() || !text.contains(bad), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn 取码表五千个邮箱每个十封邮件时只按索引找而且结果对得上() -> Result<()> {
+        const ACCOUNTS: usize = 5000;
+        const PER: i64 = 10;
+        let db = memory_store();
+        let now = now_ms();
+        let items: Vec<crate::store::NewAccountItem> =
+            (0..ACCOUNTS).map(|i| (NewAccount::microsoft(format!("box{i}@example.test"), None), Vec::new())).collect();
+        let ids = db.insert_accounts(&items)?;
+        // 每个邮箱十封：每 6 分钟一封，第 8 封是已发送（也硬塞上识别结果），收件箱和垃圾箱交替；
+        // 识别结果轮流是验证码、链接、两样都有、什么都没有。每十个邮箱有一个一封都没有
+        struct Made { id: i64, account: i64, at: i64, sent: bool, bits: i64 }
+        let mut made = Vec::new();
+        let started = std::time::Instant::now();
+        // 一个事务里写完；insert_raw 每次自己拿连接，所以事务用语句开和提交
+        db.conn().execute_batch("BEGIN")?;
+        for (i, &account) in ids.iter().enumerate() {
+            if i % 10 == 9 {
+                continue;
+            }
+            for k in 0..PER {
+                let folder = if k == 7 { "sent" } else if k % 2 == 1 { "junk" } else { "inbox" };
+                let at = now - k * 6 * 60_000 - (i as i64 % 60) * 1000;
+                let bits = (i as i64 + k) % 4;
+                let id = insert_raw(&db, account, folder, &format!("m{k}"), at, bits)?;
+                made.push(Made { id, account, at, sent: k == 7, bits });
+            }
+        }
+        db.conn().execute_batch("COMMIT")?;
+        eprintln!("造数据：{ACCOUNTS} 个邮箱、{} 封邮件，用时 {:?}", made.len(), started.elapsed());
+
+        // 按索引找：每个邮箱一次范围查找，不整表扫描邮件
+        let plan: Vec<String> = {
+            let conn = db.conn();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", latest_verifications_sql()))?;
+            stmt.query_map(params!["[1]", now, 3], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<_>>()?
+        };
+        eprintln!("查询计划：{plan:?}");
+        // 邮箱和时间两个条件都要用上索引：时间条件用不上时会写成 (account_id=?)
+        assert!(plan.iter().any(|step| step.contains("received_mail_by_account_time (account_id=? AND received_at>?)")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN m")), "{plan:?}");
+
+        for (minutes, want) in [(5, Wanted::Link), (15, Wanted::Any), (60, Wanted::Code), (7 * 24 * 60 - 1, Wanted::Any)] {
+            let since = now - minutes * 60_000;
+            let bits = wanted_bits(want);
+            // 照规则逐封算出来的答案：每个邮箱取符合条件里最晚的一封
+            let mut best: HashMap<i64, &Made> = HashMap::new();
+            for m in made.iter().filter(|m| !m.sent && m.at >= since && m.bits & bits != 0) {
+                let slot = best.entry(m.account).or_insert(m);
+                if (m.at, m.id) > (slot.at, slot.id) {
+                    *slot = m;
+                }
+            }
+            let mut expected: Vec<&Made> = best.into_values().collect();
+            expected.sort_by_key(|m| std::cmp::Reverse((m.at, m.id)));
+            let mut took = Vec::new();
+            let mut rows = Vec::new();
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                rows = db.latest_verifications(&ids, since, want)?;
+                took.push(started.elapsed());
+            }
+            assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected.iter().map(|m| m.id).collect::<Vec<_>>(), "{minutes} 分钟");
+            assert!(rows.iter().all(|r| match want {
+                Wanted::Code => r.code.is_some(),
+                Wanted::Link => r.link.is_some(),
+                Wanted::Any => r.code.is_some() || r.link.is_some(),
+            }));
+            eprintln!("取码表：{ACCOUNTS} 个邮箱，最近 {minutes} 分钟，{want:?}，{} 行，三次用时 {took:?}", rows.len());
+            // 未优化的测试构建里也该远低于这个数；超出说明不再按索引找了
+            assert!(took.iter().all(|t| t.as_secs_f64() < 3.0), "{took:?}");
+        }
+        // 常见的一千个邮箱
+        let started = std::time::Instant::now();
+        let rows = db.latest_verifications(&ids[..1000], now - 15 * 60_000, Wanted::Any)?;
+        eprintln!("取码表：1000 个邮箱，最近 15 分钟，Any，{} 行，用时 {:?}", rows.len(), started.elapsed());
+        assert_eq!(rows.len(), 900);
         Ok(())
     }
 

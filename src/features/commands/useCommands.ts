@@ -16,7 +16,7 @@ import type { ShortcutId } from "./shortcuts";
 import { triggerShortcut } from "./useShortcut";
 
 export type CommandId =
-  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "copyLatestLink" | "watchCode" | "watchCancel" | "takeNextUnused"
+  | "receiveCurrent" | "receiveAll" | "stopReceive" | "readAll" | "copyLatestCode" | "copyLatestLink" | "codeTable" | "watchCode" | "watchCancel" | "takeNextUnused"
   | "allInboxes" | "folderAll" | "folderInbox" | "folderJunk" | "folderSent"
   | "filterUnread" | "filterToday" | "filterLast15m" | "filterLast1h" | "filterLast7d" | "filterVerification" | "filterAttachments" | "filterClear"
   | "focusMailSearch" | "focusAccountSearch"
@@ -113,6 +113,11 @@ export function useCommands(): Command[] {
       ...item("copyLatestLink"), section: "mail", shortcut: "mailCopyLatestLink", immediate: true,
       disabled: !members.length ? t("commands.disabled.noScope") : null,
       run: () => { triggerShortcut("mailCopyLatestLink"); },
+    });
+    // 取码表看的是当前范围（和中栏工具条上的按钮一样），打开时固定下来
+    list.push({
+      ...item("codeTable"), section: "mail", disabled: !members.length ? t("commands.disabled.noScope") : null,
+      run: () => ui.openCodeTable(scope),
     });
     const block = watchBlock(members.length, watching);
     list.push({

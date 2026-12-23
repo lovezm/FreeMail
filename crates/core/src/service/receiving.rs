@@ -128,6 +128,11 @@ impl Core {
     pub fn scan_verifications(&self, limit: usize) -> Result<usize> {
         self.store.scan_verifications(limit)
     }
+    /// 取码表：这些邮箱各自最新的一封验证码（或验证链接）邮件，从新到旧，没有的邮箱不返回。
+    /// 只查本机，不联网；规则见 `Store::latest_verifications`。
+    pub fn latest_verifications(&self, ids: &[i64], since: i64, want: crate::receive::Wanted) -> Result<Vec<crate::receive::MailRow>> {
+        self.store.latest_verifications(ids, since, want)
+    }
     /// 按编号取一封邮件的列表信息；不属于这个账号（或不是寄给 `recipient` 的）时返回 `None`。
     pub fn mail_row_for(&self, account_id: i64, recipient: Option<&str>, id: i64) -> Result<Option<crate::receive::MailRow>> {
         self.store.mail_row_for(account_id, recipient, id)

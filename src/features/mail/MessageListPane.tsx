@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardCopy, Copy, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Timer, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, TriangleAlert, UserRoundSearch } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardCopy, Copy, Download, FileOutput, Forward, KeyRound, Mail, MailOpen, Paperclip, RefreshCcw, SearchX, Timer, Trash2, ShieldAlert, Inbox, LoaderCircle, Plus, Settings2, Table2, TriangleAlert, UserRoundSearch } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Button } from "@/components/ui/button";
@@ -158,6 +158,9 @@ export function MessageListPane() {
       </span>
       {/* 主按钮是增量：只下载新邮件。全量重新收取和等验证码收在旁边的小菜单里。 */}
       <div className="flex shrink-0 items-center">
+        {/* 范围里不止一个邮箱时才有：每个邮箱一行，看各自最新的验证码 */}
+        {members.length > 1 && <Button size="icon-sm" variant="ghost" className="mr-0.5" data-code-table-button aria-haspopup="dialog"
+          aria-label={t("mail.codeTable.button")} title={t("mail.codeTable.buttonHint")} onClick={() => useUi.getState().openCodeTable(scope)}><Table2 /></Button>}
         <Button size="icon-sm" variant="ghost" className="mr-1" data-copy-latest-code disabled={!members.length}
           aria-label={t("mail.latestCode.button")} title={t("mail.latestCode.buttonHint", { key: LATEST_KEY })}
           aria-keyshortcuts={ariaShortcut(shortcutDef("mailCopyLatestCode"), isMac)} onClick={() => void copyLatest()}><ClipboardCopy /></Button>

@@ -146,6 +146,7 @@ pub fn run() {
             receive::receive_settings,
             receive::receive_settings_save,
             receive::mail_list,
+            receive::mail_latest_verifications,
             receive::mail_body,
             receive::mail_content,
             receive::mail_set_seen,

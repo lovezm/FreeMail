@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMarkAllRead, useReader, useStartReceive } from "@/features/mail/useMailbox";
 import { useMemo } from "react";
 import { api, type MailScope } from "@/ipc";
-import { Download, MailCheck, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, ListTodo, LogIn, Network, PencilLine, Plug, Plus, RefreshCw, TicketCheck, TicketX, Trash2, Waypoints } from "lucide-react";
+import { Download, MailCheck, MailOpen, Check, Clock, Copy, FileOutput, FolderInput, FolderMinus, FolderPlus, KeyRound, ListChecks, ListTodo, LogIn, Network, PencilLine, Plug, Plus, RefreshCw, Table2, TicketCheck, TicketX, Trash2, Waypoints } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ContextMenuItem,
@@ -260,6 +260,10 @@ function MailMenu({ scope }: { scope: MailScope }) {
     </ContextMenuItem>
     <ContextMenuItem data-read-all-menu disabled={!unread || marking} onSelect={() => markAllRead({ scope, folder: "all" })}>
       <MailCheck />{t("mail.readAll.menu")}
+    </ContextMenuItem>
+    {/* 每个邮箱一行，看各自最新的验证码；只打开表格，不改中栏在看的范围 */}
+    <ContextMenuItem data-code-table-menu disabled={!hasAccounts} onSelect={() => useUi.getState().openCodeTable(scope)}>
+      <Table2 />{t("mail.codeTable.menu")}
     </ContextMenuItem>
     <ContextMenuSeparator />
   </>;
